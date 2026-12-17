@@ -43,7 +43,7 @@ first because the rest of the design is conditional on its results.
 | Part | State |
 |---|---|
 | Design, revision 2.2 | Approved for build planning |
-| Milestone 0, tasks 1 to 3: workspace, harness, host checks, fixtures, listeners, probes | Built, 130 unit tests. Nothing that needs a microVM has run yet |
+| Milestone 0, tasks 1 to 3: workspace, harness, host checks, fixtures, listeners, probes | Built, 148 unit tests. Nothing that needs a microVM has run yet |
 | Milestone 0, tasks 4 to 14: the ten proofs, the report command, the decision record | Not started |
 | Milestones 1 to 9: the server, gateway, secrets, CLI, dashboard | Not started. Milestones 3 to 9 wait for the owner's sign-off on the proof results |
 

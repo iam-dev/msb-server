@@ -39,6 +39,11 @@ For `run` and `all`:
 | `1` | At least one verdict is `Fail` |
 | `2` | An error stopped the run, or a report could not be written |
 | `3` | No `Fail`, and at least one verdict is `Inconclusive` |
+| `4` | The automatic cleanup after a proof failed. Sandboxes, volumes or stored secrets of the run may remain |
+
+`2` and `4` are about the run, not about what the proofs established, and they win over
+`0`, `1` and `3`. `2` wins over `4`. The verdicts are still printed and stored in the
+reports. After a `4`, run `msb-proofs cleanup`.
 
 For the others:
 
@@ -57,6 +62,10 @@ On a host that has no metadata service, `host-net up` provides one.
 already answers there. It records what it did in `/run/msb-proofs-host-net.state`. `down`
 undoes only what that file records, so it does not remove an address it did not add.
 Running `down` twice is safe.
+
+`up` reports success only when the listener it started is still running and an HTTP
+request to the address gets the stand-in's own answer. Something else accepting
+connections there is not enough.
 
 > [!WARNING]
 > `host-net` changes the host's networking and needs root. It has not been run on a real

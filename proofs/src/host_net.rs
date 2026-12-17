@@ -44,6 +44,42 @@ pub async fn metadata_service_answers() -> bool {
     connect_once(Duration::from_secs(1)).await
 }
 
+/// One `GET /` to a would-be stand-in: the body of a 200 answer, or why there was none. A TCP
+/// connection alone is not an answer.
+async fn stand_in_answer(addr: &str, port: u16, limit: Duration) -> std::result::Result<String, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(limit)
+        .build()
+        .map_err(|e| format!("could not build an HTTP client: {e}"))?;
+    let url = format!("http://{addr}:{port}/");
+    let resp = client.get(&url).send().await.map_err(|e| format!("no HTTP answer from {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("{url} answered HTTP {status}, not 200"));
+    }
+    resp.text().await.map_err(|e| format!("the answer from {url} could not be read: {e}"))
+}
+
+/// Whether `host-net up` may report success: the listener it spawned must still be running, and
+/// the metadata address must answer with the stand-in's own body. Anything else accepting
+/// connections there (or the right answer from a listener that has already died) is not readiness.
+pub fn decide_ready(listener_alive: bool, answer: &std::result::Result<String, String>) -> std::result::Result<(), String> {
+    if !listener_alive {
+        return Err("the listener host-net up started is no longer running".to_string());
+    }
+    match answer {
+        Ok(body) if body == STAND_IN_BODY => Ok(()),
+        Ok(body) => {
+            let shown: String = body.chars().take(60).collect();
+            Err(format!(
+                "{METADATA_ADDR}:{METADATA_PORT} answers, but not as the stand-in (expected {STAND_IN_BODY:?}, got {shown:?})"
+            ))
+        }
+        Err(why) => Err(why.clone()),
+    }
+}
+
 /// Whether `host-net up` may go ahead. `answers`: one entry per connection attempt; `recorded`: a
 /// state file left by an earlier `up`; `route`: the verdict of `metadata_route_problem`.
 pub fn decide_up(answers: &[bool], recorded: Option<&HostNetState>, route: Result<(), String>) -> Result<(), String> {
@@ -404,11 +440,11 @@ pub async fn host_net_up() -> Result<()> {
             let _ = child.wait();
             return Err(e);
         }
-        Ok::<u32, anyhow::Error>(pid)
+        Ok::<(std::process::Child, u32), anyhow::Error>((child, pid))
     }
     .await;
-    let pid = match started {
-        Ok(pid) => pid,
+    let (mut child, pid) = match started {
+        Ok(started) => started,
         Err(e) => {
             // The state file goes only once the address is confirmed gone; a failed delete keeps
             // the record so `down` can still undo it, and both failures are reported.
@@ -416,14 +452,27 @@ pub async fn host_net_up() -> Result<()> {
             return Err(finish_rollback(state_file, e, deleted));
         }
     };
+    // Ready means our listener is alive and it is the one answering: the stand-in's body comes
+    // back over HTTP, and the process is still running after it did.
+    let mut problem = "no readiness check was made".to_string();
     for _ in 0..20 {
-        if metadata_service_answers().await {
-            println!("host-net up: {METADATA_ADDR}/32 on lo, listener pid {pid}");
-            return Ok(());
+        if let Some(status) = child.try_wait().context("checking the metadata listener")? {
+            bail!(
+                "the metadata listener (pid {pid}) exited ({status}) before it was ready; run `host-net down`"
+            );
+        }
+        let answer = stand_in_answer(METADATA_ADDR, METADATA_PORT, Duration::from_secs(1)).await;
+        let alive = matches!(child.try_wait(), Ok(None)) && is_our_listener(&state);
+        match decide_ready(alive, &answer) {
+            Ok(()) => {
+                println!("host-net up: {METADATA_ADDR}/32 on lo, listener pid {pid}");
+                return Ok(());
+            }
+            Err(why) => problem = why,
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("host-net started pid {pid} but nothing answers at {METADATA_ADDR}:{METADATA_PORT}; run `host-net down`")
+    bail!("host-net started pid {pid} but it is not ready: {problem}; run `host-net down`")
 }
 
 /// `sudo msb-proofs host-net down`: undo exactly what `up` recorded, and say what was and was not
@@ -649,6 +698,59 @@ mod tests {
         assert_eq!(parse_state("address_added=true\nstart_time=x\n"), None);
         assert!(remove_state_file(&p).unwrap());
         assert!(!remove_state_file(&p).unwrap());
+    }
+
+    // ---- review finding 4: readiness is the stand-in's own answer from a live listener ----
+
+    #[test]
+    fn ready_needs_a_live_listener_and_the_stand_in_body() {
+        assert_eq!(decide_ready(true, &Ok(STAND_IN_BODY.to_string())), Ok(()));
+        let e = decide_ready(false, &Ok(STAND_IN_BODY.to_string())).unwrap_err();
+        assert!(e.contains("no longer running"), "{e}");
+        let e = decide_ready(true, &Ok("ami-id\ninstance-id\n".to_string())).unwrap_err();
+        assert!(e.contains("not as the stand-in") && e.contains("ami-id"), "{e}");
+        assert_eq!(decide_ready(true, &Err("refused".to_string())), Err("refused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_readiness_probe_tells_the_stand_in_from_other_listeners() {
+        let limit = Duration::from_secs(2);
+        let local = IpAddr::from([127, 0, 0, 1]);
+
+        let stand_in = Listener::start_with(local, host_net_router()).await.unwrap();
+        let answer = stand_in_answer("127.0.0.1", stand_in.port, limit).await;
+        assert_eq!(decide_ready(true, &answer), Ok(()));
+        let port = stand_in.port;
+        stand_in.stop().await;
+        // Nothing listens there any more.
+        assert!(decide_ready(true, &stand_in_answer("127.0.0.1", port, limit).await).is_err());
+
+        // Something else answers 200 with its own body.
+        let other = Listener::start_with(local, Router::new().fallback(|| async { "someone else" })).await.unwrap();
+        let e = decide_ready(true, &stand_in_answer("127.0.0.1", other.port, limit).await).unwrap_err();
+        assert!(e.contains("not as the stand-in"), "{e}");
+        other.stop().await;
+
+        // The right body with the wrong status is not the stand-in either.
+        let teapot = Router::new().fallback(|| async { (axum::http::StatusCode::IM_A_TEAPOT, STAND_IN_BODY) });
+        let odd = Listener::start_with(local, teapot).await.unwrap();
+        let e = decide_ready(true, &stand_in_answer("127.0.0.1", odd.port, limit).await).unwrap_err();
+        assert!(e.contains("418"), "{e}");
+        odd.stop().await;
+
+        // A port that accepts TCP connections and never speaks HTTP: the old check passed here.
+        let silent = tokio::net::TcpListener::bind((local, 0)).await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        assert!(TcpStream::connect((local, silent_port)).await.is_ok());
+        let answer = stand_in_answer("127.0.0.1", silent_port, Duration::from_millis(300)).await;
+        assert!(decide_ready(true, &answer).is_err(), "{answer:?}");
+        hold.abort();
     }
 
     #[tokio::test]

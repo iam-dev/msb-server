@@ -261,7 +261,9 @@ pub async fn selftest(out_base: &Path) -> Result<i32> {
     let cx = cx.for_family("alpine", &image);
     let result = selftest_cases(&cx).await;
     if let Err(e) = host::cleanup_run(&cx.meta.run_id).await {
-        eprintln!("cleanup failed: {e:#}");
+        eprintln!("cleanup failed: {e:#}; run `msb-proofs cleanup`");
+        // A selftest that leaves sandboxes behind has not succeeded, whatever its cases said.
+        return result.map(|code| if code == 0 { host::EXIT_CLEANUP_FAILED } else { code });
     }
     result
 }

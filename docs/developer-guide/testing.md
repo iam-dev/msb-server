@@ -15,7 +15,7 @@ Run `cargo test --locked` before you finish any change.
 ## Unit tests
 
 Tests sit in a `#[cfg(test)] mod tests` block at the end of the file they test. There are
-130. None starts a sandbox.
+148. None starts a sandbox.
 
 | File | What its tests cover |
 |---|---|

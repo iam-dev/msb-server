@@ -12,7 +12,8 @@ pub enum Kind {
     Observation,
 }
 
-/// `Recorded` is used only for `Observation` checks.
+/// `Recorded` is used only for `Observation` checks, and an `Observation` is only ever `Recorded`
+/// or `Skipped`; see `Check::well_formed`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Pass,
@@ -54,6 +55,20 @@ pub struct Check {
     pub claim: String,
     pub outcome: Outcome,
     pub detail: String,
+}
+
+impl Check {
+    /// Whether the outcome is one the kind can have. `Scope` only builds well-formed checks, but a
+    /// report read back from disk can hold any combination:
+    ///
+    /// - `Required` and `KnownLimit`: `Pass`, `Fail` or `Skipped`, never `Recorded`;
+    /// - `Observation`: `Recorded` or `Skipped`, never `Pass` or `Fail`.
+    pub fn well_formed(&self) -> bool {
+        match self.kind {
+            Kind::Required | Kind::KnownLimit => self.outcome != Outcome::Recorded,
+            Kind::Observation => matches!(self.outcome, Outcome::Recorded | Outcome::Skipped),
+        }
+    }
 }
 
 /// One entry of a proof's expected-check inventory.
@@ -209,6 +224,12 @@ impl ProofReport {
         out
     }
 
+    /// Ids of checks whose outcome their kind cannot have (see `Check::well_formed`), in report
+    /// order. Any such check makes the verdict `Inconclusive`.
+    pub fn malformed(&self) -> Vec<String> {
+        self.checks.iter().filter(|c| !c.well_formed()).map(|c| c.id.clone()).collect()
+    }
+
     /// Recorded Required checks the inventory does not list, in report order.
     fn unexpected_required(&self, expected: &[Expected]) -> Vec<String> {
         self.checks
@@ -247,8 +268,16 @@ impl ProofReport {
         if any && all_pass { PathState::Satisfied } else { PathState::Undecided }
     }
 
-    /// Rule 6: the Primary if satisfied, else the first satisfied Fallback.
-    pub fn selected_path(&self, _expected: &[Expected]) -> Option<String> {
+    /// The path the proof's verdict rests on: `Some` only when the verdict is `Pass` or
+    /// `FallbackVerified` and the proof declares paths. A report that is malformed, incomplete or
+    /// failed on a common check selects nothing, however its paths look on their own.
+    pub fn selected_path(&self, expected: &[Expected]) -> Option<String> {
+        self.evaluate(expected).1
+    }
+
+    /// Rule 6: the Primary if satisfied, else the first satisfied Fallback. Looks at the paths
+    /// alone; only `evaluate` may turn the answer into a selected path.
+    fn satisfied_path(&self) -> Option<String> {
         let primary = self.paths.iter().find(|(_, r)| *r == PathRole::Primary);
         if let Some((name, _)) = primary {
             if self.path_state(name) == PathState::Satisfied {
@@ -263,46 +292,59 @@ impl ProofReport {
 
     /// The single verdict rule (see the plan's "Verdict rule").
     ///
-    /// Before rule 1 (all `Inconclusive`, the report or inventory is malformed): a check or an
-    /// inventory entry on a path that was never declared, or a recorded Required check the inventory
-    /// does not list. A failure in such a report is still a failure on the page: `render_markdown`
+    /// Before rule 1 (all `Inconclusive`, the report or inventory is malformed): a check whose
+    /// outcome its kind cannot have (`Check::well_formed`), a check or an inventory entry on a path
+    /// that was never declared, or a recorded Required check the inventory does not list. A failure in such a report is still a failure on the page: `render_markdown`
     /// lists every failed Required check whatever the verdict. Likewise, when rule 1 (a missing
     /// check) and a `Fail` coexist the verdict is `Inconclusive` by design: an incomplete report
     /// proves nothing either way, and the failure is shown regardless.
     pub fn verdict(&self, expected: &[Expected]) -> Verdict {
+        self.evaluate(expected).0
+    }
+
+    /// The verdict and the path it selected, decided together so the two can never disagree: a
+    /// path is selected only by rule 6, and so only next to `Pass` or `FallbackVerified`.
+    pub fn evaluate(&self, expected: &[Expected]) -> (Verdict, Option<String>) {
         // 0. Well-formedness.
-        if !self.undeclared_paths(expected).is_empty() || !self.unexpected_required(expected).is_empty() {
-            return Verdict::Inconclusive;
+        if !self.malformed().is_empty()
+            || !self.undeclared_paths(expected).is_empty()
+            || !self.unexpected_required(expected).is_empty()
+        {
+            return (Verdict::Inconclusive, None);
         }
         // 1. Completeness.
         if !self.missing(expected).is_empty() {
-            return Verdict::Inconclusive;
+            return (Verdict::Inconclusive, None);
         }
         // 2 is implicit: only Required checks are consulted below.
-        // 3. Common Required checks.
+        // 3. Common Required checks: any `Fail` fails the proof.
         if self.required(None).any(|c| c.outcome == Outcome::Fail) {
-            return Verdict::Fail;
+            return (Verdict::Fail, None);
         }
-        if self.required(None).any(|c| c.outcome == Outcome::Skipped) {
-            return Verdict::Inconclusive;
+        // 4. Every common Required check must have passed. This asks for `Pass` instead of ruling
+        //    out `Skipped`, so no other outcome can ever stand in for one.
+        if self.required(None).any(|c| c.outcome != Outcome::Pass) {
+            return (Verdict::Inconclusive, None);
         }
         // 5. No declared paths: judged on common checks.
         if self.paths.is_empty() {
-            return if self.required(None).next().is_some() {
+            let verdict = if self.required(None).next().is_some() {
                 Verdict::Pass
             } else {
                 Verdict::Inconclusive
             };
+            return (verdict, None);
         }
         // 6 and 7.
-        if let Some(sel) = self.selected_path(expected) {
+        if let Some(sel) = self.satisfied_path() {
             let is_primary = self.paths.iter().any(|(n, r)| *n == sel && *r == PathRole::Primary);
-            return if is_primary { Verdict::Pass } else { Verdict::FallbackVerified };
+            let verdict = if is_primary { Verdict::Pass } else { Verdict::FallbackVerified };
+            return (verdict, Some(sel));
         }
         if self.paths.iter().all(|(n, _)| self.path_state(n) == PathState::Failed) {
-            Verdict::Fail
+            (Verdict::Fail, None)
         } else {
-            Verdict::Inconclusive
+            (Verdict::Inconclusive, None)
         }
     }
 
@@ -395,11 +437,20 @@ pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs:
 
     for (r, exp) in reports {
         out.push_str(&format!("## {}: {}\n\n", cell(&r.proof), cell(&r.title)));
-        out.push_str(&format!("Verdict: **{}**", r.verdict(exp)));
-        if let Some(sel) = r.selected_path(exp) {
+        let (verdict, selected) = r.evaluate(exp);
+        out.push_str(&format!("Verdict: **{verdict}**"));
+        if let Some(sel) = selected {
             out.push_str(&format!(" (selected path: {})", cell(&sel)));
         }
         out.push_str("\n\n");
+
+        let malformed = r.malformed();
+        if !malformed.is_empty() {
+            out.push_str(&format!(
+                "Malformed checks (an outcome their kind cannot have): {}\n\n",
+                cell(&malformed.join(", "))
+            ));
+        }
 
         let missing = r.missing(exp);
         if !missing.is_empty() {
@@ -644,21 +695,21 @@ mod tests {
         r.declare_path("fallback", PathRole::Fallback);
         r.on(Some("primary")).require("p", "p", true, "");
         r.on(Some("fallback")).require("f", "f", true, "");
-        assert_eq!(r.selected_path(&[]), Some("primary".to_string()));
+        assert_eq!(r.selected_path(&inv(&r)), Some("primary".to_string()));
 
         let mut r = report();
         r.declare_path("primary", PathRole::Primary);
         r.declare_path("fallback", PathRole::Fallback);
         r.on(Some("primary")).require("p", "p", false, "");
         r.on(Some("fallback")).require("f", "f", true, "");
-        assert_eq!(r.selected_path(&[]), Some("fallback".to_string()));
+        assert_eq!(r.selected_path(&inv(&r)), Some("fallback".to_string()));
 
         let mut r = report();
         r.declare_path("primary", PathRole::Primary);
         r.declare_path("fallback", PathRole::Fallback);
         r.on(Some("primary")).require("p", "p", false, "");
         r.on(Some("fallback")).require("f", "f", false, "");
-        assert_eq!(r.selected_path(&[]), None);
+        assert_eq!(r.selected_path(&inv(&r)), None);
     }
 
     #[test]
@@ -676,7 +727,7 @@ mod tests {
         let mut r = report();
         r.declare_path("primary", PathRole::Primary);
         r.on(Some("primary")).observe("o", "o", "only an observation");
-        assert_eq!(r.selected_path(&[]), None);
+        assert_eq!(r.selected_path(&inv(&r)), None);
         assert_eq!(r.verdict(&inv(&r)), Verdict::Inconclusive);
     }
 
@@ -875,6 +926,142 @@ mod tests {
     fn cells_escape_backslashes() {
         assert_eq!(cell("a\\|b"), "a\\\\\\|b");
         assert_eq!(cell("C:\\x"), "C:\\\\x");
+    }
+
+    // ---- malformed stored reports (review finding 1) ----
+
+    /// A check as a stored report could hold it, bypassing `Scope`.
+    fn raw(id: &str, path: Option<&str>, kind: Kind, outcome: Outcome) -> Check {
+        Check {
+            id: id.into(),
+            path: path.map(str::to_string),
+            kind,
+            claim: "c".into(),
+            outcome,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_common_required_check_that_is_only_recorded_is_never_a_pass() {
+        let mut r = report();
+        r.checks.push(raw("a", None, Kind::Required, Outcome::Recorded));
+        assert_eq!(r.verdict(&inv(&r)), Verdict::Inconclusive);
+        // Next to a real pass too.
+        r.on(None).require("b", "b", true, "");
+        assert_eq!(r.verdict(&inv(&r)), Verdict::Inconclusive);
+        assert_eq!(r.malformed(), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn a_deserialized_report_with_a_recorded_required_check_is_inconclusive() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        let e = inv(&r);
+        assert_eq!(r.verdict(&e), Verdict::Pass);
+        let json = serde_json::to_string(&r).unwrap().replace("\"outcome\":\"Pass\"", "\"outcome\":\"Recorded\"");
+        let back: ProofReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.checks[0].outcome, Outcome::Recorded);
+        assert_eq!(back.verdict(&e), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn a_recorded_required_check_on_a_path_does_not_satisfy_it() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.checks.push(raw("p", Some("primary"), Kind::Required, Outcome::Recorded));
+        assert_eq!(r.evaluate(&inv(&r)), (Verdict::Inconclusive, None));
+    }
+
+    #[test]
+    fn every_kind_and_outcome_combination_is_classified() {
+        use Kind::*;
+        use Outcome::*;
+        let ok = [
+            (Required, Pass), (Required, Fail), (Required, Skipped),
+            (KnownLimit, Pass), (KnownLimit, Fail), (KnownLimit, Skipped),
+            (Observation, Recorded), (Observation, Skipped),
+        ];
+        for kind in [Required, KnownLimit, Observation] {
+            for outcome in [Pass, Fail, Skipped, Recorded] {
+                let c = raw("x", None, kind, outcome);
+                assert_eq!(c.well_formed(), ok.contains(&(kind, outcome)), "{kind:?} {outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_known_limit_or_observation_is_inconclusive_and_rendered() {
+        for (kind, outcome) in [
+            (Kind::KnownLimit, Outcome::Recorded),
+            (Kind::Observation, Outcome::Pass),
+            (Kind::Observation, Outcome::Fail),
+        ] {
+            let mut r = report();
+            r.on(None).require("a", "a", true, "");
+            r.checks.push(raw("odd", None, kind, outcome));
+            let e = inv(&r);
+            assert_eq!(r.verdict(&e), Verdict::Inconclusive, "{kind:?} {outcome:?}");
+            let md = render_markdown(&[(r, e)], &[]);
+            assert!(md.contains("Malformed checks (an outcome their kind cannot have): odd"), "{md}");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_in_a_malformed_report_is_still_shown() {
+        let mut r = report();
+        r.on(None).require("a", "a", false, "broken");
+        r.checks.push(raw("odd", None, Kind::Required, Outcome::Recorded));
+        let e = inv(&r);
+        assert_eq!(r.verdict(&e), Verdict::Inconclusive);
+        let md = render_markdown(&[(r, e)], &[]);
+        assert!(md.contains("Failed checks: a"), "{md}");
+    }
+
+    // ---- the selected path follows the verdict (review finding 3) ----
+
+    #[test]
+    fn an_incomplete_report_selects_no_path() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.on(Some("primary")).require("p", "p", true, "");
+        let e = vec![exp("p", Some("primary"), Kind::Required), exp("c", None, Kind::Required)];
+        assert_eq!(r.evaluate(&e), (Verdict::Inconclusive, None));
+        assert_eq!(r.selected_path(&e), None);
+        let md = render_markdown(&[(r, e)], &[]);
+        assert!(md.contains("Verdict: **Inconclusive**\n"), "{md}");
+        assert!(!md.contains("selected path"), "{md}");
+    }
+
+    #[test]
+    fn a_common_fail_or_skip_selects_no_path() {
+        for pass in [false, true] {
+            let mut r = report();
+            r.declare_path("primary", PathRole::Primary);
+            r.on(Some("primary")).require("p", "p", true, "");
+            if pass {
+                r.on(None).skip("c", "c", "timeout");
+            } else {
+                r.on(None).require("c", "c", false, "");
+            }
+            let e = inv(&r);
+            assert_eq!(r.selected_path(&e), None);
+            let md = render_markdown(&[(r, e)], &[]);
+            assert!(!md.contains("selected path"), "{md}");
+        }
+    }
+
+    #[test]
+    fn an_approving_verdict_renders_its_selected_path() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        let e = inv(&r);
+        assert_eq!(r.evaluate(&e), (Verdict::FallbackVerified, Some("fallback".to_string())));
+        let md = render_markdown(&[(r, e)], &[]);
+        assert!(md.contains("Verdict: **FallbackVerified** (selected path: fallback)"), "{md}");
     }
 
     #[test]

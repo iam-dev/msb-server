@@ -428,11 +428,52 @@ fn commit_label(commit: &str, dirty: &str) -> String {
     }
 }
 
+/// How many run ids `new_run_dir` tries before giving up.
+const RUN_ID_ATTEMPTS: usize = 16;
+
+/// A run id nothing on this host uses yet, and the directory `<out_dir>/<run id>` created for it.
+///
+/// The id stays 8 hex digits because it is part of every sandbox and home name, so uniqueness comes
+/// from checking, not from width: an id is refused when a proof home of an earlier run still
+/// carries it (this run's cleanup would remove that run's sandboxes), and the directory is created
+/// exclusively, so a run can never write into, or over, another run's evidence.
+fn new_run_dir(out_dir: &Path, homes_root: &Path) -> Result<(String, PathBuf)> {
+    new_run_dir_with(out_dir, homes_root, || format!("{:08x}", rand::random::<u32>()))
+}
+
+fn new_run_dir_with(out_dir: &Path, homes_root: &Path, mut next_id: impl FnMut() -> String) -> Result<(String, PathBuf)> {
+    std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    let in_use: Vec<String> = proof_homes_in(homes_root)?
+        .iter()
+        .filter_map(|h| h.file_name().and_then(|n| n.to_str()).and_then(parse_proof_name))
+        .map(|(run, _)| run.to_string())
+        .collect();
+    for _ in 0..RUN_ID_ATTEMPTS {
+        let run_id = next_id();
+        if in_use.contains(&run_id) {
+            continue;
+        }
+        let run_dir = out_dir.join(&run_id);
+        // `create_dir`, never `create_dir_all`: an existing directory is another run's evidence.
+        match std::fs::create_dir(&run_dir) {
+            Ok(()) => return Ok((run_id, run_dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", run_dir.display())),
+        }
+    }
+    bail!(
+        "no unused run id after {RUN_ID_ATTEMPTS} attempts under {} and {}",
+        out_dir.display(),
+        homes_root.display()
+    )
+}
+
 /// Start a run: a fresh run id and its metadata. `out_dir` is the base for reports; the run's own
-/// directory `<out_dir>/<run id>` is created and becomes `ProofCx::out_dir`. `meta.supplementary`
-/// starts false and `meta.image_*` start as the alpine tag with no digest; the caller sets them.
+/// directory `<out_dir>/<run id>` is created (see `new_run_dir`) and becomes `ProofCx::out_dir`.
+/// `meta.supplementary` starts false and `meta.image_*` start as the alpine tag with no digest; the
+/// caller sets them.
 pub async fn make_cx(out_dir: &Path, fixtures: Fixtures, keep: bool) -> Result<ProofCx> {
-    let run_id = format!("{:08x}", rand::random::<u32>());
+    let (run_id, run_dir) = new_run_dir(out_dir, &proof_homes_root())?;
     let os = match command_output("uname", &["-s"]).await.as_deref() {
         Some("Darwin") => "macos".to_string(),
         Some(other) => other.to_ascii_lowercase(),
@@ -453,8 +494,6 @@ pub async fn make_cx(out_dir: &Path, fixtures: Fixtures, keep: bool) -> Result<P
         .await
         .unwrap_or_else(|| "unknown".to_string());
     let (repo, tag) = family_tag("alpine")?;
-    let run_dir = out_dir.join(&run_id);
-    std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let meta = RunMeta {
         run_id,
         started_at,
@@ -569,11 +608,18 @@ fn inventory_entry(e: &Expected, why: &str) -> Check {
     }
 }
 
-/// `<run dir>/<proof>-<os>-<arch>.json`
+/// `<run dir>/<proof>-<os>-<arch>.json`. The file is created, never replaced: a report that is
+/// already there is evidence, and writing over it is an error.
 pub fn write_report(cx: &ProofCx, report: &ProofReport) -> Result<PathBuf> {
+    use std::io::Write;
     let path = cx.out_dir.join(format!("{}-{}-{}.json", report.proof, cx.meta.os, cx.meta.arch));
     let json = serde_json::to_string_pretty(report)?;
-    std::fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(json.as_bytes()))
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -581,15 +627,39 @@ pub fn write_report(cx: &ProofCx, report: &ProofReport) -> Result<PathBuf> {
 // Running a proof
 //--------------------------------------------------------------------------------------------------
 
+/// Exit code of a run whose automatic cleanup failed: sandboxes, volumes or stored secrets of the run
+/// may still be on the host, whatever the proofs themselves established.
+pub const EXIT_CLEANUP_FAILED: i32 = 4;
+
+/// What became of the automatic cleanup after a proof. Kept apart from the report's verdict: the
+/// verdict says what the proof established, this says what the run left on the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CleanupStatus {
+    /// `--keep`: nothing was removed, by request.
+    Kept,
+    /// Everything the run created is gone.
+    Clean,
+    /// Sandboxes, volumes or stored secrets of this run may remain; the text says what failed.
+    Failed(String),
+}
+
+/// A proof's report and what its cleanup did.
+pub struct ProofRun {
+    pub report: ProofReport,
+    pub cleanup: CleanupStatus,
+}
+
 /// Run one proof as its own task, so a panic cannot take the runner down, for at most
 /// `PROOF_DEADLINE`. A panic becomes a common Required `skip("panicked", ...)`, an expired deadline a
 /// common Required `skip("deadline", ...)`; either report also lists the proof's inventory as not
-/// evaluated. Unless `cx.keep`, everything the run created is then removed, whatever happened.
-pub async fn run_proof(def: &ProofDef, cx: &ProofCx) -> ProofReport {
+/// evaluated. Unless `cx.keep`, everything the run created is then removed, whatever happened; a
+/// cleanup that fails is noted on the report and returned as `CleanupStatus::Failed`, so the caller
+/// can fail the run without touching the proof's verdict.
+pub async fn run_proof(def: &ProofDef, cx: &ProofCx) -> ProofRun {
     run_proof_with(def, cx, PROOF_DEADLINE, &proof_homes_root()).await
 }
 
-async fn run_proof_with(def: &ProofDef, cx: &ProofCx, deadline: Duration, root: &Path) -> ProofReport {
+async fn run_proof_with(def: &ProofDef, cx: &ProofCx, deadline: Duration, root: &Path) -> ProofRun {
     let run = def.run;
     let owned = cx.clone();
     let mut task = tokio::spawn(async move { run(&owned).await });
@@ -622,14 +692,26 @@ async fn run_proof_with(def: &ProofDef, cx: &ProofCx, deadline: Duration, root: 
     if report.title.is_empty() || report.title == def.id {
         report.title = def.title.to_string();
     }
-    if !cx.keep {
+    let cleanup = if cx.keep {
+        CleanupStatus::Kept
+    } else {
         match cleanup_run_in(root, &cx.meta.run_id).await {
-            Ok(removed) if removed.is_empty() => report.note("cleanup ran: nothing of this run was left"),
-            Ok(removed) => report.note(format!("cleanup ran: {}", removed.join("; "))),
-            Err(e) => report.note(format!("cleanup after the proof failed: {e:#}")),
+            Ok(removed) => {
+                if removed.is_empty() {
+                    report.note("cleanup ran: nothing of this run was left");
+                } else {
+                    report.note(format!("cleanup ran: {}", removed.join("; ")));
+                }
+                CleanupStatus::Clean
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                report.note(format!("cleanup after the proof failed: {why}"));
+                CleanupStatus::Failed(why)
+            }
         }
-    }
-    report
+    };
+    ProofRun { report, cleanup }
 }
 
 fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -923,7 +1005,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_proof_turns_a_panic_into_a_skip() {
-        let report = run_proof(&panicking_proof(), &test_cx()).await;
+        let run = run_proof(&panicking_proof(), &test_cx()).await;
+        assert_eq!(run.cleanup, CleanupStatus::Kept);
+        let report = run.report;
         let check = report.checks.iter().find(|c| c.id == "panicked").expect("a panicked check");
         assert_eq!(check.outcome, Outcome::Skipped);
         assert_eq!(check.kind, Kind::Required);
@@ -961,6 +1045,100 @@ mod tests {
         assert!(format!("{e:#}").contains("listing the proof root"), "{e:#}");
         let e = cleanup_run_in(&not_a_dir, "1a2b3c4d").await.expect_err("cleanup must not report success");
         assert!(format!("{e:#}").contains("root-is-a-file"), "{e:#}");
+    }
+
+    /// Review finding 2: a cleanup that fails is not just a note. The status says so, apart from
+    /// the report, and the report's checks (so its verdict) are what the proof recorded.
+    #[tokio::test]
+    async fn a_failed_cleanup_is_reported_apart_from_the_proofs_result() {
+        let mut def = panicking_proof();
+        def.run = |cx| {
+            let meta = cx.meta.clone();
+            Box::pin(async move {
+                let mut report = ProofReport::new("PX-0", "A passing proof", &meta);
+                report.on(None).require("a", "a", true, "");
+                report
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("root-is-a-file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let mut cx = test_cx();
+        cx.keep = false;
+        let run = run_proof_with(&def, &cx, Duration::from_secs(5), &not_a_dir).await;
+        match &run.cleanup {
+            CleanupStatus::Failed(why) => assert!(why.contains("root-is-a-file"), "{why}"),
+            other => panic!("expected a failed cleanup, got {other:?}"),
+        }
+        assert_eq!(run.report.checks.len(), 1);
+        assert_eq!(run.report.checks[0].outcome, Outcome::Pass);
+        assert!(run.report.notes.iter().any(|n| n.contains("cleanup after the proof failed")), "{:?}", run.report.notes);
+
+        // With `--keep` nothing is attempted, so nothing can fail.
+        cx.keep = true;
+        assert_eq!(run_proof_with(&def, &cx, Duration::from_secs(5), &not_a_dir).await.cleanup, CleanupStatus::Kept);
+    }
+
+    // ---- review finding 5: run ids and evidence are never reused or overwritten ----
+
+    #[test]
+    fn a_run_id_whose_directory_exists_is_not_reused() {
+        let out = tempfile::tempdir().unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        let earlier = out.path().join("aaaaaaaa");
+        std::fs::create_dir(&earlier).unwrap();
+        std::fs::write(earlier.join("P0-1-linux-x86_64.json"), b"earlier evidence").unwrap();
+        let mut ids = ["aaaaaaaa", "aaaaaaaa", "bbbbbbbb"].into_iter();
+        let (id, dir) = new_run_dir_with(out.path(), homes.path(), || ids.next().unwrap().to_string()).unwrap();
+        assert_eq!(id, "bbbbbbbb");
+        assert_eq!(dir, out.path().join("bbbbbbbb"));
+        assert!(dir.is_dir());
+        assert_eq!(std::fs::read(earlier.join("P0-1-linux-x86_64.json")).unwrap(), b"earlier evidence");
+    }
+
+    #[test]
+    fn a_run_id_an_existing_proof_home_carries_is_not_reused() {
+        let out = tempfile::tempdir().unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        std::fs::create_dir(homes.path().join("proof-p0-1-aaaaaaaa-home")).unwrap();
+        let mut ids = ["aaaaaaaa", "cccccccc"].into_iter();
+        let (id, _) = new_run_dir_with(out.path(), homes.path(), || ids.next().unwrap().to_string()).unwrap();
+        assert_eq!(id, "cccccccc");
+        assert!(!out.path().join("aaaaaaaa").exists());
+    }
+
+    #[test]
+    fn running_out_of_run_ids_is_an_error_and_the_out_base_is_created() {
+        let base = tempfile::tempdir().unwrap();
+        let out = base.path().join("nested/out");
+        let homes = base.path().join("no-homes-yet");
+        let (id, dir) = new_run_dir_with(&out, &homes, || "aaaaaaaa".to_string()).unwrap();
+        assert_eq!((id.as_str(), dir.is_dir()), ("aaaaaaaa", true));
+        let e = new_run_dir_with(&out, &homes, || "aaaaaaaa".to_string()).unwrap_err();
+        assert!(format!("{e:#}").contains("no unused run id"), "{e:#}");
+    }
+
+    #[test]
+    fn fresh_run_ids_are_proof_name_run_ids() {
+        let out = tempfile::tempdir().unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        let (id, _) = new_run_dir(out.path(), homes.path()).unwrap();
+        assert!(is_proof_name(&format!("proof-p0-1-{id}-home")), "{id}");
+    }
+
+    #[test]
+    fn a_report_is_never_written_over_an_existing_one() {
+        let out = tempfile::tempdir().unwrap();
+        let mut cx = test_cx();
+        cx.out_dir = out.path().to_path_buf();
+        let mut report = ProofReport::new("P0-1", "t", &cx.meta);
+        report.note("first");
+        let path = write_report(&cx, &report).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        report.note("second");
+        let e = write_report(&cx, &report).unwrap_err();
+        assert!(format!("{e:#}").contains("P0-1-linux-x86_64.json"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
     }
 
     #[tokio::test]
@@ -1026,7 +1204,7 @@ mod tests {
         let mut def = panicking_proof();
         def.image_family = "node";
         def.title = "A panicking proof";
-        let report = run_proof(&def, &test_cx()).await;
+        let report = run_proof(&def, &test_cx()).await.report;
         assert_eq!(report.title, "A panicking proof");
         assert_eq!(report.meta.image_family, "node");
         assert_eq!(report.meta.image_digest, "");
@@ -1046,7 +1224,9 @@ mod tests {
         let mut cx = test_cx();
         cx.keep = false;
         let started = std::time::Instant::now();
-        let report = run_proof_with(&def, &cx, Duration::from_millis(50), root.path()).await;
+        let run = run_proof_with(&def, &cx, Duration::from_millis(50), root.path()).await;
+        assert_eq!(run.cleanup, CleanupStatus::Clean);
+        let report = run.report;
         assert!(started.elapsed() < Duration::from_secs(5));
         let check = report.checks.iter().find(|c| c.id == "deadline").expect("a deadline check");
         assert_eq!((check.kind, check.outcome, check.path.clone()), (Kind::Required, Outcome::Skipped, None));

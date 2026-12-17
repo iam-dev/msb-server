@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 
 use crate::fixtures::Fixtures;
 use crate::harness::Verdict;
-use crate::host::{FamilyImage, ProofCx};
+use crate::host::{CleanupStatus, FamilyImage, ProofCx};
 use crate::proofs::{FixtureNeed, ProofDef, RunSpec};
 
 #[derive(Parser)]
@@ -176,9 +176,19 @@ async fn receiver(listen: std::net::SocketAddr, token_file: &Path) -> Result<i32
 // run, all
 //--------------------------------------------------------------------------------------------------
 
-/// 2 if any report could not be written (the run's record is incomplete), otherwise `exit_code`.
-fn finish(verdicts: &[Verdict], write_errors: &[String]) -> i32 {
-    if write_errors.is_empty() { exit_code(verdicts) } else { 2 }
+/// The exit code of a run. Operational failures come first, because they are about the run and the
+/// host, not about what the proofs established: 2 if any report could not be written (the run's
+/// record is incomplete), else `host::EXIT_CLEANUP_FAILED` if any automatic cleanup failed (the
+/// run may have left sandboxes, volumes or stored secrets behind), otherwise `exit_code`. The
+/// verdicts are untouched either way: they are printed and stored in the reports.
+fn finish(verdicts: &[Verdict], write_errors: &[String], cleanup_errors: &[String]) -> i32 {
+    if !write_errors.is_empty() {
+        2
+    } else if !cleanup_errors.is_empty() {
+        host::EXIT_CLEANUP_FAILED
+    } else {
+        exit_code(verdicts)
+    }
 }
 
 /// 0 if every verdict is Pass or FallbackVerified; 1 if any is Fail; 3 otherwise. No verdicts at all
@@ -254,6 +264,7 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     let mut prepared: HashMap<&str, std::result::Result<FamilyImage, String>> = HashMap::new();
     let mut verdicts = Vec::new();
     let mut write_errors = Vec::new();
+    let mut cleanup_errors = Vec::new();
 
     for def in selected {
         let spec = run_spec(def, os, cli.supplementary).expect("selected proofs have a run here");
@@ -274,7 +285,14 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
         }
         let expected = (def.expected)(&cx.fixtures);
         let mut report = match (&why, &proof_cx) {
-            (None, Some(pcx)) => host::run_proof(def, pcx).await,
+            (None, Some(pcx)) => {
+                let run = host::run_proof(def, pcx).await;
+                if let CleanupStatus::Failed(e) = run.cleanup {
+                    eprintln!("{}: cleanup after the proof failed: {e}", def.id);
+                    cleanup_errors.push(format!("{}: {e}", def.id));
+                }
+                run.report
+            }
             (why, _) => host::skipped_inventory(def, &cx, why.as_deref().unwrap_or("not run")),
         };
         report.note(runtime_note.clone());
@@ -297,7 +315,15 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     if !write_errors.is_empty() {
         eprintln!("{} report(s) could not be written: {}", write_errors.len(), write_errors.join("; "));
     }
-    Ok(finish(&verdicts, &write_errors))
+    if !cleanup_errors.is_empty() {
+        eprintln!(
+            "cleanup failed after {} proof(s): sandboxes, volumes or stored secrets of run {} may remain; \
+             run `msb-proofs cleanup`",
+            cleanup_errors.len(),
+            cx.meta.run_id
+        );
+    }
+    Ok(finish(&verdicts, &write_errors, &cleanup_errors))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -373,10 +399,22 @@ mod tests {
     #[test]
     fn a_report_that_could_not_be_written_makes_the_run_exit_non_zero() {
         use Verdict::*;
-        assert_eq!(finish(&[Pass, Pass], &[]), 0);
-        assert_eq!(finish(&[Pass, Pass], &["P0-2: disk full".to_string()]), 2);
-        assert_eq!(finish(&[Fail], &["x".to_string()]), 2);
-        assert_eq!(finish(&[Inconclusive], &[]), 3);
+        assert_eq!(finish(&[Pass, Pass], &[], &[]), 0);
+        assert_eq!(finish(&[Pass, Pass], &["P0-2: disk full".to_string()], &[]), 2);
+        assert_eq!(finish(&[Fail], &["x".to_string()], &[]), 2);
+        assert_eq!(finish(&[Inconclusive], &[], &[]), 3);
+    }
+
+    #[test]
+    fn a_failed_cleanup_makes_the_run_exit_non_zero_whatever_the_verdicts() {
+        use Verdict::*;
+        let failed = ["P0-1: could not remove a sandbox".to_string()];
+        assert_eq!(finish(&[Pass, FallbackVerified], &[], &failed), 4);
+        assert_eq!(finish(&[Fail], &[], &failed), 4);
+        assert_eq!(finish(&[Inconclusive], &[], &failed), 4);
+        // An unwritten report is still the more serious problem.
+        assert_eq!(finish(&[Pass], &["x".to_string()], &failed), 2);
+        assert_eq!(host::EXIT_CLEANUP_FAILED, 4);
     }
 
     #[test]
