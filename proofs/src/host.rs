@@ -1058,6 +1058,24 @@ mod tests {
 
     // ---- I2: one runtime for preflight, metadata and every proof context ----
 
+    /// Against the real SDK (no VM needed): a context for a fresh home passes the isolation checks
+    /// and, once the runtime is pinned, resolves exactly the pinned pair.
+    #[test]
+    fn a_fresh_home_gets_an_isolated_context_on_the_pinned_runtime() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("proof-p0-0-1a2b3c4d-home");
+        let ctx = local_ctx(&home).expect("a fresh proof home is isolated");
+        let status = ctx.secret_store_status().unwrap();
+        assert_eq!(status.mode, SecretStoreMode::File);
+        assert_eq!(ctx.config().deployment_profile, Some(DeploymentProfile::SingleTenant));
+        if let Ok(pinned) = pinned_runtime() {
+            let ctx = local_ctx(&home).expect("the pinned runtime is what a proof context resolves");
+            let runtime = resolve_runtime(ctx.config()).unwrap();
+            assert_eq!(runtime.msb_path, pinned.msb_path);
+            assert_eq!(runtime.libkrunfw_path, pinned.libkrunfw_path);
+        }
+    }
+
     #[test]
     fn the_commit_is_embedded_at_build_time() {
         assert_eq!(commit_label("abc123", "false"), "abc123");
