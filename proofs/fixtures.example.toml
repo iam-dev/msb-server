@@ -1,0 +1,18 @@
+# Copy to fixtures.toml (git-ignored) and edit. Used with `--fixtures fixtures.toml`.
+# Controlled fixtures: hosts you run or control, reachable from this machine over HTTPS on 443.
+# No secret is ever sent to a host listed here except through `secret_receiver_url`.
+
+# Stands in for an LLM provider.
+provider_host = "api.provider.example.net"
+# Another host under the same registrable domain as provider_host.
+provider_sibling_host = "alt.provider.example.net"
+# That domain, with a leading dot. provider_host and provider_sibling_host must end with it.
+provider_suffix = ".provider.example.net"
+# A host on a different registrable domain AND different IP addresses from provider_host.
+control_host = "control.example.org"
+
+# Optional: an operator-run `msb-proofs receiver` behind your own public TLS (see `msb-proofs receiver --help`).
+# secret_receiver_url = "https://receiver.example.org"
+# Required with secret_receiver_url. A file readable only by its owner (chmod 600) holding the admin token.
+# A relative path is resolved against this file's directory.
+# secret_receiver_admin_token_file = "receiver-admin.token"
