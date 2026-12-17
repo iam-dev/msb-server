@@ -1,6 +1,19 @@
+mod fixtures;
+mod guest;
 mod harness;
+mod host;
+mod proofs;
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+
+use crate::fixtures::Fixtures;
+use crate::harness::Verdict;
+use crate::host::{FamilyImage, ProofCx};
+use crate::proofs::{FixtureNeed, ProofDef, RunSpec};
 
 #[derive(Parser)]
 #[command(name = "msb-proofs", about = "Technical proofs against microsandbox microVMs")]
@@ -10,7 +23,7 @@ struct Cli {
     keep: bool,
     /// Path to the fixtures file.
     #[arg(long, global = true)]
-    fixtures: Option<std::path::PathBuf>,
+    fixtures: Option<PathBuf>,
     /// Use public hostnames as stand-ins for provider and control hosts.
     #[arg(long, global = true)]
     public_fixtures: bool,
@@ -41,6 +54,9 @@ enum Command {
         #[command(subcommand)]
         action: HostNetAction,
     },
+    /// Create one sandbox, run `echo ok`, print `verify_tools`, and leave it behind for a cleanup check.
+    #[command(hide = true)]
+    Smoke,
 }
 
 #[derive(Subcommand)]
@@ -49,8 +65,229 @@ enum HostNetAction {
     Down,
 }
 
-fn main() {
-    let _cli = Cli::parse();
-    eprintln!("not implemented");
-    std::process::exit(1);
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let code = match dispatch(cli).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn dispatch(cli: Cli) -> Result<i32> {
+    match &cli.command {
+        Command::Preflight => Ok(print_preflight()),
+        Command::Run { id } => run_selected(&cli, Some(id)).await,
+        Command::All => run_selected(&cli, None).await,
+        Command::Cleanup => cleanup().await,
+        Command::Smoke => smoke().await,
+        Command::Report | Command::Receiver | Command::HostNet { .. } => {
+            eprintln!("not implemented");
+            Ok(1)
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// preflight, cleanup
+//--------------------------------------------------------------------------------------------------
+
+fn print_preflight() -> i32 {
+    let p = host::preflight();
+    println!("os: {}", p.os);
+    println!("arch: {}", p.arch);
+    println!("can_run_vms: {}", p.can_run_vms);
+    println!("runtime_installed: {}", p.runtime_installed);
+    println!(
+        "msb_runtime_version: {}",
+        p.msb_runtime_version.as_deref().unwrap_or("(none recorded)")
+    );
+    for problem in &p.problems {
+        println!("problem: {problem}");
+    }
+    if p.problems.is_empty() { 0 } else { 2 }
+}
+
+async fn cleanup() -> Result<i32> {
+    match host::cleanup_all().await {
+        Ok(removed) if removed.is_empty() => println!("nothing to remove"),
+        Ok(removed) => removed.iter().for_each(|line| println!("removed {line}")),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+//--------------------------------------------------------------------------------------------------
+// run, all
+//--------------------------------------------------------------------------------------------------
+
+/// 0 if every verdict is Pass or FallbackVerified; 1 if any is Fail; 3 otherwise. No verdicts at all
+/// proves nothing, so it is 3.
+fn exit_code(verdicts: &[Verdict]) -> i32 {
+    if verdicts.contains(&Verdict::Fail) {
+        1
+    } else if !verdicts.is_empty()
+        && verdicts.iter().all(|v| matches!(v, Verdict::Pass | Verdict::FallbackVerified)) {
+        0
+    } else {
+        3
+    }
+}
+
+/// The run this host does of a proof in this mode, if the manifest has one.
+fn run_spec<'a>(def: &'a ProofDef, os: &str, supplementary: bool) -> Option<&'a RunSpec> {
+    def.runs.iter().find(|r| r.os == os && r.approval != supplementary)
+}
+
+/// Why a run cannot start for lack of fixtures, if it cannot.
+fn fixtures_problem(need: &FixtureNeed, fx: &Fixtures) -> Option<String> {
+    match need {
+        FixtureNeed::Controlled if fx.mode != "controlled" => {
+            Some(format!("this run needs controlled fixtures, but the fixtures mode is {:?}", fx.mode))
+        }
+        FixtureNeed::AnyDeclared if fx.mode == "none" => {
+            Some("this run needs declared fixtures, but none are declared".to_string())
+        }
+        _ => None,
+    }
+}
+
+async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
+    if cli.fixtures.is_some() || cli.public_fixtures {
+        bail!("fixture loading is not implemented yet; run without --fixtures and --public-fixtures");
+    }
+    let os = std::env::consts::OS;
+    let registry = proofs::registry();
+    let mode = if cli.supplementary { "supplementary" } else { "approval" };
+    let selected: Vec<&ProofDef> = match id {
+        Some(id) => {
+            let def = registry
+                .iter()
+                .find(|d| d.id.eq_ignore_ascii_case(id))
+                .ok_or_else(|| {
+                    let ids: Vec<_> = registry.iter().map(|d| d.id).collect();
+                    anyhow!("no proof {id:?}; known proofs: {}", ids.join(", "))
+                })?;
+            if run_spec(def, os, cli.supplementary).is_none() {
+                bail!("{} has no {mode} run on {os}", def.id);
+            }
+            vec![def]
+        }
+        None => registry.iter().filter(|d| run_spec(d, os, cli.supplementary).is_some()).collect(),
+    };
+
+    let out_base = Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
+    let mut cx = host::make_cx(&out_base, Fixtures::none(), cli.keep).await?;
+    cx.meta.supplementary = cli.supplementary;
+    println!("run {} ({mode}, {} proofs) -> {}", cx.meta.run_id, selected.len(), cx.out_dir.display());
+
+    let pre = host::preflight();
+    let blocked = (!pre.problems.is_empty()).then(|| pre.problems.join("; "));
+    let mut prepared: HashMap<&str, std::result::Result<FamilyImage, String>> = HashMap::new();
+    let mut verdicts = Vec::new();
+
+    for def in selected {
+        let spec = run_spec(def, os, cli.supplementary).expect("selected proofs have a run here");
+        let mut why = blocked.clone().or_else(|| fixtures_problem(&spec.fixtures, &cx.fixtures));
+        let mut proof_cx: Option<ProofCx> = None;
+        if why.is_none() {
+            if !prepared.contains_key(def.image_family) {
+                let outcome = host::prepare_family(&cx, def.image_family).await.map_err(|e| format!("{e:#}"));
+                prepared.insert(def.image_family, outcome);
+            }
+            match &prepared[def.image_family] {
+                Ok(image) => proof_cx = Some(cx.for_family(def.image_family, image)),
+                Err(reason) => why = Some(reason.clone()),
+            }
+        }
+        let expected = (def.expected)(&cx.fixtures);
+        let report = match (&why, &proof_cx) {
+            (None, Some(pcx)) => host::run_proof(def, pcx).await,
+            (why, _) => host::skipped_inventory(def, &cx, why.as_deref().unwrap_or("not run")),
+        };
+        let verdict = report.verdict(&expected);
+        let path = host::write_report(&cx, &report)?;
+        println!("{} {verdict} -> {}", def.id, path.display());
+        if verdict != Verdict::Pass && verdict != Verdict::FallbackVerified {
+            for note in &report.notes {
+                println!("  {note}");
+            }
+        }
+        verdicts.push(verdict);
+    }
+    Ok(exit_code(&verdicts))
+}
+
+//--------------------------------------------------------------------------------------------------
+// smoke
+//--------------------------------------------------------------------------------------------------
+
+/// A hands-on check for a KVM host: create a proof sandbox, run `echo ok`, print what `verify_tools`
+/// found, and exit without cleaning up so `cleanup` can be checked against it.
+async fn smoke() -> Result<i32> {
+    let out_base = Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
+    let cx = host::make_cx(&out_base, Fixtures::none(), true).await?;
+    let name = cx.name("P0-0", "smoke");
+    let home = cx.home("P0-0");
+    let ctx = host::local_ctx(&home)?;
+    let sb = host::timed("image pull and sandbox create", host::PULL_LIMIT, async {
+        microsandbox::Sandbox::ctx(&ctx)
+            .builder(name.clone())
+            .image(cx.image.as_str())
+            .create()
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    })
+    .await?;
+    let (code, stdout, stderr) = guest::sh(&sb, "echo ok").await?;
+    if code != 0 || stdout.trim() != "ok" {
+        bail!("`echo ok` gave exit {code}, stdout {:?}, stderr {:?}", stdout.trim(), stderr.trim());
+    }
+    let missing = guest::verify_tools(&sb).await?;
+    println!("sandbox {name} in {}", home.display());
+    println!("verify_tools missing: {missing:?}");
+    // Deliberately no cleanup, and no destructor: `msb-proofs cleanup` is what is being exercised.
+    std::process::exit(if missing.is_empty() { 0 } else { 1 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_follows_the_verdicts() {
+        use Verdict::*;
+        assert_eq!(exit_code(&[Pass, FallbackVerified]), 0);
+        assert_eq!(exit_code(&[Pass, Inconclusive]), 3);
+        assert_eq!(exit_code(&[Inconclusive, Inconclusive]), 3);
+        assert_eq!(exit_code(&[Pass, Inconclusive, Fail]), 1);
+        assert_eq!(exit_code(&[Fail]), 1);
+        assert_eq!(exit_code(&[]), 3);
+    }
+
+    #[test]
+    fn run_spec_matches_os_and_approval_mode() {
+        let reg = proofs::registry();
+        let p01 = reg.iter().find(|d| d.id == "P0-1").unwrap();
+        assert!(run_spec(p01, "linux", false).is_some());
+        assert!(run_spec(p01, "linux", true).is_none());
+        assert!(run_spec(p01, "macos", true).is_some());
+        assert!(run_spec(p01, "macos", false).is_none());
+        let p10 = reg.iter().find(|d| d.id == "P0-10").unwrap();
+        assert!(run_spec(p10, "macos", false).is_some());
+    }
+
+    #[test]
+    fn manifest_has_the_ten_proofs() {
+        let ids: Vec<_> = proofs::registry().iter().map(|d| d.id).collect();
+        assert_eq!(ids, ["P0-1", "P0-2", "P0-3", "P0-4", "P0-5", "P0-6", "P0-10", "P1-7", "P1-8", "P2-9"]);
+        assert_eq!(proofs::registry().iter().filter(|d| d.mandatory).count(), 7);
+    }
 }
