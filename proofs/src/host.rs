@@ -195,14 +195,86 @@ impl ProofCx {
 }
 
 /// A `LocalContext` for one proof home: single-tenant, with stored secrets in the home's own file
-/// store so that removing the home removes them.
+/// store so that removing the home removes them. `Err` if the operator's config or managed policy
+/// moves the home or any of its data directories elsewhere.
 pub fn local_ctx(home: &Path) -> Result<LocalContext> {
-    LocalContext::builder()
+    let ctx = LocalContext::builder()
         .home(home)
         .secret_store(SecretStoreMode::File)
         .deployment_profile(DeploymentProfile::SingleTenant)
         .build()
-        .map_err(|e| anyhow!("{e}"))
+        .map_err(|e| anyhow!("{e}"))?;
+    // The operator's user config and managed policy still layer over the builder; refuse a context
+    // that would keep any proof data outside the home (it would see the operator's sandboxes, and
+    // removing the home would not remove stored secrets).
+    let cfg = ctx.config();
+    ensure_within(
+        home,
+        &[
+            ("home", cfg.home()),
+            ("sandboxes", cfg.sandboxes_dir()),
+            ("volumes", cfg.volumes_dir()),
+            ("snapshots", cfg.snapshots_dir()),
+            ("logs", cfg.logs_dir()),
+            ("cache", cfg.cache_dir()),
+            ("secrets", cfg.secrets_dir()),
+            ("run", cfg.run_dir()),
+        ],
+    )?;
+    Ok(ctx)
+}
+
+
+/// Resolve `p` for comparison: absolute, `.`/`..` removed lexically, and the deepest existing
+/// ancestor canonicalised (so symlinks in it are followed).
+fn resolve_for_compare(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let mut norm = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    // Canonicalise the deepest ancestor that exists; keep the rest as written.
+    let mut tail = Vec::new();
+    let mut base = norm.clone();
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (base.file_name().map(|n| n.to_owned()), base.parent().map(Path::to_path_buf)) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                base = parent;
+            }
+            _ => return norm,
+        }
+    }
+}
+
+/// Every `(label, path)` must lie inside `home`; otherwise an error naming the path.
+fn ensure_within(home: &Path, paths: &[(&str, PathBuf)]) -> Result<()> {
+    let home_real = resolve_for_compare(home);
+    for (label, path) in paths {
+        if !resolve_for_compare(path).starts_with(&home_real) {
+            bail!(
+                "the microsandbox {label} path {} is outside the proof home {}: the operator's \
+                 microsandbox config or managed policy redirects it",
+                path.display(),
+                home.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -711,5 +783,61 @@ mod tests {
         assert!(report.unexpected(&(def.expected)(&cx.fixtures)).is_empty());
         assert_eq!(report.verdict(&(def.expected)(&cx.fixtures)), crate::harness::Verdict::Inconclusive);
         assert!(report.notes.iter().any(|n| n.contains("no kvm")));
+    }
+
+    #[test]
+    fn paths_inside_the_home_are_accepted() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        std::fs::create_dir(&home).unwrap();
+        let ok = ensure_within(
+            &home,
+            &[("home", home.clone()), ("secrets", home.join("secrets")), ("cache", home.join("a/b/cache"))],
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[test]
+    fn a_path_outside_the_home_is_refused_and_named() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        std::fs::create_dir(&home).unwrap();
+        let other = t.path().join("elsewhere/secrets");
+        let err = ensure_within(&home, &[("secrets", other.clone())]).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(&other.display().to_string()), "{text}");
+        assert!(text.contains("config or managed policy redirects"), "{text}");
+    }
+
+    #[test]
+    fn a_dotdot_escape_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        std::fs::create_dir(&home).unwrap();
+        let sneaky = home.join("volumes/../../outside");
+        assert!(ensure_within(&home, &[("volumes", sneaky)]).is_err());
+        // a sibling that merely shares the name prefix is outside too
+        assert!(ensure_within(&home, &[("logs", t.path().join("h2/logs"))]).is_err());
+    }
+
+    #[test]
+    fn a_symlink_out_of_the_home_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        std::fs::create_dir(&home).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("cache")).unwrap();
+        assert!(ensure_within(&home, &[("cache", home.join("cache"))]).is_err());
+    }
+
+    #[test]
+    fn a_redirected_home_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        let other = t.path().join("other");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        assert!(ensure_within(&home, &[("home", other)]).is_err());
     }
 }

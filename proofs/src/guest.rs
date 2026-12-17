@@ -6,10 +6,9 @@
 // Several helpers are consumed by the proofs added in later tasks.
 #![allow(dead_code)]
 
-use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use microsandbox::Sandbox;
 
 use crate::host::{GUEST_LIMIT, PROBE_LIMIT, timed};
@@ -111,7 +110,7 @@ pub async fn verify_tools(sb: &Sandbox) -> Result<Vec<String>> {
     note("wget -S -T 5 -O - with a custom header", check_wget(sb).await);
     note("ps", check_ps(sb).await);
     note("filesystem read of file bytes", check_fs_read(sb).await);
-    note("tty and stty size inside an attached PTY", check_pty(sb).await);
+    note("tty and stty size inside an exec PTY", check_pty(sb).await);
     Ok(missing)
 }
 
@@ -187,32 +186,25 @@ async fn check_fs_read(sb: &Sandbox) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// `sb.attach` bridges the host terminal, so it needs one; the guest's answers are written to a file
-/// inside the guest (its stdout would go to the host terminal) and read back.
+/// A real guest PTY from the exec builder's `.tty(true)`. `Sandbox::attach` is not used: it needs a
+/// terminal on the host's stdin (so every non-interactive run would fail) and forwards the
+/// operator's keystrokes into the guest. With a PTY, stdout and stderr arrive merged on stdout.
 async fn check_pty(sb: &Sandbox) -> Result<Option<String>> {
-    if !std::io::stdin().is_terminal() {
-        return Ok(Some(
-            "the SDK's attach call needs a terminal on the host's stdin; run from an interactive terminal"
-                .to_string(),
-        ));
-    }
-    let script = "tty >/tmp/proof-pty.txt 2>&1; stty size >>/tmp/proof-pty.txt 2>&1";
-    let exit = timed("guest pty attach", GUEST_LIMIT, async {
-        sb.attach("sh", ["-c", script]).await.map_err(|e| anyhow!("{e}"))
+    let out = timed("guest pty exec", GUEST_LIMIT, async {
+        sb.exec_with("sh", |e| e.args(["-c", "tty; stty size"]).tty(true))
+            .await
+            .map_err(|e| anyhow!("{e}"))
     })
     .await?;
-    let text = timed("guest pty read", GUEST_LIMIT, async {
-        sb.fs().read_to_string("/tmp/proof-pty.txt").await.map_err(|e| anyhow!("{e}"))
-    })
-    .await
-    .context("reading what the PTY session wrote")?;
+    let text = String::from_utf8_lossy(out.stdout_bytes()).into_owned();
     let mut lines = text.lines();
     let tty_ok = lines.next().is_some_and(is_pts_path);
     let size_ok = lines.next().and_then(parse_stty_size).is_some();
-    if exit == 0 && tty_ok && size_ok {
+    let code = out.status().code;
+    if code == 0 && tty_ok && size_ok {
         Ok(None)
     } else {
-        Ok(Some(format!("attach exited {exit}, the session wrote {:?}", text.trim())))
+        Ok(Some(format!("exit {code}, the PTY session printed {:?}", text.trim())))
     }
 }
 
