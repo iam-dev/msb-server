@@ -542,6 +542,7 @@ impl ReceiverHandle for RemoteReceiver {
 pub const METADATA_ADDR: &str = "169.254.169.254";
 const METADATA_PORT: u16 = 80;
 pub const HOST_NET_PID_FILE: &str = "/run/msb-proofs-host-net.pid";
+pub const HOST_NET_STATE_FILE: &str = "/run/msb-proofs-host-net.state";
 
 /// Whether something answers on the metadata address. The proof runner only ever calls this.
 pub async fn metadata_service_answers() -> bool {
@@ -583,12 +584,91 @@ pub fn remove_pid_file(path: &Path) -> AResult<bool> {
     }
 }
 
-/// Whether `pid` is a live `msb-proofs host-net serve` process (so a recycled pid is never killed).
-fn is_host_net_process(pid: u32) -> bool {
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
-        let text = String::from_utf8_lossy(&raw).replace('\0', " ");
-        text.contains("msb-proofs") && text.contains("host-net") && text.contains("serve")
-    })
+/// What `host-net up` recorded: whether it added the address, and the listener it started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNetState {
+    pub address_added: bool,
+    pub pid: Option<u32>,
+}
+
+pub fn render_state(state: &HostNetState) -> String {
+    let mut out = format!("address_added={}\n", state.address_added);
+    if let Some(pid) = state.pid {
+        out.push_str(&format!("pid={pid}\n"));
+    }
+    out
+}
+
+pub fn parse_state(text: &str) -> Option<HostNetState> {
+    let (mut added, mut pid) = (None, None);
+    for line in text.lines() {
+        match line.split_once('=')? {
+            ("address_added", "true") => added = Some(true),
+            ("address_added", "false") => added = Some(false),
+            ("pid", v) => pid = Some(v.parse().ok()?),
+            _ => return None,
+        }
+    }
+    Some(HostNetState { address_added: added?, pid })
+}
+
+pub fn read_state_file(path: &Path) -> Option<HostNetState> {
+    parse_state(&std::fs::read_to_string(path).ok()?)
+}
+
+pub fn write_state_file(path: &Path, state: &HostNetState) -> AResult<()> {
+    std::fs::write(path, render_state(state)).with_context(|| format!("writing {}", path.display()))
+}
+
+/// What `host-net down` will do, decided from the recorded state alone. The address is deleted only
+/// if `up` recorded adding it; a process is killed only if it is provably the listener `up` started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownActions {
+    pub delete_address: bool,
+    pub kill_pid: Option<u32>,
+    pub notes: Vec<String>,
+}
+
+pub fn decide_down(state: Option<&HostNetState>, pid_is_ours: bool) -> DownActions {
+    let mut a = DownActions { delete_address: false, kill_pid: None, notes: Vec::new() };
+    let Some(state) = state else {
+        a.notes.push(format!(
+            "no record that host-net up ran: deleting nothing and killing nothing (any {METADATA_ADDR} address was not added by us)"
+        ));
+        return a;
+    };
+    match (state.pid, pid_is_ours) {
+        (Some(pid), true) => a.kill_pid = Some(pid),
+        (Some(pid), false) => a.notes.push(format!(
+            "pid {pid} is not the listener host-net up started (gone, or reused by another process): not killing it"
+        )),
+        (None, _) => a.notes.push("no listener pid was recorded".to_string()),
+    }
+    if state.address_added {
+        a.delete_address = true;
+    } else {
+        a.notes.push(format!("host-net up did not add {METADATA_ADDR}/32 to lo: leaving the address alone"));
+    }
+    a
+}
+
+/// Whether a process is the listener `up` starts: its executable is `our_exe` and its arguments are
+/// exactly `<argv0> host-net serve`.
+pub fn process_matches(exe: Option<&Path>, argv: &[String], our_exe: &Path) -> bool {
+    exe == Some(our_exe) && argv.len() == 3 && argv[1] == "host-net" && argv[2] == "serve"
+}
+
+/// Whether `pid` is, by `/proc`, the `host-net serve` process of this very executable.
+fn is_our_listener(pid: u32) -> bool {
+    let Ok(our_exe) = std::env::current_exe() else { return false };
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    let argv: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    process_matches(exe.as_deref(), &argv, &our_exe)
 }
 
 async fn ip_lo(verb: &str) -> AResult<()> {
@@ -604,20 +684,28 @@ async fn ip_lo(verb: &str) -> AResult<()> {
     }
 }
 
-/// `sudo msb-proofs host-net up`: add the address to `lo` and start the listener under a pid file.
+/// `sudo msb-proofs host-net up`: add the address to `lo` and start the listener. What it did is
+/// recorded in the state file, which is all `down` will undo.
 pub async fn host_net_up() -> AResult<()> {
     if !cfg!(target_os = "linux") {
         bail!("host-net is for Linux hosts; macOS needs no metadata address");
     }
     let pid_file = Path::new(HOST_NET_PID_FILE);
-    let pid = read_pid_file(pid_file);
-    decide_up(metadata_service_answers().await, pid, pid.is_some_and(is_host_net_process))
+    let state_file = Path::new(HOST_NET_STATE_FILE);
+    let pid = read_state_file(state_file).and_then(|s| s.pid);
+    decide_up(metadata_service_answers().await, pid, pid.is_some_and(is_our_listener))
         .map_err(|e| anyhow!(e))?;
     ip_lo("add").await?;
+    // From here the address is ours; record that before anything else can fail.
+    let mut state = HostNetState { address_added: true, pid: None };
+    if let Err(e) = write_state_file(state_file, &state) {
+        let _ = ip_lo("del").await;
+        return Err(e);
+    }
     let started = (|| -> AResult<u32> {
         use std::os::unix::process::CommandExt;
         let exe = std::env::current_exe()?;
-        let child = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(["host-net", "serve"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -626,13 +714,22 @@ pub async fn host_net_up() -> AResult<()> {
             .spawn()
             .context("starting the metadata listener")?;
         let pid = child.id();
-        write_pid_file(pid_file, pid)?;
+        state.pid = Some(pid);
+        let recorded = write_state_file(state_file, &state).and_then(|_| write_pid_file(pid_file, pid));
+        if let Err(e) = recorded {
+            // The child must not outlive a failed record: nothing could stop it later.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
         Ok(pid)
     })();
     let pid = match started {
         Ok(pid) => pid,
         Err(e) => {
             let _ = ip_lo("del").await;
+            let _ = remove_pid_file(state_file);
+            let _ = remove_pid_file(pid_file);
             return Err(e);
         }
     };
@@ -646,24 +743,34 @@ pub async fn host_net_up() -> AResult<()> {
     bail!("host-net started pid {pid} but nothing answers at {METADATA_ADDR}:{METADATA_PORT}; run `host-net down`")
 }
 
-/// `sudo msb-proofs host-net down`: stop the listener and remove the address. Safe to repeat.
+/// `sudo msb-proofs host-net down`: undo exactly what `up` recorded, and say what was and was not
+/// done. The state file goes only after its actions have been carried out.
 pub async fn host_net_down() -> AResult<()> {
     let pid_file = Path::new(HOST_NET_PID_FILE);
-    match read_pid_file(pid_file) {
-        Some(pid) if is_host_net_process(pid) => {
-            let status = tokio::process::Command::new("kill").arg(pid.to_string()).status().await?;
-            if !status.success() {
-                bail!("could not stop host-net listener pid {pid}");
-            }
-            println!("host-net down: stopped listener pid {pid}");
-        }
-        Some(pid) => println!("host-net down: pid {pid} is not a host-net listener; leaving it alone"),
-        None => println!("host-net down: no listener recorded"),
+    let state_file = Path::new(HOST_NET_STATE_FILE);
+    let state = read_state_file(state_file);
+    let actions = decide_down(state.as_ref(), state.as_ref().and_then(|s| s.pid).is_some_and(is_our_listener));
+    for note in &actions.notes {
+        println!("host-net down: {note}");
     }
-    remove_pid_file(pid_file)?;
-    match ip_lo("del").await {
-        Ok(()) => println!("host-net down: removed {METADATA_ADDR}/32 from lo"),
-        Err(e) => println!("host-net down: {e:#}"),
+    if let Some(pid) = actions.kill_pid {
+        let status = tokio::process::Command::new("kill").arg(pid.to_string()).status().await?;
+        if !status.success() {
+            bail!("could not stop host-net listener pid {pid}; state kept so `down` can be repeated");
+        }
+        println!("host-net down: stopped listener pid {pid}");
+    } else {
+        println!("host-net down: no process was killed");
+    }
+    if actions.delete_address {
+        ip_lo("del").await.map_err(|e| anyhow!("{e:#}; state kept so `down` can be repeated"))?;
+        println!("host-net down: removed {METADATA_ADDR}/32 from lo");
+    } else {
+        println!("host-net down: {METADATA_ADDR}/32 was not touched");
+    }
+    if state.is_some() {
+        remove_pid_file(state_file)?;
+        remove_pid_file(pid_file)?;
     }
     Ok(())
 }
@@ -730,6 +837,62 @@ mod pure_tests {
         }
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
         assert_eq!(read_admin_token(&p).unwrap(), b"s3cr3t-admin");
+    }
+
+    #[test]
+    fn down_with_no_state_does_nothing_and_says_so() {
+        let a = decide_down(None, true);
+        assert!(!a.delete_address && a.kill_pid.is_none());
+        assert!(a.notes.iter().any(|n| n.contains("no record")), "{a:?}");
+    }
+
+    #[test]
+    fn down_undoes_only_what_up_recorded() {
+        let added = HostNetState { address_added: true, pid: Some(41) };
+        let a = decide_down(Some(&added), true);
+        assert!(a.delete_address && a.kill_pid == Some(41), "{a:?}");
+        let a = decide_down(Some(&added), false);
+        assert!(a.delete_address && a.kill_pid.is_none(), "{a:?}");
+        assert!(a.notes.iter().any(|n| n.contains("not the listener")), "{a:?}");
+        let not_added = HostNetState { address_added: false, pid: Some(41) };
+        let a = decide_down(Some(&not_added), true);
+        assert!(!a.delete_address, "{a:?}");
+        assert!(a.notes.iter().any(|n| n.contains("did not add")), "{a:?}");
+        let no_pid = HostNetState { address_added: true, pid: None };
+        let a = decide_down(Some(&no_pid), false);
+        assert!(a.delete_address && a.kill_pid.is_none(), "{a:?}");
+    }
+
+    #[test]
+    fn process_identity_needs_exe_and_exact_arguments() {
+        let exe = Path::new("/usr/bin/msb-proofs");
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ok = argv(&["/usr/bin/msb-proofs", "host-net", "serve"]);
+        assert!(process_matches(Some(exe), &ok, exe));
+        assert!(!process_matches(Some(Path::new("/bin/sleep")), &ok, exe), "other exe");
+        assert!(!process_matches(None, &ok, exe), "exe unreadable");
+        assert!(!process_matches(Some(exe), &argv(&["x", "host-net", "serve", "extra"]), exe));
+        assert!(!process_matches(Some(exe), &argv(&["x", "host-net"]), exe));
+        assert!(!process_matches(Some(exe), &argv(&["x", "--keep", "host-net", "serve"]), exe));
+        assert!(!process_matches(Some(exe), &argv(&["x", "host-net", "up"]), exe));
+    }
+
+    #[test]
+    fn state_file_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("host-net.state");
+        assert_eq!(read_state_file(&p), None);
+        for st in [
+            HostNetState { address_added: true, pid: Some(4242) },
+            HostNetState { address_added: false, pid: None },
+            HostNetState { address_added: true, pid: None },
+        ] {
+            write_state_file(&p, &st).unwrap();
+            assert_eq!(read_state_file(&p), Some(st));
+        }
+        std::fs::write(&p, "garbage").unwrap();
+        assert_eq!(read_state_file(&p), None);
+        assert_eq!(parse_state("address_added=yes\n"), None);
     }
 
     #[test]
