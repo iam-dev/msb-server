@@ -129,6 +129,11 @@ impl Scope<'_> {
     }
 }
 
+/// A check satisfies an inventory entry only when id, path and kind all agree.
+fn matches(c: &Check, e: &Expected) -> bool {
+    c.id == e.id && c.path.as_deref() == e.path && c.kind == e.kind
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PathState {
     Satisfied,
@@ -164,7 +169,7 @@ impl ProofReport {
     pub fn missing(&self, expected: &[Expected]) -> Vec<String> {
         expected
             .iter()
-            .filter(|e| !self.checks.iter().any(|c| c.id == e.id))
+            .filter(|e| !self.checks.iter().any(|c| matches(c, e)))
             .map(|e| e.id.to_string())
             .collect()
     }
@@ -173,7 +178,7 @@ impl ProofReport {
     pub fn unexpected(&self, expected: &[Expected]) -> Vec<String> {
         self.checks
             .iter()
-            .filter(|c| !expected.iter().any(|e| e.id == c.id))
+            .filter(|c| !expected.iter().any(|e| matches(c, e)))
             .map(|c| c.id.clone())
             .collect()
     }
@@ -586,6 +591,45 @@ mod tests {
         r.on(Some("primary")).observe("o", "o", "only an observation");
         assert_eq!(r.selected_path(&[]), None);
         assert_eq!(r.verdict(&[]), Verdict::Inconclusive);
+    }
+
+    // ---- completeness matches id, path and kind ----
+
+    #[test]
+    fn same_id_expected_on_two_paths_needs_both() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("same", "c", true, "");
+        let e = [
+            exp("same", Some("primary"), Kind::Required),
+            exp("same", Some("fallback"), Kind::Required),
+        ];
+        assert_eq!(r.missing(&e), vec!["same".to_string()]);
+        assert!(r.unexpected(&e).is_empty());
+        assert_eq!(r.verdict(&e), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn wrong_kind_counts_as_missing_and_unexpected() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        r.on(None).observe("b", "b", "recorded as observation");
+        let e = [exp("a", None, Kind::Required), exp("b", None, Kind::Required)];
+        assert_eq!(r.missing(&e), vec!["b".to_string()]);
+        assert_eq!(r.unexpected(&e), vec!["b".to_string()]);
+        assert_eq!(r.verdict(&e), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn render_lists_missing_and_unexpected_checks() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        r.on(None).observe("b", "b", "wrong kind");
+        let e = vec![exp("a", None, Kind::Required), exp("b", None, Kind::Required)];
+        let md = render_markdown(&[(r, e)], &[]);
+        assert!(md.contains("Missing expected checks: b"), "{md}");
+        assert!(md.contains("Unexpected checks: b"), "{md}");
     }
 
     // ---- rendering ----
