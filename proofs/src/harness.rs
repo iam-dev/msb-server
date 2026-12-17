@@ -1,0 +1,636 @@
+//! Checks, paths, verdicts, the expected-check inventory and Markdown rendering.
+
+// Consumed by the proof modules added in later tasks; the CLI skeleton does not use it yet.
+#![allow(dead_code)]
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Required,
+    KnownLimit,
+    Observation,
+}
+
+/// `Recorded` is used only for `Observation` checks.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Fail,
+    Skipped,
+    Recorded,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathRole {
+    Primary,
+    Fallback,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    FallbackVerified,
+    Fail,
+    Inconclusive,
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Verdict::Pass => "Pass",
+            Verdict::FallbackVerified => "FallbackVerified",
+            Verdict::Fail => "Fail",
+            Verdict::Inconclusive => "Inconclusive",
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Check {
+    pub id: String,
+    pub path: Option<String>,
+    pub kind: Kind,
+    pub claim: String,
+    pub outcome: Outcome,
+    pub detail: String,
+}
+
+/// One entry of a proof's expected-check inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expected {
+    pub id: &'static str,
+    pub path: Option<&'static str>,
+    pub kind: Kind,
+}
+
+/// Reproducibility data for a run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RunMeta {
+    pub run_id: String,
+    pub started_at: String,
+    pub os: String,
+    pub arch: String,
+    pub kernel: String,
+    pub msb_runtime_version: String,
+    pub msb_sdk_version: String,
+    pub image_family: String,
+    pub image_digest: String,
+    pub proofs_commit: String,
+    pub fixtures_mode: String,
+    pub supplementary: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProofReport {
+    pub proof: String,
+    pub title: String,
+    pub meta: RunMeta,
+    pub paths: Vec<(String, PathRole)>,
+    pub checks: Vec<Check>,
+    pub notes: Vec<String>,
+}
+
+/// Records checks against one path (or the common checks when `path` is `None`).
+pub struct Scope<'a> {
+    report: &'a mut ProofReport,
+    path: Option<String>,
+}
+
+impl Scope<'_> {
+    fn push(&mut self, id: &str, kind: Kind, claim: &str, outcome: Outcome, detail: String) {
+        self.report.checks.push(Check {
+            id: id.to_string(),
+            path: self.path.clone(),
+            kind,
+            claim: claim.to_string(),
+            outcome,
+            detail,
+        });
+    }
+
+    pub fn require(&mut self, id: &str, claim: &str, ok: bool, detail: impl Into<String>) {
+        let outcome = if ok { Outcome::Pass } else { Outcome::Fail };
+        self.push(id, Kind::Required, claim, outcome, detail.into());
+    }
+
+    pub fn skip(&mut self, id: &str, claim: &str, why: impl Into<String>) {
+        self.push(id, Kind::Required, claim, Outcome::Skipped, why.into());
+    }
+
+    /// `holds == false` records the limitation as present; it never changes a verdict.
+    pub fn known_limit(&mut self, id: &str, claim: &str, holds: bool, detail: impl Into<String>) {
+        let outcome = if holds { Outcome::Pass } else { Outcome::Fail };
+        self.push(id, Kind::KnownLimit, claim, outcome, detail.into());
+    }
+
+    pub fn observe(&mut self, id: &str, what: &str, detail: impl Into<String>) {
+        self.push(id, Kind::Observation, what, Outcome::Recorded, detail.into());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathState {
+    Satisfied,
+    Failed,
+    Undecided,
+}
+
+impl ProofReport {
+    pub fn new(proof: &str, title: &str, meta: &RunMeta) -> Self {
+        ProofReport {
+            proof: proof.to_string(),
+            title: title.to_string(),
+            meta: meta.clone(),
+            paths: Vec::new(),
+            checks: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn declare_path(&mut self, name: &str, role: PathRole) {
+        self.paths.push((name.to_string(), role));
+    }
+
+    pub fn on(&mut self, path: Option<&str>) -> Scope<'_> {
+        Scope { report: self, path: path.map(str::to_string) }
+    }
+
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.notes.push(text.into());
+    }
+
+    /// Expected check ids absent from the report, in inventory order.
+    pub fn missing(&self, expected: &[Expected]) -> Vec<String> {
+        expected
+            .iter()
+            .filter(|e| !self.checks.iter().any(|c| c.id == e.id))
+            .map(|e| e.id.to_string())
+            .collect()
+    }
+
+    /// Check ids in the report that the inventory does not list, in report order.
+    pub fn unexpected(&self, expected: &[Expected]) -> Vec<String> {
+        self.checks
+            .iter()
+            .filter(|c| !expected.iter().any(|e| e.id == c.id))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    fn required<'a>(&'a self, path: Option<&'a str>) -> impl Iterator<Item = &'a Check> {
+        self.checks
+            .iter()
+            .filter(move |c| c.kind == Kind::Required && c.path.as_deref() == path)
+    }
+
+    fn path_state(&self, name: &str) -> PathState {
+        let mut any = false;
+        let mut all_pass = true;
+        for c in self.required(Some(name)) {
+            any = true;
+            match c.outcome {
+                Outcome::Fail => return PathState::Failed,
+                Outcome::Pass => {}
+                _ => all_pass = false,
+            }
+        }
+        if any && all_pass { PathState::Satisfied } else { PathState::Undecided }
+    }
+
+    /// Rule 6: the Primary if satisfied, else the first satisfied Fallback.
+    pub fn selected_path(&self, _expected: &[Expected]) -> Option<String> {
+        let primary = self.paths.iter().find(|(_, r)| *r == PathRole::Primary);
+        if let Some((name, _)) = primary {
+            if self.path_state(name) == PathState::Satisfied {
+                return Some(name.clone());
+            }
+        }
+        self.paths
+            .iter()
+            .find(|(n, r)| *r == PathRole::Fallback && self.path_state(n) == PathState::Satisfied)
+            .map(|(n, _)| n.clone())
+    }
+
+    /// The single verdict rule (see the plan's "Verdict rule").
+    pub fn verdict(&self, expected: &[Expected]) -> Verdict {
+        // 1. Completeness.
+        if !self.missing(expected).is_empty() {
+            return Verdict::Inconclusive;
+        }
+        // 2 is implicit: only Required checks are consulted below.
+        // 3. Common Required checks.
+        if self.required(None).any(|c| c.outcome == Outcome::Fail) {
+            return Verdict::Fail;
+        }
+        if self.required(None).any(|c| c.outcome == Outcome::Skipped) {
+            return Verdict::Inconclusive;
+        }
+        // 5. No declared paths: judged on common checks.
+        if self.paths.is_empty() {
+            return if self.required(None).next().is_some() {
+                Verdict::Pass
+            } else {
+                Verdict::Inconclusive
+            };
+        }
+        // 6 and 7.
+        if let Some(sel) = self.selected_path(expected) {
+            let is_primary = self.paths.iter().any(|(n, r)| *n == sel && *r == PathRole::Primary);
+            return if is_primary { Verdict::Pass } else { Verdict::FallbackVerified };
+        }
+        if self.paths.iter().all(|(n, _)| self.path_state(n) == PathState::Failed) {
+            Verdict::Fail
+        } else {
+            Verdict::Inconclusive
+        }
+    }
+
+    fn count(&self, kind: Kind, outcome: Option<Outcome>) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.kind == kind && outcome.is_none_or(|o| c.outcome == o))
+            .count()
+    }
+}
+
+/// Escape a table cell: pipes are escaped, newlines become spaces.
+fn cell(s: &str) -> String {
+    s.replace('|', "\\|").replace("\r\n", " ").replace(['\n', '\r'], " ")
+}
+
+fn outcome_str(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Pass => "Pass",
+        Outcome::Fail => "Fail",
+        Outcome::Skipped => "Skipped",
+        Outcome::Recorded => "Recorded",
+    }
+}
+
+fn check_table(out: &mut String, checks: &[&Check]) {
+    out.push_str("| Path | Check | Claim | Outcome | Detail |\n|---|---|---|---|---|\n");
+    for c in checks {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            cell(c.path.as_deref().unwrap_or("common")),
+            cell(&c.id),
+            cell(&c.claim),
+            outcome_str(c.outcome),
+            cell(&c.detail)
+        ));
+    }
+    out.push('\n');
+}
+
+pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("# Milestone 0 results\n\n");
+
+    if let Some((first, _)) = reports.first() {
+        let m = &first.meta;
+        out.push_str("## Reproducibility\n\n");
+        let rows: [(&str, String); 11] = [
+            ("Run id", m.run_id.clone()),
+            ("Started at", m.started_at.clone()),
+            ("OS / arch", format!("{} / {}", m.os, m.arch)),
+            ("Kernel", m.kernel.clone()),
+            ("Runtime version", m.msb_runtime_version.clone()),
+            ("SDK version", m.msb_sdk_version.clone()),
+            ("Image family", m.image_family.clone()),
+            ("Image digest", m.image_digest.clone()),
+            ("Proofs commit", m.proofs_commit.clone()),
+            ("Fixtures mode", m.fixtures_mode.clone()),
+            ("Supplementary", m.supplementary.to_string()),
+        ];
+        out.push_str("| Field | Value |\n|---|---|\n");
+        for (k, v) in rows {
+            out.push_str(&format!("| {} | {} |\n", k, cell(&v)));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Summary\n\n");
+    out.push_str(
+        "| Proof | Platform | Verdict | Required passed | Required failed | Required skipped | Known limits | Observations |\n\
+         |---|---|---|---|---|---|---|---|\n",
+    );
+    for (r, exp) in reports {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            cell(&r.proof),
+            cell(&r.meta.os),
+            r.verdict(exp),
+            r.count(Kind::Required, Some(Outcome::Pass)),
+            r.count(Kind::Required, Some(Outcome::Fail)),
+            r.count(Kind::Required, Some(Outcome::Skipped)),
+            r.count(Kind::KnownLimit, None),
+            r.count(Kind::Observation, None),
+        ));
+    }
+    for p in missing_proofs {
+        out.push_str(&format!("| {} | - | Missing | - | - | - | - | - |\n", cell(p)));
+    }
+    out.push('\n');
+
+    for (r, exp) in reports {
+        out.push_str(&format!("## {}: {}\n\n", cell(&r.proof), cell(&r.title)));
+        out.push_str(&format!("Verdict: **{}**", r.verdict(exp)));
+        if let Some(sel) = r.selected_path(exp) {
+            out.push_str(&format!(" (selected path: {})", cell(&sel)));
+        }
+        out.push_str("\n\n");
+
+        let missing = r.missing(exp);
+        if !missing.is_empty() {
+            out.push_str(&format!("Missing expected checks: {}\n\n", cell(&missing.join(", "))));
+        }
+        let unexpected = r.unexpected(exp);
+        if !unexpected.is_empty() {
+            out.push_str(&format!("Unexpected checks: {}\n\n", cell(&unexpected.join(", "))));
+        }
+
+        out.push_str("### Required checks\n\n");
+        let mut groups: Vec<Option<&str>> = vec![None];
+        groups.extend(r.paths.iter().map(|(n, _)| Some(n.as_str())));
+        let required: Vec<&Check> = groups
+            .iter()
+            .flat_map(|g| r.checks.iter().filter(move |c| c.kind == Kind::Required && c.path.as_deref() == *g))
+            .collect();
+        check_table(&mut out, &required);
+
+        out.push_str("### Known limits\n\n");
+        let limits: Vec<&Check> = r.checks.iter().filter(|c| c.kind == Kind::KnownLimit).collect();
+        check_table(&mut out, &limits);
+
+        out.push_str("### Observations\n\n");
+        let obs: Vec<&Check> = r.checks.iter().filter(|c| c.kind == Kind::Observation).collect();
+        check_table(&mut out, &obs);
+
+        if !r.notes.is_empty() {
+            out.push_str("### Notes\n\n");
+            for n in &r.notes {
+                out.push_str(&format!("- {}\n", n.replace(['\n', '\r'], " ")));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> RunMeta {
+        RunMeta {
+            run_id: "deadbeef".into(),
+            started_at: "2026-12-17T00:00:00Z".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            kernel: "6.1".into(),
+            msb_runtime_version: "0.8.5".into(),
+            msb_sdk_version: "0.8.5".into(),
+            image_family: "alpine".into(),
+            image_digest: "sha256:abc".into(),
+            proofs_commit: "0123456".into(),
+            fixtures_mode: "controlled".into(),
+            supplementary: false,
+        }
+    }
+
+    fn report() -> ProofReport {
+        ProofReport::new("P0-X", "Test proof", &meta())
+    }
+
+    fn exp(id: &'static str, path: Option<&'static str>, kind: Kind) -> Expected {
+        Expected { id, path, kind }
+    }
+
+    // ---- verdict ----
+
+    #[test]
+    fn common_fail_is_fail() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.on(Some("primary")).require("p", "p", true, "");
+        r.on(None).require("c", "c", false, "");
+        assert_eq!(r.verdict(&[]), Verdict::Fail);
+    }
+
+    #[test]
+    fn common_skip_is_inconclusive() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.on(Some("primary")).require("p", "p", true, "");
+        r.on(None).skip("c", "c", "timeout");
+        assert_eq!(r.verdict(&[]), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn no_paths_all_pass_is_pass() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        r.on(None).require("b", "b", true, "");
+        assert_eq!(r.verdict(&[]), Verdict::Pass);
+    }
+
+    #[test]
+    fn no_paths_no_checks_is_inconclusive() {
+        assert_eq!(report().verdict(&[]), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn primary_satisfied_is_pass() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", true, "");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        assert_eq!(r.verdict(&[]), Verdict::Pass);
+    }
+
+    #[test]
+    fn primary_failed_fallback_satisfied_is_fallback_verified() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        assert_eq!(r.verdict(&[]), Verdict::FallbackVerified);
+    }
+
+    #[test]
+    fn primary_failed_fallback_failed_is_fail() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).require("f", "f", false, "");
+        assert_eq!(r.verdict(&[]), Verdict::Fail);
+    }
+
+    #[test]
+    fn primary_failed_fallback_skipped_is_inconclusive() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).skip("f", "f", "not run");
+        assert_eq!(r.verdict(&[]), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn known_limit_false_does_not_change_verdict() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        r.on(Some("fallback")).known_limit("k", "limit", false, "present");
+        assert_eq!(r.verdict(&[]), Verdict::FallbackVerified);
+    }
+
+    #[test]
+    fn observation_does_not_change_verdict_or_counts() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        r.on(None).observe("o1", "o", "x");
+        r.on(None).observe("o2", "o", "y");
+        r.on(None).observe("o3", "o", "z");
+        assert_eq!(r.verdict(&[]), Verdict::Pass);
+        let md = render_markdown(&[(r, vec![])], &[]);
+        let row = md.lines().find(|l| l.starts_with("| P0-X |")).unwrap();
+        let cols: Vec<&str> = row.split('|').map(str::trim).collect();
+        // ["", proof, platform, verdict, passed, failed, skipped, limits, observations, ""]
+        assert_eq!(cols[4], "1", "Required passed");
+        assert_eq!(cols[8], "3", "Observations");
+    }
+
+    #[test]
+    fn missing_expected_required_is_inconclusive() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        let e = [exp("a", None, Kind::Required), exp("x", None, Kind::Required)];
+        assert_eq!(r.verdict(&e), Verdict::Inconclusive);
+        assert_eq!(r.missing(&e), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn missing_expected_observation_is_inconclusive() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        let e = [exp("a", None, Kind::Required), exp("o", None, Kind::Observation)];
+        assert_eq!(r.verdict(&e), Verdict::Inconclusive);
+        assert_eq!(r.missing(&e), vec!["o".to_string()]);
+    }
+
+    #[test]
+    fn primary_pass_with_skipped_fallback_is_pass() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", true, "");
+        r.on(Some("fallback")).skip("f", "f", "not needed");
+        assert_eq!(r.verdict(&[]), Verdict::Pass);
+    }
+
+    #[test]
+    fn primary_skipped_fallback_satisfied_is_fallback_verified() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).skip("p", "p", "timeout");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        assert_eq!(r.verdict(&[]), Verdict::FallbackVerified);
+    }
+
+    #[test]
+    fn selected_path_names_the_winner() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", true, "");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        assert_eq!(r.selected_path(&[]), Some("primary".to_string()));
+
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).require("f", "f", true, "");
+        assert_eq!(r.selected_path(&[]), Some("fallback".to_string()));
+
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.declare_path("fallback", PathRole::Fallback);
+        r.on(Some("primary")).require("p", "p", false, "");
+        r.on(Some("fallback")).require("f", "f", false, "");
+        assert_eq!(r.selected_path(&[]), None);
+    }
+
+    #[test]
+    fn unexpected_check_is_listed() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        r.on(None).require("y", "y", true, "");
+        let e = [exp("a", None, Kind::Required)];
+        assert_eq!(r.unexpected(&e), vec!["y".to_string()]);
+        assert!(r.missing(&e).is_empty());
+    }
+
+    #[test]
+    fn path_with_no_required_checks_is_not_satisfied() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.on(Some("primary")).observe("o", "o", "only an observation");
+        assert_eq!(r.selected_path(&[]), None);
+        assert_eq!(r.verdict(&[]), Verdict::Inconclusive);
+    }
+
+    // ---- rendering ----
+
+    #[test]
+    fn summary_row_counts_required_only() {
+        let mut r = report();
+        r.on(None).require("a", "a", true, "");
+        r.on(None).require("b", "b", true, "");
+        r.on(None).require("c", "c", false, "");
+        r.on(None).skip("d", "d", "why");
+        r.on(None).known_limit("k", "k", false, "");
+        r.on(None).observe("o", "o", "");
+        let md = render_markdown(&[(r, vec![])], &[]);
+        let row = md.lines().find(|l| l.starts_with("| P0-X |")).unwrap();
+        let cols: Vec<&str> = row.split('|').map(str::trim).collect();
+        assert_eq!(&cols[1..9], ["P0-X", "linux", "Fail", "2", "1", "1", "1", "1"]);
+    }
+
+    #[test]
+    fn missing_proof_gets_a_missing_row() {
+        let md = render_markdown(&[], &["P0-6".to_string()]);
+        let row = md.lines().find(|l| l.starts_with("| P0-6 |")).unwrap();
+        assert!(row.contains("Missing"));
+    }
+
+    #[test]
+    fn cells_escape_pipes_and_newlines() {
+        assert_eq!(cell("a|b\nc"), "a\\|b c");
+        let mut r = report();
+        r.on(None).require("id", "claim", true, "a|b\nc");
+        let md = render_markdown(&[(r, vec![])], &[]);
+        assert!(md.contains("a\\|b c"));
+        assert!(!md.contains("a|b"));
+    }
+
+    #[test]
+    fn report_round_trips_json() {
+        let mut r = report();
+        r.declare_path("primary", PathRole::Primary);
+        r.on(Some("primary")).require("p", "claim", true, "d");
+        r.on(None).observe("o", "what", "detail");
+        r.note("a note");
+        let json = serde_json::to_string(&r).unwrap();
+        let back: ProofReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, r);
+    }
+}

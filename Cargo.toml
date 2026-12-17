@@ -1,0 +1,3 @@
+[workspace]
+members = ["proofs"]
+resolver = "3"
