@@ -645,22 +645,34 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 // Cleanup
 //--------------------------------------------------------------------------------------------------
 
-/// Proof homes directly under `root`: real directories (never symlinks) with proof names.
-fn proof_homes_in(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut homes: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_str().is_some_and(is_proof_name))
-        .filter(|e| e.path().symlink_metadata().is_ok_and(|m| m.is_dir()))
-        .map(|e| e.path())
-        .collect();
+/// Proof homes directly under `root`: real directories (never symlinks) with proof names. Only a
+/// root that does not exist counts as "no homes"; a root or entry that cannot be read is an error,
+/// so cleanup never reports success for homes it could not see.
+fn proof_homes_in(root: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("listing the proof root {}", root.display())),
+    };
+    let mut homes = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading an entry of the proof root {}", root.display()))?;
+        if !entry.file_name().to_str().is_some_and(is_proof_name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = path.symlink_metadata().with_context(|| format!("inspecting {}", path.display()))?;
+        if meta.is_dir() {
+            homes.push(path);
+        }
+    }
     homes.sort();
-    homes
+    Ok(homes)
 }
 
 /// Remove every proof home of every run: proof sandboxes, volumes, and the home itself.
 pub async fn cleanup_all() -> Result<Vec<String>> {
-    cleanup_homes(proof_homes_in(&proof_homes_root())).await
+    cleanup_homes(proof_homes_in(&proof_homes_root())?).await
 }
 
 /// Remove what one run created: its sandboxes, stored secrets, volumes and files.
@@ -670,7 +682,7 @@ pub async fn cleanup_run(run_id: &str) -> Result<Vec<String>> {
 
 /// `cleanup_run` under `root` instead of `proof_homes_root()`.
 async fn cleanup_run_in(root: &Path, run_id: &str) -> Result<Vec<String>> {
-    let homes = proof_homes_in(root)
+    let homes = proof_homes_in(root)?
         .into_iter()
         .filter(|h| {
             h.file_name()
@@ -929,8 +941,26 @@ mod tests {
         std::fs::write(root.path().join("proof-p0-2-1a2b3c4d-home"), b"a file").unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("proof-p0-3-1a2b3c4d-home")).unwrap();
-        let homes = proof_homes_in(root.path());
+        let homes = proof_homes_in(root.path()).unwrap();
         assert_eq!(homes, vec![root.path().join("proof-p0-1-1a2b3c4d-home")]);
+    }
+
+    /// Only a proof root that does not exist is "nothing to remove". A root that cannot be listed
+    /// is an error, so cleanup never reports success for homes it could not see. (The unreadable
+    /// root here is a plain file: permission bits do not stop a root user, which tests may run as.)
+    #[tokio::test]
+    async fn an_unreadable_proof_root_is_an_error_and_an_absent_one_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("never-created");
+        assert_eq!(proof_homes_in(&absent).unwrap(), Vec::<PathBuf>::new());
+        assert!(cleanup_run_in(&absent, "1a2b3c4d").await.unwrap().is_empty());
+
+        let not_a_dir = dir.path().join("root-is-a-file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let e = proof_homes_in(&not_a_dir).expect_err("a root that cannot be listed must be an error");
+        assert!(format!("{e:#}").contains("listing the proof root"), "{e:#}");
+        let e = cleanup_run_in(&not_a_dir, "1a2b3c4d").await.expect_err("cleanup must not report success");
+        assert!(format!("{e:#}").contains("root-is-a-file"), "{e:#}");
     }
 
     #[tokio::test]

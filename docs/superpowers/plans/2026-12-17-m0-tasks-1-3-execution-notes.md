@@ -2,7 +2,7 @@
 
 These notes record what happened when Tasks 1–3 of the technical-proofs plan were built, and they amend that plan for Tasks 4–14. Where a ruling below differs from the plan, the ruling is what the code does.
 
-State: branch `m0-technical-proofs`, 127 unit tests passing, built on a machine with no `/dev/kvm`. Nothing that needs a microVM has run.
+State: branch `m0-technical-proofs`, 130 unit tests passing, built on a machine with no `/dev/kvm`. Nothing that needs a microVM has run.
 
 ## Changes after the review of pull request 1
 
@@ -11,6 +11,15 @@ Three findings from the review were fixed on this branch (127 unit tests passing
 - **Ambiguous marker answers.** A `Marker` probe that got an HTTP answer which is neither the exact marker nor the gateway's own denial (a truncated or foreign body, an unexpected status, a 403 that is not gateway-shaped) is now "could not evaluate", never "did not connect". "Did not connect" is claimed only on positive evidence: no bytes from the peer, or a 403 shaped exactly like the gateway's denial.
 - **Subject connections always fail.** `decide_denied` checks the subject first. A subject that saw bytes from the real peer is a Fail whatever the control probes did. This closes the item these notes previously deferred to Task 4.
 - **Host-net rollback keeps ownership.** When `host-net up` fails after adding the address, the state file is removed only once the address is confirmed gone. If removing the address fails, the record is kept (address ours, no listener) so `host-net down` can still undo it, and the error reports both the original failure and the rollback failure.
+
+### Second review round
+
+Three more findings, from running the checks in a cloud environment (130 unit tests passing):
+
+- **Alpine capability checks.** Alpine 3.22's busybox 1.37 `nc` exits 1 on a refused connection and prints nothing, which the classifier treated as unrecognised. A raw probe with no bytes back and a failing `nc` is now "did not connect"; a tool that rejected its options is "could not evaluate". The `wget --help` check is gone: busybox accepts `--no-check-certificate` without listing it, and the HTTPS closed-port case already exercises the option.
+- **HTTPS 403.** busybox `wget` prints only the status line of an error response, never its headers, so the gateway's own denial cannot be told from a 403 sent by the real peer. Any 403 to an `Https` probe is now "could not evaluate". Consequence for fixtures: the provider and control hosts must not answer `GET /` with 403.
+- **Marker probe now uses raw HTTP over `nc`** instead of `wget`, for the same reason: the whole response is visible, so the gateway's denial (403 with exactly its four headers) is positively identified as "did not connect", and anything else that is not the exact marker is "could not evaluate". Verified with busybox 1.36.1 on the build host against local servers; not yet run under Alpine's 1.37 in a guest.
+- **Cleanup.** Only a proof root that does not exist counts as empty. A root or entry that cannot be listed or inspected is an error, so `cleanup` no longer reports success for homes it could not see.
 
 Still required before merge, and not possible on the build machine (no `/dev/kvm`): `smoke` then `cleanup` twice; all five `probe-selftest` cases; `host-net up` and `down` on a disposable host, including a forced rollback failure. Record the results here.
 

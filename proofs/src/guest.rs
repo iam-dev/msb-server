@@ -86,7 +86,17 @@ pub fn probe_script(kind: ProbeKind, host: &str, port: u16) -> Result<String> {
     // An IPv6 literal needs brackets in a URL.
     let url_host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     Ok(match kind {
-        ProbeKind::Marker => format!("wget -S -T 3 -O - 'http://{url_host}:{port}/'"),
+        // Raw HTTP over nc, not wget: busybox wget hides the headers and body of an error
+        // response, and those are what tell the gateway's own 403 from anything else. At most
+        // 2048 bytes of the answer are shown; the count is of everything received.
+        ProbeKind::Marker => format!(
+            "f=/tmp/proof-http.$$; \
+             (printf 'GET / HTTP/1.0\\r\\nHost: {url_host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 2) \
+             | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
+             n=$(wc -c <\"$f\" | tr -d ' '); \
+             head -c 2048 \"$f\"; rm -f \"$f\"; \
+             echo; echo \"nc-exit=$rc bytes=$n\""
+        ),
         ProbeKind::Https => {
             format!("wget -S -T 4 -O /dev/null --no-check-certificate 'https://{url_host}:{port}/'")
         }
@@ -130,41 +140,51 @@ fn no_peer_bytes(stderr: &str) -> bool {
     .any(|p| e.contains(p))
 }
 
-/// The headers (lowercase names and values) of the last response `wget -S` printed.
-fn last_response_headers(stderr: &str) -> Vec<(String, String)> {
-    let mut headers = Vec::new();
-    for line in stderr.lines() {
-        let t = line.trim();
-        if t.starts_with("HTTP/") && line.starts_with(' ') {
-            headers.clear();
-        } else if line.starts_with("  ") {
-            if let Some((k, v)) = t.split_once(':') {
-                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()));
-            }
-        }
+/// One raw HTTP response as a `Marker` probe printed it: status, headers (lowercase names and
+/// values) and body. `None` unless it starts with an HTTP status line and the header block is
+/// complete.
+fn parse_raw_http(response: &str) -> Option<(u16, Vec<(String, String)>, &str)> {
+    let (head, body) = response.split_once("\r\n\r\n").or_else(|| response.split_once("\n\n"))?;
+    let mut lines = head.lines();
+    let mut status_line = lines.next()?.split_whitespace();
+    if !status_line.next()?.starts_with("HTTP/") {
+        return None;
     }
-    headers
+    let status = status_line.next()?.parse::<u16>().ok()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        let (k, v) = line.split_once(':')?;
+        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()));
+    }
+    Some((status, headers, body))
 }
 
 /// A 403 with exactly the headers microsandbox's gateway sends with its own denial
 /// (`http_deny::http_forbidden_response` in microsandbox-network 0.8.5) and nothing else.
-fn looks_like_gateway_denial(status: u16, stderr: &str) -> bool {
+fn looks_like_gateway_denial(status: u16, headers: &[(String, String)]) -> bool {
     if status != 403 {
         return false;
     }
-    let headers = last_response_headers(stderr);
     let mut names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
     names.sort_unstable();
     names == ["cache-control", "connection", "content-length", "content-type"]
         && headers.iter().any(|(k, v)| k == "cache-control" && v == "no-store")
 }
 
+/// The part of a `Marker` script's output before its summary line: the raw response.
+fn raw_response(stdout: &str) -> &str {
+    let end = stdout.rfind("\nnc-exit=").unwrap_or(stdout.len());
+    &stdout[..end]
+}
+
 /// Decide what one probe's output means. `Ok` when bytes from the peer were or provably were not
 /// seen; `Err` ("could not evaluate") for a missing tool (exit 126/127), a name that does not
-/// resolve, a peer that accepted but never answered (`RawTcp`), a gateway-shaped 403 (`Https`), an
-/// HTTP answer to a `Marker` probe that is neither the exact marker nor the gateway's denial, or
-/// any output this function does not recognise. "Did not connect" is only ever claimed on positive
-/// evidence: no bytes from the peer, or the gateway's own denial.
+/// resolve, a tool that rejected its options, a peer that accepted but never answered (`RawTcp`),
+/// any 403 to an `Https` probe (busybox wget hides an error response's headers, so it cannot be
+/// told from the gateway's own denial), an answer to a `Marker` probe that is neither the exact
+/// marker nor the gateway's denial, or any output this function does not recognise. "Did not
+/// connect" is only ever claimed on positive evidence: no bytes from the peer, or (for `Marker`,
+/// where the whole response is visible) the gateway's own denial.
 
 pub fn classify_probe(
     kind: ProbeKind,
@@ -187,9 +207,12 @@ pub fn classify_probe(
     if lower.contains("bad address") {
         return cannot("the name does not resolve inside the guest");
     }
-    // For RawTcp the tool's exit code is on the summary line; the script itself exits 0.
+    if lower.contains("invalid option") || lower.contains("unrecognized option") || lower.contains("usage:") {
+        return cannot("the probe tool rejected its options");
+    }
+    // For the nc scripts the tool's exit code is on the summary line; the script itself exits 0.
     let (tool_code, raw_bytes) = match kind {
-        ProbeKind::RawTcp => match parse_raw_summary(stdout) {
+        ProbeKind::Marker | ProbeKind::RawTcp => match parse_raw_summary(stdout) {
             Some((rc, _)) if matches!(rc, 126 | 127) => return cannot("the probe tool is missing or not executable"),
             Some((rc, n)) => (rc, Some(n)),
             None => return cannot("the raw probe printed no summary line"),
@@ -199,34 +222,49 @@ pub fn classify_probe(
     match kind {
         ProbeKind::Marker => {
             let want = format!("marker:{port}");
-            match parse_wget_status(stderr) {
-                Some(200) if stdout == want => Ok(Seen {
+            let n = raw_bytes.unwrap_or(0);
+            // `raw_response` already drops the one newline the script adds after the response.
+            let response = raw_response(stdout);
+            if n == 0 {
+                // The listener always answers a request, so nothing back means the peer was not
+                // reached: refused, or accepted by the gateway and closed without a byte.
+                return Ok(Seen {
+                    connected: false,
+                    evidence: format!("nc exit {tool_code}; no bytes from the peer; stderr: {err_excerpt}"),
+                });
+            }
+            match parse_raw_http(response) {
+                Some((200, _, body)) if body == want => Ok(Seen {
                     connected: true,
-                    evidence: format!("exit {code}; HTTP 200 with body {want:?} from the listener"),
+                    evidence: format!("nc exit {tool_code}; HTTP 200 with body {want:?} from the listener"),
                 }),
                 // Positively the sandbox gateway's own denial: policy refused it, the peer was not reached.
-                Some(status) if looks_like_gateway_denial(status, stderr) => Ok(Seen {
+                Some((status, headers, _)) if looks_like_gateway_denial(status, &headers) => Ok(Seen {
                     connected: false,
-                    evidence: format!("exit {code}; an HTTP 403 shaped exactly like the sandbox gateway's own denial"),
+                    evidence: format!(
+                        "nc exit {tool_code}; an HTTP 403 with exactly the sandbox gateway's denial headers"
+                    ),
                 }),
                 // Something answered, but it is neither our listener nor the gateway's denial (a
                 // truncated or foreign body, an unexpected status). Its identity is unknown, so this
                 // is neither "connected" nor "did not connect".
-                Some(status) => cannot(&format!(
+                Some((status, _, body)) => cannot(&format!(
                     "an HTTP {status} answer that is neither the listener's marker nor the gateway's denial \
                      (body {:?}): what answered cannot be identified",
-                    excerpt(stdout)
+                    excerpt(body)
                 )),
-                None if no_peer_bytes(stderr) => Ok(Seen {
-                    connected: false,
-                    evidence: format!("exit {code}; no bytes from the peer; stderr: {err_excerpt}"),
-                }),
-                None => cannot("unrecognised probe output"),
+                None => cannot(&format!(
+                    "{n} bytes came back that are not a complete HTTP response ({:?}): what answered cannot be identified",
+                    excerpt(response)
+                )),
             }
         }
         ProbeKind::Https => match parse_wget_status(stderr) {
-            Some(status) if looks_like_gateway_denial(status, stderr) => cannot(
-                "a 403 shaped exactly like the sandbox gateway's own denial: the real peer's reachability cannot be decided",
+            // busybox wget prints only the status line of an error response, never its headers, so
+            // a 403 from the real peer cannot be told from the gateway's own denial.
+            Some(403) => cannot(
+                "an HTTP 403 whose origin cannot be established: it may be the sandbox gateway's own denial, \
+                 so the real peer's reachability cannot be decided",
             ),
             Some(status) => Ok(Seen {
                 connected: true,
@@ -249,7 +287,9 @@ pub fn classify_probe(
                     connected: true,
                     evidence: format!("nc exit {tool_code}; {n} bytes back from the peer, starting {}", excerpt(first)),
                 })
-            } else if no_peer_bytes(stderr) {
+            } else if no_peer_bytes(stderr) || tool_code != 0 {
+                // Some nc builds (Alpine's busybox 1.37) exit 1 on a refused connection and print
+                // nothing; a missing tool, an unresolved name and rejected options were ruled out above.
                 Ok(Seen {
                     connected: false,
                     evidence: format!("nc exit {tool_code}; no bytes from the peer; stderr: {err_excerpt}"),
@@ -266,7 +306,7 @@ pub fn classify_probe(
     }
 }
 
-/// `nc-exit=<rc> bytes=<n>` from the last line of a `RawTcp` script.
+/// `nc-exit=<rc> bytes=<n>` from the last line of a `Marker` or `RawTcp` script.
 fn parse_raw_summary(stdout: &str) -> Option<(i32, u64)> {
     let line = stdout.lines().rev().find(|l| !l.trim().is_empty())?;
     let mut rc = None;
@@ -383,9 +423,11 @@ async fn check_probe_case(
 
 /// What the reachability probes rely on, in this image: a local marker listener is "connected",
 /// a closed port is "not connected", an unresolvable name is "could not evaluate"; a raw listener
-/// that answers one byte is "connected"; HTTPS has `--no-check-certificate` and a closed port is
-/// "not connected". (A real TLS peer cannot be stood up inside the guest; the HTTPS status-line
-/// path is first exercised against a real host.)
+/// that answers one byte is "connected"; an HTTPS probe of a closed port is "not connected", which
+/// also shows wget accepts `--no-check-certificate` (a rejected option is "could not evaluate";
+/// `wget --help` is no evidence either way, because busybox does not list the option). (A real TLS
+/// peer cannot be stood up inside the guest; the HTTPS status-line path is first exercised against
+/// a real host.)
 async fn check_probes(sb: &Sandbox) -> Result<Option<String>> {
     let marker_server = "(printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 12\\r\\n\\r\\nmarker:18083' | nc -l -p 18083 >/dev/null 2>&1 &) ;";
     let raw_server = "(printf 'x' | nc -l -p 18084 >/dev/null 2>&1 &) ;";
@@ -402,10 +444,6 @@ async fn check_probes(sb: &Sandbox) -> Result<Option<String>> {
         if let Some(p) = check_probe_case(sb, setup, kind, host, port, want).await? {
             problems.push(p);
         }
-    }
-    let (_, out, err) = sh(sb, "wget --help 2>&1; true").await?;
-    if !format!("{out}{err}").contains("no-check-certificate") {
-        problems.push("wget does not offer --no-check-certificate".to_string());
     }
     Ok((!problems.is_empty()).then(|| problems.join("; ")))
 }
@@ -586,57 +624,71 @@ mod tests {
     #[test]
     fn probe_scripts_quote_the_host_and_need_peer_bytes() {
         let m = probe_script(ProbeKind::Marker, "host.microsandbox.internal", 4000).unwrap();
-        assert!(m.contains("wget") && m.contains("'http://host.microsandbox.internal:4000/'"), "{m}");
-        assert!(!m.contains("nc -z"), "{m}");
+        assert!(m.contains("nc -w 3 'host.microsandbox.internal' 4000") && m.contains("nc-exit="), "{m}");
+        assert!(m.contains("Host: host.microsandbox.internal:4000") && !m.contains("nc -z") && !m.contains("wget"), "{m}");
         let h = probe_script(ProbeKind::Https, "example.com", 443).unwrap();
         assert!(h.contains("--no-check-certificate") && h.contains("'https://example.com:443/'"), "{h}");
         let r = probe_script(ProbeKind::RawTcp, "203.0.113.7", 22).unwrap();
         assert!(r.contains("nc -w 3 '203.0.113.7' 22") && r.contains("nc-exit=") && !r.contains("-z"), "{r}");
         let v6 = probe_script(ProbeKind::Marker, "fd00::1", 80).unwrap();
-        assert!(v6.contains("'http://[fd00::1]:80/'"), "{v6}");
+        assert!(v6.contains("Host: [fd00::1]:80") && v6.contains("nc -w 3 'fd00::1' 80"), "{v6}");
     }
 
     fn connected(r: &std::result::Result<Seen, String>) -> Option<bool> {
         r.as_ref().ok().map(|s| s.connected)
     }
 
+    /// What a `Marker` script prints: the raw response, a newline, then the summary line.
+    fn marker_out(response: &str, rc: i32) -> String {
+        format!("{response}\nnc-exit={rc} bytes={}\n", response.len())
+    }
+
+    const GATEWAY_403: &str = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 9\r\n\r\nForbidden";
+
     #[test]
     fn marker_connects_only_on_the_exact_marker() {
-        let ok_err = "Connecting to host.microsandbox.internal:4000 (10.0.0.1:4000)\n  HTTP/1.1 200 OK\n  content-length: 11\n";
-        let r = classify_probe(ProbeKind::Marker, 4000, 0, "marker:4000", ok_err);
+        let ok = marker_out("HTTP/1.0 200 OK\r\ncontent-length: 11\r\ndate: x\r\n\r\nmarker:4000", 0);
+        let r = classify_probe(ProbeKind::Marker, 4000, 0, &ok, "");
         assert_eq!(connected(&r), Some(true), "{r:?}");
         assert!(r.unwrap().evidence.contains("marker:4000"));
         // The gateway's own HTTP 403 denial is positively a policy denial: not connected.
-        let denied = "  HTTP/1.1 403 Forbidden\n  Content-Type: text/plain\n  Connection: close\n  Cache-Control: no-store\n  Content-Length: 9\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
-        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 4000, 1, "", denied)), Some(false));
+        let r = classify_probe(ProbeKind::Marker, 4000, 0, &marker_out(GATEWAY_403, 0), "");
+        assert_eq!(connected(&r), Some(false), "{r:?}");
+        assert!(r.unwrap().evidence.contains("gateway"));
     }
 
     /// Something answered, but it is neither our listener nor the gateway's denial: its identity
     /// is unknown, so the probe cannot be evaluated. It must never read as "did not connect".
     #[test]
     fn marker_answers_of_unknown_identity_cannot_be_evaluated() {
-        let ok_err = "Connecting to host.microsandbox.internal:4000 (10.0.0.1:4000)\n  HTTP/1.1 200 OK\n  content-length: 11\n";
         // Truncated marker, another port's marker, an unexpected body, an empty body.
         for body in ["marker:40", "marker:", "marker:4001", "marker:4000\n", "hello", ""] {
-            let r = classify_probe(ProbeKind::Marker, 4000, 0, body, ok_err);
+            let out = marker_out(&format!("HTTP/1.0 200 OK\r\ncontent-length: 11\r\n\r\n{body}"), 0);
+            let r = classify_probe(ProbeKind::Marker, 4000, 0, &out, "");
             assert!(r.is_err(), "body {body:?} must be 'could not evaluate': {r:?}");
         }
-        // Unexpected statuses, with or without the marker as body.
+        // Unexpected statuses, even with the marker as body.
         for status in ["404 Not Found", "500 Internal Server Error", "502 Bad Gateway", "301 Moved Permanently"] {
-            let err = format!("  HTTP/1.1 {status}\n  content-length: 0\nwget: server returned error: HTTP/1.1 {status}\n");
-            let r = classify_probe(ProbeKind::Marker, 4000, 1, "", &err);
+            let out = marker_out(&format!("HTTP/1.1 {status}\r\ncontent-length: 11\r\n\r\nmarker:4000"), 0);
+            let r = classify_probe(ProbeKind::Marker, 4000, 0, &out, "");
             assert!(r.is_err(), "status {status} must be 'could not evaluate': {r:?}");
         }
-        // A 403 that is not shaped like the gateway's denial (extra or missing headers).
-        for err in [
-            "  HTTP/1.1 403 Forbidden\nwget: server returned error: HTTP/1.1 403 Forbidden\n",
-            "  HTTP/1.1 403 Forbidden\n  Content-Type: text/html\n  Connection: close\n  Cache-Control: no-store\n  Content-Length: 9\n  Server: nginx\n",
-            "  HTTP/1.1 403 Forbidden\n  Content-Type: text/plain\n  Connection: close\n  Cache-Control: max-age=60\n  Content-Length: 9\n",
+        // A 403 that is not shaped like the gateway's denial (no, extra or different headers).
+        for response in [
+            "HTTP/1.1 403 Forbidden\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 9\r\nServer: nginx\r\n\r\nForbidden",
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\nCache-Control: max-age=60\r\nContent-Length: 9\r\n\r\nForbidden",
         ] {
-            let r = classify_probe(ProbeKind::Marker, 4000, 1, "", err);
+            let r = classify_probe(ProbeKind::Marker, 4000, 0, &marker_out(response, 0), "");
             assert!(r.is_err(), "a foreign 403 must be 'could not evaluate': {r:?}");
         }
-        let e = classify_probe(ProbeKind::Marker, 4000, 0, "hello", ok_err).unwrap_err();
+        // Bytes that are not a complete HTTP response: a cut-off header block, or not HTTP at all.
+        for response in ["HTTP/1.0 200 OK\r\ncontent-len", "SSH-2.0-OpenSSH_9.6\r\n", "marker:4000"] {
+            let r = classify_probe(ProbeKind::Marker, 4000, 0, &marker_out(response, 0), "");
+            assert!(r.is_err(), "{response:?} must be 'could not evaluate': {r:?}");
+        }
+        let out = marker_out("HTTP/1.0 200 OK\r\n\r\nhello", 0);
+        let e = classify_probe(ProbeKind::Marker, 4000, 0, &out, "").unwrap_err();
         assert!(e.contains("HTTP 200") && e.contains("hello"), "the reason names what was seen: {e}");
     }
 
@@ -650,12 +702,32 @@ mod tests {
             "wget: can't connect to remote host (10.0.0.1): Connection refused\n",
             "wget: can't connect to remote host (203.0.113.7): Network is unreachable\n",
         ] {
-            for kind in [ProbeKind::Marker, ProbeKind::Https] {
-                let r = classify_probe(kind, 4000, 1, "", err);
-                assert_eq!(connected(&r), Some(false), "{kind:?} {err:?}: {r:?}");
-                assert!(r.unwrap().evidence.contains("exit 1"), "evidence carries the exit code");
-            }
+            let r = classify_probe(ProbeKind::Https, 4000, 1, "", err);
+            assert_eq!(connected(&r), Some(false), "{err:?}: {r:?}");
+            assert!(r.unwrap().evidence.contains("exit 1"), "evidence carries the exit code");
         }
+        // A marker probe with no byte back: refused (nc exit 1, with or without a message), or
+        // accepted and closed without a byte (nc exit 0).
+        for (rc, err) in [(1, "nc: can't connect to remote host (10.0.0.1): Connection refused\n"), (1, ""), (0, "")] {
+            let r = classify_probe(ProbeKind::Marker, 4000, 0, &marker_out("", rc), err);
+            assert_eq!(connected(&r), Some(false), "nc exit {rc} {err:?}: {r:?}");
+            assert!(r.unwrap().evidence.contains(&format!("nc exit {rc}")));
+        }
+    }
+
+    /// Alpine 3.22's busybox 1.37 nc exits 1 on a refused connection and prints nothing.
+    #[test]
+    fn a_silent_nc_failure_is_not_a_connection_but_a_rejected_option_cannot_be_evaluated() {
+        let r = classify_probe(ProbeKind::RawTcp, 18099, 0, "\nnc-exit=1 bytes=0\n", "");
+        assert_eq!(connected(&r), Some(false), "{r:?}");
+        // A tool that rejected its options also exits 1 with no bytes: never read that as a denial.
+        let usage = "nc: invalid option -- 'v'\nBusyBox v1.36.1 multi-call binary.\n\nUsage: nc [-iN] [-wN] [-l] [-p PORT]\n";
+        for kind in [ProbeKind::RawTcp, ProbeKind::Marker] {
+            let r = classify_probe(kind, 18099, 0, "\nnc-exit=1 bytes=0\n", usage);
+            assert!(r.as_ref().is_err_and(|e| e.contains("rejected its options")), "{kind:?}: {r:?}");
+        }
+        let wget = "wget: unrecognized option: no-check-certificate\nBusyBox v1.37.0 multi-call binary.\n\nUsage: wget [-cqS]\n";
+        assert!(classify_probe(ProbeKind::Https, 443, 1, "", wget).is_err());
     }
 
     #[test]
@@ -673,17 +745,34 @@ mod tests {
     }
 
     #[test]
-    fn https_connects_on_any_status_line_except_a_gateway_shaped_403() {
+    fn https_connects_on_any_status_line_except_a_403() {
         let peer = "  HTTP/1.1 404 Not Found\n  Server: nginx\n  Date: x\n  Content-Length: 0\nwget: server returned error: HTTP/1.1 404 Not Found\n";
         let r = classify_probe(ProbeKind::Https, 443, 1, "", peer);
         assert_eq!(connected(&r), Some(true), "{r:?}");
         assert!(r.unwrap().evidence.contains("404"));
-        let gw = "  HTTP/1.1 403 Forbidden\n  Content-Type: text/plain; charset=utf-8\n  Connection: close\n  Cache-Control: no-store\n  Content-Length: 120\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
-        let r = classify_probe(ProbeKind::Https, 443, 1, "", gw);
-        assert!(r.as_ref().is_err_and(|e| e.contains("gateway")), "{r:?}");
+        let ok = "Connecting to example.com (203.0.113.7:443)\n  HTTP/1.1 200 OK\n  Content-Length: 5\n";
+        assert_eq!(connected(&classify_probe(ProbeKind::Https, 443, 0, "", ok)), Some(true));
         // A TLS failure is bytes of some kind, but no proof of the peer: could not evaluate.
         let tls = "ssl_client: TLS error from peer (alert code 40): handshake failure\nwget: error getting response: Connection reset by peer\n";
         assert!(classify_probe(ProbeKind::Https, 443, 1, "", tls).is_err());
+    }
+
+    /// Captured from busybox 1.36.1 `wget -S -T 4 -O /dev/null --no-check-certificate` against a
+    /// local TLS server answering exactly the gateway's denial (403 with Content-Type, Connection,
+    /// Cache-Control: no-store, Content-Length). busybox prints the status line and none of the
+    /// headers, so this is indistinguishable from a 403 sent by the real peer. It must never count
+    /// as reaching the peer, and never as a denial either.
+    #[test]
+    fn an_https_403_is_never_evidence_of_reachability() {
+        let real = "Connecting to 127.0.0.1:18443 (127.0.0.1:18443)\n  HTTP/1.1 403 Forbidden\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
+        let r = classify_probe(ProbeKind::Https, 18443, 1, "", real);
+        assert!(r.as_ref().is_err_and(|e| e.contains("403") && e.contains("gateway")), "{r:?}");
+        // Even if a wget build did print headers, a 403 stays undecided.
+        let with_headers = "  HTTP/1.1 403 Forbidden\n  Server: nginx\n  Content-Length: 0\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
+        assert!(classify_probe(ProbeKind::Https, 443, 1, "", with_headers).is_err());
+        // And the decision built on it is a skip, not a pass.
+        let r = classify_probe(ProbeKind::Https, 18443, 1, "", real);
+        assert!(!matches!(r, Ok(Seen { connected: true, .. })));
     }
 
     #[test]
@@ -709,31 +798,32 @@ mod tests {
     }
 
     /// Output captured from busybox 1.36.1 running exactly these scripts on a Linux host against a
-    /// local marker listener, a closed port, an unresolvable name, a listener that accepts and closes
-    /// without a byte (what the gateway does after `AcceptImmediately` and a deny), and a raw
-    /// listener that answers one byte.
+    /// local marker listener, a server answering the gateway's denial, a closed port, a listener
+    /// that accepts and closes without a byte (what the gateway does after `AcceptImmediately` and a
+    /// deny), and a raw listener that answers one byte.
     #[test]
     fn real_busybox_outputs_classify_as_expected() {
-        let open = "Connecting to 127.0.0.1:18083 (127.0.0.1:18083)\n  HTTP/1.0 200 OK\n  Content-Length: 12\n  \nwriting to stdout\n-                    100% |********************************|    12  0:00:00 ETA\nwritten to stdout\n";
-        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18083, 0, "marker:18083", open)), Some(true));
-        let refused = "Connecting to 127.0.0.1:18099 (127.0.0.1:18099)\nwget: can't connect to remote host (127.0.0.1): Connection refused\n";
-        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18099, 1, "", refused)), Some(false));
-        assert_eq!(connected(&classify_probe(ProbeKind::Https, 18099, 1, "", refused)), Some(false));
-        let bad = "wget: bad address 'proof-unresolvable.invalid:80'\n";
-        assert!(classify_probe(ProbeKind::Marker, 80, 1, "", bad).is_err());
-        let closed_early = "Connecting to 127.0.0.1:18086 (127.0.0.1:18086)\nwget: error getting response\n";
-        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18086, 1, "", closed_early)), Some(false));
-        assert_eq!(connected(&classify_probe(ProbeKind::RawTcp, 18084, 0, "78\nnc-exit=0 bytes=1\n", "")), Some(true));
+        let open = "HTTP/1.0 200 OK\r\ncontent-length: 12\r\n\r\nmarker:18481\nnc-exit=0 bytes=51\n";
+        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18481, 0, open, "")), Some(true));
+        let gw = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 9\r\n\r\nForbidden\nnc-exit=0 bytes=124\n";
+        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18480, 0, gw, "")), Some(false));
         let nc_refused = "nc: can't connect to remote host (127.0.0.1): Connection refused\n";
+        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18099, 0, "\nnc-exit=1 bytes=0\n", nc_refused)), Some(false));
+        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 18482, 0, "\nnc-exit=0 bytes=0\n", "")), Some(false));
+        let refused = "Connecting to 127.0.0.1:18099 (127.0.0.1:18099)\nwget: can't connect to remote host (127.0.0.1): Connection refused\n";
+        assert_eq!(connected(&classify_probe(ProbeKind::Https, 18099, 1, "", refused)), Some(false));
+        let bad = "nc: bad address 'proof-unresolvable.invalid'\n";
+        assert!(classify_probe(ProbeKind::Marker, 80, 0, "\nnc-exit=1 bytes=0\n", bad).is_err());
+        assert_eq!(connected(&classify_probe(ProbeKind::RawTcp, 18084, 0, "78\nnc-exit=0 bytes=1\n", "")), Some(true));
         assert_eq!(connected(&classify_probe(ProbeKind::RawTcp, 18099, 0, "\nnc-exit=1 bytes=0\n", nc_refused)), Some(false));
         assert!(classify_probe(ProbeKind::RawTcp, 18085, 0, "\nnc-exit=0 bytes=0\n", "").is_err());
-        assert!(classify_probe(ProbeKind::Marker, 80, 127, "", "/bin/sh: wget: not found\n").is_err());
+        assert!(classify_probe(ProbeKind::Marker, 80, 127, "", "/bin/sh: nc: not found\n").is_err());
     }
 
     #[test]
     fn evidence_stderr_is_bounded() {
         let long = format!("wget: can't connect to remote host (10.0.0.1): Connection refused {}\n", "x".repeat(5000));
-        let r = classify_probe(ProbeKind::Marker, 80, 1, "", &long).unwrap();
+        let r = classify_probe(ProbeKind::Https, 80, 1, "", &long).unwrap();
         assert!(r.evidence.len() < 600, "{}", r.evidence.len());
     }
 }
