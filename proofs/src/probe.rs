@@ -260,10 +260,25 @@ pub async fn selftest(out_base: &Path) -> Result<i32> {
     let image = host::prepare_family(&cx, "alpine").await?;
     let cx = cx.for_family("alpine", &image);
     let result = selftest_cases(&cx).await;
-    if let Err(e) = host::cleanup_run(&cx.meta.run_id).await {
-        eprintln!("cleanup failed: {e:#}");
+    let problem = match host::cleanup_run(&cx.meta.run_id).await {
+        Ok(cleaned) if cleaned.is_complete() => None,
+        Ok(cleaned) => Some(format!("cleanup incomplete: {}", cleaned.kept.join("; "))),
+        Err(e) => Some(format!("cleanup failed: {e:#}")),
+    };
+    match problem {
+        Some(problem) => {
+            eprintln!("{problem}; run `msb-proofs cleanup`");
+            // A selftest that leaves anything of its own behind has not succeeded, whatever its
+            // cases said.
+            result.map(|code| if code == 0 { host::EXIT_CLEANUP_FAILED } else { code })
+        }
+        None => {
+            if let Err(e) = host::release_run_id(&cx.meta.run_id) {
+                eprintln!("warning: {e:#}");
+            }
+            result
+        }
     }
-    result
 }
 
 /// Default deny + DNS + one domain rule on `port`.

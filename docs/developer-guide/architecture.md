@@ -88,6 +88,15 @@ A proof run must not see or change the operator's own sandboxes, secrets or keyr
   preflight and the proofs use the same ones.
 - Sandbox names have the form `proof-p<n>-<digits>-<8 hex>-<role>`. `cleanup` acts only on
   names that parse as that form, and only inside the proof homes.
+- The `<8 hex>` part is the run id. `new_run_dir` reserves it atomically with a file in
+  `run-ids/` under the proof homes root, which every run on the host shares. It also
+  refuses an id that an existing proof home carries or whose report directory exists, and
+  creates the run's directory exclusively. `write_report` creates files and never replaces
+  one.
+- Cleanup returns `Cleaned`, with what it removed and which homes it kept. A home is kept
+  when it holds foreign entries, and a kept home still holds the run's own state.
+- `run_proof` returns the report together with a `CleanupStatus`. `Failed` and `Incomplete`
+  (a kept home) never change the verdict; `main.rs` turns both into exit code `4`.
 
 ## Probes
 
@@ -147,7 +156,9 @@ output of a recorded request redacts the `Authorization` header.
 `169.254.169.254:80`.
 
 `up` checks first and refuses on any evidence that the address is already in use. It then
-adds the address to `lo`, starts a listener and writes a state file atomically. The state
+adds the address to `lo`, starts a listener and writes a state file atomically. It reports
+success only when that listener is still running and `GET /` on the address returns
+`STAND_IN_BODY`. The state
 names the address and the listener's process id and start time. `down` reads the state and
 undoes only what it records. It identifies the listener by both process id and start time,
 so a recycled process id is not killed.

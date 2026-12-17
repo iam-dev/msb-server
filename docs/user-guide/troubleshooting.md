@@ -59,6 +59,20 @@ directory, where it used to report success. Check the permissions of
 `$XDG_STATE_HOME/msb-proofs`, or `~/.local/state/msb-proofs` when `XDG_STATE_HOME` is not
 set.
 
+## `run` or `all` exits `4`
+
+The automatic cleanup after a proof failed or was incomplete, so the run may have left
+sandboxes, volumes or stored secrets behind. The verdicts are unaffected: each report has
+its verdict and a note that says what the cleanup could not do. Fix the cause, which is
+usually the permissions described above, then run `msb-proofs cleanup` until it prints
+`nothing to remove`.
+
+A cleanup is incomplete when a proof home holds a sandbox or volume that the proofs did
+not create. Cleanup never touches those, so it keeps the whole home, and the run's stored
+secrets stay inside it. `cleanup` prints a `kept` line that names the home and the foreign
+entries, and exits `1`. Move or remove the foreign entries yourself, then run `cleanup`
+again.
+
 ## A proof stops after 30 minutes
 
 Each proof has a 30 minute deadline. A proof that reaches it is stopped and reported, and
