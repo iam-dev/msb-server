@@ -2,6 +2,7 @@ mod fixtures;
 mod guest;
 mod harness;
 mod host;
+mod host_net;
 mod listener;
 mod probe;
 mod proofs;
@@ -109,9 +110,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::Receiver { listen, admin_token_file } => receiver(*listen, admin_token_file).await,
         Command::HostNet { action } => {
             match action {
-                HostNetAction::Up => listener::host_net_up().await?,
-                HostNetAction::Down => listener::host_net_down().await?,
-                HostNetAction::Serve => listener::host_net_serve().await?,
+                HostNetAction::Up => host_net::host_net_up().await?,
+                HostNetAction::Down => host_net::host_net_down().await?,
+                HostNetAction::Serve => host_net::host_net_serve().await?,
             }
             Ok(0)
         }
