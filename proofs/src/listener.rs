@@ -41,12 +41,28 @@ pub const RECEIVER_HOST: &str = "host.microsandbox.internal";
 //--------------------------------------------------------------------------------------------------
 
 /// One request a plain listener saw. `path` is the request path without the query string.
-#[derive(Clone, Debug)]
+/// `Debug` never shows `authorization`: only its length and the first 8 hex characters of its SHA-256.
+#[derive(Clone)]
 pub struct Hit {
     pub path: String,
     pub authorization: Option<String>,
     pub peer: SocketAddr,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for Hit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let authorization = self.authorization.as_ref().map(|a| {
+            let digest = hex::encode(Sha256::digest(a.as_bytes()));
+            format!("<redacted len: {}, sha256: {}..>", a.len(), &digest[..8])
+        });
+        f.debug_struct("Hit")
+            .field("path", &self.path)
+            .field("authorization", &format_args!("{}", authorization.as_deref().unwrap_or("None")))
+            .field("peer", &self.peer)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -499,6 +515,15 @@ impl RemoteReceiver {
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             None => false,
         };
+        match parsed.scheme() {
+            "https" => {}
+            "http" if loopback => {}
+            "http" => bail!(
+                "receiver url {url:?} is plain http to a non-loopback host: the admin token would cross \
+                 the network in clear; use https"
+            ),
+            other => bail!("receiver url {url:?} has scheme {other:?}; use https"),
+        }
         if loopback {
             builder = builder.no_proxy();
         }
@@ -837,6 +862,37 @@ mod pure_tests {
         }
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
         assert_eq!(read_admin_token(&p).unwrap(), b"s3cr3t-admin");
+    }
+
+    #[test]
+    fn hit_debug_never_shows_the_authorization_value() {
+        let hit = Hit {
+            path: "/p".into(),
+            authorization: Some("Bearer sk-live-secret".into()),
+            peer: "127.0.0.1:1".parse().unwrap(),
+            body: b"b".to_vec(),
+        };
+        let dbg = format!("{hit:?}");
+        assert!(!dbg.contains("sk-live-secret") && !dbg.contains("Bearer"), "{dbg}");
+        let prefix = &hex::encode(Sha256::digest(b"Bearer sk-live-secret"))[..8];
+        assert!(dbg.contains("len: 21") && dbg.contains(prefix), "{dbg}");
+        let none = Hit { authorization: None, ..hit };
+        assert!(format!("{none:?}").contains("authorization: None"));
+    }
+
+    #[test]
+    fn a_remote_receiver_over_plain_http_must_be_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t");
+        std::fs::write(&p, "tok\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = RemoteReceiver::new("http://receiver.example.net", &p).err().expect("refused").to_string();
+        assert!(err.contains("https"), "{err}");
+        assert!(RemoteReceiver::new("http://127.0.0.1:8080", &p).is_ok());
+        assert!(RemoteReceiver::new("http://localhost:8080", &p).is_ok());
+        assert!(RemoteReceiver::new("http://[::1]:8080", &p).is_ok());
+        assert!(RemoteReceiver::new("https://receiver.example.net", &p).is_ok());
+        assert!(RemoteReceiver::new("ftp://receiver.example.net", &p).is_err());
     }
 
     #[test]
