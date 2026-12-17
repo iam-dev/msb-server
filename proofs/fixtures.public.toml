@@ -1,0 +1,6 @@
+# Public stand-ins, used only with `--public-fixtures`; the run is labelled mode "public".
+# Public services never receive a secret: there is no secret_receiver_url here.
+provider_host = "example.com"
+provider_sibling_host = "www.example.com"
+provider_suffix = ".example.com"
+control_host = "one.one.one.one"

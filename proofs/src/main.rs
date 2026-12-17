@@ -2,6 +2,8 @@ mod fixtures;
 mod guest;
 mod harness;
 mod host;
+mod listener;
+mod probe;
 mod proofs;
 
 use std::collections::HashMap;
@@ -46,8 +48,15 @@ enum Command {
     Cleanup,
     /// Build the results matrix from stored reports.
     Report,
-    /// Run the controlled HTTPS receiver.
-    Receiver,
+    /// Run the secret receiver (plain HTTP; put your own TLS in front) with admin endpoints.
+    Receiver {
+        /// Address to listen on, e.g. 127.0.0.1:8080.
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        /// File holding the admin token: owner-only (chmod 600), not empty.
+        #[arg(long)]
+        admin_token_file: PathBuf,
+    },
     /// Prepare or remove the host metadata address (privileged).
     #[command(name = "host-net")]
     HostNet {
@@ -57,12 +66,20 @@ enum Command {
     /// Create one sandbox, run `echo ok`, print `verify_tools`, and leave it behind for a cleanup check.
     #[command(hide = true)]
     Smoke,
+    /// Run `assert_denied` three ways against one host listener (needs a KVM host).
+    #[command(hide = true)]
+    ProbeSelftest,
 }
 
 #[derive(Subcommand)]
 enum HostNetAction {
+    /// Add 169.254.169.254/32 to lo and start a listener there (run with sudo).
     Up,
+    /// Stop the listener and remove the address (run with sudo).
     Down,
+    /// The listener `up` starts.
+    #[command(hide = true)]
+    Serve,
 }
 
 #[tokio::main]
@@ -85,7 +102,17 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::All => run_selected(&cli, None).await,
         Command::Cleanup => cleanup().await,
         Command::Smoke => smoke().await,
-        Command::Report | Command::Receiver | Command::HostNet { .. } => {
+        Command::ProbeSelftest => probe::selftest().await,
+        Command::Receiver { listen, admin_token_file } => receiver(*listen, admin_token_file).await,
+        Command::HostNet { action } => {
+            match action {
+                HostNetAction::Up => listener::host_net_up().await?,
+                HostNetAction::Down => listener::host_net_down().await?,
+                HostNetAction::Serve => listener::host_net_serve().await?,
+            }
+            Ok(0)
+        }
+        Command::Report => {
             eprintln!("not implemented");
             Ok(1)
         }
@@ -125,6 +152,19 @@ async fn cleanup() -> Result<i32> {
 }
 
 //--------------------------------------------------------------------------------------------------
+// receiver
+//--------------------------------------------------------------------------------------------------
+
+/// Serve until interrupted. Refuses to start without a usable admin token file.
+async fn receiver(listen: std::net::SocketAddr, token_file: &Path) -> Result<i32> {
+    let listener = listener::start_admin_receiver(listen, token_file).await?;
+    println!("receiver listening on http://{}:{} (plain HTTP; put TLS in front)", listener.addr, listener.port);
+    tokio::signal::ctrl_c().await?;
+    listener.stop().await;
+    Ok(0)
+}
+
+//--------------------------------------------------------------------------------------------------
 // run, all
 //--------------------------------------------------------------------------------------------------
 
@@ -160,9 +200,7 @@ fn fixtures_problem(need: &FixtureNeed, fx: &Fixtures) -> Option<String> {
 }
 
 async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
-    if cli.fixtures.is_some() || cli.public_fixtures {
-        bail!("fixture loading is not implemented yet; run without --fixtures and --public-fixtures");
-    }
+    let fixtures = fixtures::load(cli.fixtures.as_deref(), cli.public_fixtures)?;
     let os = std::env::consts::OS;
     let registry = proofs::registry();
     let mode = if cli.supplementary { "supplementary" } else { "approval" };
@@ -184,18 +222,27 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     };
 
     let out_base = Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
-    let mut cx = host::make_cx(&out_base, Fixtures::none(), cli.keep).await?;
+    let mut cx = host::make_cx(&out_base, fixtures, cli.keep).await?;
     cx.meta.supplementary = cli.supplementary;
     println!("run {} ({mode}, {} proofs) -> {}", cx.meta.run_id, selected.len(), cx.out_dir.display());
 
     let pre = host::preflight();
     let blocked = (!pre.problems.is_empty()).then(|| pre.problems.join("; "));
+    // Fixtures are validated from this host once, and only when a runnable proof needs them.
+    let needs_fixtures = blocked.is_none()
+        && selected.iter().any(|d| {
+            run_spec(d, os, cli.supplementary).is_some_and(|r| !matches!(r.fixtures, FixtureNeed::NotUsed))
+        });
+    let fixture_problems = if needs_fixtures { fixtures::validate(&cx.fixtures).await } else { Vec::new() };
     let mut prepared: HashMap<&str, std::result::Result<FamilyImage, String>> = HashMap::new();
     let mut verdicts = Vec::new();
 
     for def in selected {
         let spec = run_spec(def, os, cli.supplementary).expect("selected proofs have a run here");
         let mut why = blocked.clone().or_else(|| fixtures_problem(&spec.fixtures, &cx.fixtures));
+        if why.is_none() && !matches!(spec.fixtures, FixtureNeed::NotUsed) && !fixture_problems.is_empty() {
+            why = Some(format!("the fixtures are not usable from this host: {}", fixture_problems.join("; ")));
+        }
         let mut proof_cx: Option<ProofCx> = None;
         if why.is_none() {
             if !prepared.contains_key(def.image_family) {
