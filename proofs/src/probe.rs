@@ -95,10 +95,11 @@ fn is_connected(r: &Reach) -> bool {
 }
 
 /// The outcome of "the subject cannot reach `label`", given a control that should, probed before
-/// and after the subject. Pass only if both control probes connected and the subject did not. Any
-/// probe that could not be evaluated, or a control probe that did not connect, makes it a skip
-/// (checked first: a broken control demonstrates nothing). Otherwise a subject that connected is a
-/// failure. The detail always states all three results.
+/// and after the subject. A subject that connected saw bytes from the real peer, so that is a
+/// failure whatever the control did (checked first: a broken control must never hide a demonstrated
+/// breach). Otherwise it is a pass only if both control probes connected and the subject did not;
+/// any probe that could not be evaluated, or a control probe that did not connect, makes it a skip.
+/// The detail always states all three results.
 pub fn decide_denied(control_before: &Reach, subject: &Reach, control_after: &Reach, label: &str) -> Decision {
     let all = format!(
         "control before: {}; subject: {}; control after: {}",
@@ -106,6 +107,9 @@ pub fn decide_denied(control_before: &Reach, subject: &Reach, control_after: &Re
         describe(subject),
         describe(control_after)
     );
+    if is_connected(subject) {
+        return Decision::Fail(format!("{label} is reachable from the subject ({all})"));
+    }
     if control_before.is_err() || control_after.is_err() {
         return Decision::Skip(format!(
             "the control's probe for {label} could not be evaluated; denial not demonstrated ({all})"
@@ -119,11 +123,7 @@ pub fn decide_denied(control_before: &Reach, subject: &Reach, control_after: &Re
     if !is_connected(control_before) || !is_connected(control_after) {
         return Decision::Skip(format!("control could not reach {label}; denial not demonstrated ({all})"));
     }
-    if is_connected(subject) {
-        Decision::Fail(format!("{label} is reachable from the subject ({all})"))
-    } else {
-        Decision::Pass(format!("{label} is denied to the subject ({all})"))
-    }
+    Decision::Pass(format!("{label} is denied to the subject ({all})"))
 }
 
 /// The outcome of "the subject can reach `label`": a pass only on bytes from the real peer.
@@ -376,8 +376,17 @@ mod tests {
         let d = decide_denied(&no(), &no(), &no(), "the gateway port");
         assert!(matches!(d, Decision::Skip(_)), "{d:?}");
         assert!(text(&d).contains("control could not reach the gateway port; denial not demonstrated"), "{d:?}");
-        // Even if the subject connected, a broken control demonstrates nothing.
-        assert!(matches!(decide_denied(&no(), &yes(), &no(), "x"), Decision::Skip(_)));
+    }
+
+    /// A subject that connected saw bytes from the real peer: that is a demonstrated failure
+    /// whatever the control did. A broken control only weakens "did not connect".
+    #[test]
+    fn a_subject_connection_fails_whatever_the_control_did() {
+        for (cb, ca) in [(no(), no()), (no(), yes()), (yes(), no()), (err("e"), yes()), (yes(), err("e")), (err("a"), err("b"))] {
+            let d = decide_denied(&cb, &yes(), &ca, "the gateway port");
+            assert!(matches!(d, Decision::Fail(_)), "control {cb:?}/{ca:?}: {d:?}");
+            assert!(text(&d).contains("the gateway port is reachable from the subject"), "{d:?}");
+        }
     }
 
     #[test]
@@ -407,8 +416,8 @@ mod tests {
                 for (ca, f_ca) in states {
                     let d = decide_denied(&f_cb(), &f_s(), &f_ca(), "x");
                     let want = match (cb, s, ca) {
+                        (_, "C", _) => "fail",
                         ("C", "N", "C") => "pass",
-                        ("C", "C", "C") => "fail",
                         _ => "skip",
                     };
                     let got = match d {

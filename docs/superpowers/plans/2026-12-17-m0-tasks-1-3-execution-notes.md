@@ -2,11 +2,17 @@
 
 These notes record what happened when Tasks 1–3 of the technical-proofs plan were built, and they amend that plan for Tasks 4–14. Where a ruling below differs from the plan, the ruling is what the code does.
 
-State: branch `m0-technical-proofs`, 123 unit tests passing, built on a machine with no `/dev/kvm`. Nothing that needs a microVM has run.
+State: branch `m0-technical-proofs`, 127 unit tests passing, built on a machine with no `/dev/kvm`. Nothing that needs a microVM has run.
 
-## Open item to fix first in Task 4
+## Changes after the review of pull request 1
 
-`decide_denied` (`proofs/src/probe.rs`) records a subject that connected (real peer bytes seen) as Skipped when a control probe failed or could not be evaluated. A subject connection must be a Fail regardless of the control. It cannot produce a false Pass today (Skipped gives Inconclusive), but a real breach would read as a skip. Fix: test the subject's result first; add a unit test.
+Three findings from the review were fixed on this branch (127 unit tests passing):
+
+- **Ambiguous marker answers.** A `Marker` probe that got an HTTP answer which is neither the exact marker nor the gateway's own denial (a truncated or foreign body, an unexpected status, a 403 that is not gateway-shaped) is now "could not evaluate", never "did not connect". "Did not connect" is claimed only on positive evidence: no bytes from the peer, or a 403 shaped exactly like the gateway's denial.
+- **Subject connections always fail.** `decide_denied` checks the subject first. A subject that saw bytes from the real peer is a Fail whatever the control probes did. This closes the item these notes previously deferred to Task 4.
+- **Host-net rollback keeps ownership.** When `host-net up` fails after adding the address, the state file is removed only once the address is confirmed gone. If removing the address fails, the record is kept (address ours, no listener) so `host-net down` can still undo it, and the error reports both the original failure and the rollback failure.
+
+Still required before merge, and not possible on the build machine (no `/dev/kvm`): `smoke` then `cleanup` twice; all five `probe-selftest` cases; `host-net up` and `down` on a disposable host, including a forced rollback failure. Record the results here.
 
 ## Rulings made during execution
 

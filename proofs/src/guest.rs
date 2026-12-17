@@ -161,8 +161,10 @@ fn looks_like_gateway_denial(status: u16, stderr: &str) -> bool {
 
 /// Decide what one probe's output means. `Ok` when bytes from the peer were or provably were not
 /// seen; `Err` ("could not evaluate") for a missing tool (exit 126/127), a name that does not
-/// resolve, a peer that accepted but never answered (`RawTcp`), a gateway-shaped 403 (`Https`), or
-/// any output this function does not recognise.
+/// resolve, a peer that accepted but never answered (`RawTcp`), a gateway-shaped 403 (`Https`), an
+/// HTTP answer to a `Marker` probe that is neither the exact marker nor the gateway's denial, or
+/// any output this function does not recognise. "Did not connect" is only ever claimed on positive
+/// evidence: no bytes from the peer, or the gateway's own denial.
 
 pub fn classify_probe(
     kind: ProbeKind,
@@ -202,13 +204,19 @@ pub fn classify_probe(
                     connected: true,
                     evidence: format!("exit {code}; HTTP 200 with body {want:?} from the listener"),
                 }),
-                Some(status) => Ok(Seen {
+                // Positively the sandbox gateway's own denial: policy refused it, the peer was not reached.
+                Some(status) if looks_like_gateway_denial(status, stderr) => Ok(Seen {
                     connected: false,
-                    evidence: format!(
-                        "exit {code}; an HTTP {status} answer that is not the listener's marker (body {:?})",
-                        excerpt(stdout)
-                    ),
+                    evidence: format!("exit {code}; an HTTP 403 shaped exactly like the sandbox gateway's own denial"),
                 }),
+                // Something answered, but it is neither our listener nor the gateway's denial (a
+                // truncated or foreign body, an unexpected status). Its identity is unknown, so this
+                // is neither "connected" nor "did not connect".
+                Some(status) => cannot(&format!(
+                    "an HTTP {status} answer that is neither the listener's marker nor the gateway's denial \
+                     (body {:?}): what answered cannot be identified",
+                    excerpt(stdout)
+                )),
                 None if no_peer_bytes(stderr) => Ok(Seen {
                     connected: false,
                     evidence: format!("exit {code}; no bytes from the peer; stderr: {err_excerpt}"),
@@ -598,12 +606,38 @@ mod tests {
         let r = classify_probe(ProbeKind::Marker, 4000, 0, "marker:4000", ok_err);
         assert_eq!(connected(&r), Some(true), "{r:?}");
         assert!(r.unwrap().evidence.contains("marker:4000"));
-        // Another port's marker, or another body, is not our listener.
-        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 4000, 0, "marker:4001", ok_err)), Some(false));
-        assert_eq!(connected(&classify_probe(ProbeKind::Marker, 4000, 0, "hello", ok_err)), Some(false));
-        // The gateway's own HTTP 403 denial is not the peer.
-        let denied = "  HTTP/1.1 403 Forbidden\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
+        // The gateway's own HTTP 403 denial is positively a policy denial: not connected.
+        let denied = "  HTTP/1.1 403 Forbidden\n  Content-Type: text/plain\n  Connection: close\n  Cache-Control: no-store\n  Content-Length: 9\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
         assert_eq!(connected(&classify_probe(ProbeKind::Marker, 4000, 1, "", denied)), Some(false));
+    }
+
+    /// Something answered, but it is neither our listener nor the gateway's denial: its identity
+    /// is unknown, so the probe cannot be evaluated. It must never read as "did not connect".
+    #[test]
+    fn marker_answers_of_unknown_identity_cannot_be_evaluated() {
+        let ok_err = "Connecting to host.microsandbox.internal:4000 (10.0.0.1:4000)\n  HTTP/1.1 200 OK\n  content-length: 11\n";
+        // Truncated marker, another port's marker, an unexpected body, an empty body.
+        for body in ["marker:40", "marker:", "marker:4001", "marker:4000\n", "hello", ""] {
+            let r = classify_probe(ProbeKind::Marker, 4000, 0, body, ok_err);
+            assert!(r.is_err(), "body {body:?} must be 'could not evaluate': {r:?}");
+        }
+        // Unexpected statuses, with or without the marker as body.
+        for status in ["404 Not Found", "500 Internal Server Error", "502 Bad Gateway", "301 Moved Permanently"] {
+            let err = format!("  HTTP/1.1 {status}\n  content-length: 0\nwget: server returned error: HTTP/1.1 {status}\n");
+            let r = classify_probe(ProbeKind::Marker, 4000, 1, "", &err);
+            assert!(r.is_err(), "status {status} must be 'could not evaluate': {r:?}");
+        }
+        // A 403 that is not shaped like the gateway's denial (extra or missing headers).
+        for err in [
+            "  HTTP/1.1 403 Forbidden\nwget: server returned error: HTTP/1.1 403 Forbidden\n",
+            "  HTTP/1.1 403 Forbidden\n  Content-Type: text/html\n  Connection: close\n  Cache-Control: no-store\n  Content-Length: 9\n  Server: nginx\n",
+            "  HTTP/1.1 403 Forbidden\n  Content-Type: text/plain\n  Connection: close\n  Cache-Control: max-age=60\n  Content-Length: 9\n",
+        ] {
+            let r = classify_probe(ProbeKind::Marker, 4000, 1, "", err);
+            assert!(r.is_err(), "a foreign 403 must be 'could not evaluate': {r:?}");
+        }
+        let e = classify_probe(ProbeKind::Marker, 4000, 0, "hello", ok_err).unwrap_err();
+        assert!(e.contains("HTTP 200") && e.contains("hello"), "the reason names what was seen: {e}");
     }
 
     #[test]

@@ -258,6 +258,55 @@ pub fn address_already_gone(stderr: &str) -> bool {
     e.contains("cannot assign requested address") || e.contains("address not found")
 }
 
+/// What a rollback of `up` may do with the state record, given how removing the address went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rollback {
+    /// The address is gone (removed now, or already absent): nothing is left to record.
+    ClearState,
+    /// Removing the address failed: it may still be on `lo`, so the record must stay.
+    KeepState(String),
+}
+
+pub fn decide_rollback(delete: &std::result::Result<(), String>) -> Rollback {
+    match delete {
+        Ok(()) => Rollback::ClearState,
+        Err(e) if address_already_gone(e) => Rollback::ClearState,
+        Err(e) => Rollback::KeepState(e.clone()),
+    }
+}
+
+/// Finish a rollback of `up` after `ip addr del` was attempted. The record is removed only when
+/// the address is confirmed gone; otherwise it is rewritten to say the address is ours (with no
+/// listener, which the caller has already stopped) so that `host-net down` can still remove it.
+/// The returned error carries the original failure and, if there was one, the rollback failure.
+pub fn finish_rollback(
+    state_file: &Path,
+    original: anyhow::Error,
+    delete: std::result::Result<(), String>,
+) -> anyhow::Error {
+    match decide_rollback(&delete) {
+        Rollback::ClearState => match remove_state_file(state_file) {
+            Ok(_) => original,
+            Err(e) => anyhow!("{original:#}; the address was removed but the state file was not: {e:#}"),
+        },
+        Rollback::KeepState(why) => {
+            let kept = HostNetState { address_added: true, pid: None, start_time: None };
+            let cidr = format!("{METADATA_ADDR}/32");
+            match write_state_file(state_file, &kept) {
+                Ok(()) => anyhow!(
+                    "{original:#}; rollback also failed: `ip addr del {cidr} dev lo`: {why}. {cidr} may still be \
+                     on lo; the state file is kept, so run `host-net down` to remove it"
+                ),
+                Err(e) => anyhow!(
+                    "{original:#}; rollback also failed: `ip addr del {cidr} dev lo`: {why}, and the state \
+                     file could not be written ({e:#}). {cidr} may still be on lo with no record: remove it \
+                     by hand with `ip addr del {cidr} dev lo`"
+                ),
+            }
+        }
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Commands
 //--------------------------------------------------------------------------------------------------
@@ -318,8 +367,8 @@ pub async fn host_net_up() -> Result<()> {
     // From here the address is ours; record that before anything else can fail.
     let mut state = HostNetState { address_added: true, pid: None, start_time: None };
     if let Err(e) = write_state_file(state_file, &state) {
-        let _ = ip_lo("del").await;
-        return Err(e);
+        let deleted = ip_lo("del").await.unwrap_or_else(|e| Err(format!("{e:#}")));
+        return Err(finish_rollback(state_file, e, deleted));
     }
     let started = async {
         use std::os::unix::process::CommandExt;
@@ -361,9 +410,10 @@ pub async fn host_net_up() -> Result<()> {
     let pid = match started {
         Ok(pid) => pid,
         Err(e) => {
-            let _ = ip_lo("del").await;
-            let _ = remove_state_file(state_file);
-            return Err(e);
+            // The state file goes only once the address is confirmed gone; a failed delete keeps
+            // the record so `down` can still undo it, and both failures are reported.
+            let deleted = ip_lo("del").await.unwrap_or_else(|e| Err(format!("{e:#}")));
+            return Err(finish_rollback(state_file, e, deleted));
         }
     };
     for _ in 0..20 {
@@ -428,6 +478,36 @@ pub async fn host_net_serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_clears_state_only_when_the_address_is_gone() {
+        assert_eq!(decide_rollback(&Ok(())), Rollback::ClearState);
+        assert_eq!(decide_rollback(&Err("RTNETLINK answers: Cannot assign requested address".into())), Rollback::ClearState);
+        match decide_rollback(&Err("RTNETLINK answers: Operation not permitted".into())) {
+            Rollback::KeepState(why) => assert!(why.contains("Operation not permitted"), "{why}"),
+            other => panic!("a failed delete must keep the record: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_rollback_keeps_a_record_down_can_act_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state");
+        let state = HostNetState { address_added: true, pid: Some(4242), start_time: Some(7) };
+        write_state_file(&file, &state).unwrap();
+        let e = finish_rollback(&file, anyhow!("listener did not start"), Err("Operation not permitted".into()));
+        let msg = format!("{e:#}");
+        assert!(msg.contains("listener did not start") && msg.contains("Operation not permitted"), "{msg}");
+        assert!(msg.contains("host-net down"), "tells the operator how to recover: {msg}");
+        // The record survives, says the address is ours, and no longer names the dead child.
+        let kept = read_state_file(&file).expect("state kept");
+        assert_eq!(kept, HostNetState { address_added: true, pid: None, start_time: None });
+        assert!(decide_down(Some(&kept), false).delete_address);
+        // A rollback that removed the address clears the record and returns the original error.
+        let e = finish_rollback(&file, anyhow!("listener did not start"), Ok(()));
+        assert_eq!(format!("{e:#}"), "listener did not start");
+        assert!(read_state_file(&file).is_none());
+    }
 
     const ADDR_CLEAN: &str = "\
 1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
