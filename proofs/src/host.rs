@@ -5,12 +5,13 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use microsandbox::sandbox::DeploymentProfile;
 use microsandbox::setup::{InstallOptions, resolve_runtime, resolve_runtime_version};
-use microsandbox::{Image, LocalContext, SecretStoreMode, Volume};
+use microsandbox::{Image, LocalContext, SecretStoreMode, SecretStoreSource, SecretStoreStatus, Volume};
 
 use crate::fixtures::Fixtures;
 use crate::guest;
@@ -25,6 +26,9 @@ pub const LIFECYCLE_LIMIT: Duration = Duration::from_secs(120);
 pub const GUEST_LIMIT: Duration = Duration::from_secs(30);
 /// A connection probe.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
+/// One whole proof, from start to report. On expiry the proof is abandoned with a common Required
+/// skip and cleanup still runs.
+pub const PROOF_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 //--------------------------------------------------------------------------------------------------
 // Timeouts
@@ -52,6 +56,8 @@ pub struct Preflight {
     pub can_run_vms: bool,
     pub runtime_installed: bool,
     pub msb_runtime_version: Option<String>,
+    /// The runtime every proof context of this process is pinned to (see `pinned_runtime`).
+    pub msb_path: Option<PathBuf>,
     pub os: String,
     pub arch: String,
     pub problems: Vec<String>,
@@ -61,18 +67,19 @@ pub struct Preflight {
 /// starts and downloads nothing.
 pub fn preflight() -> Preflight {
     let mut p = preflight_with(Path::new("/dev/kvm"), std::env::consts::OS, std::env::consts::ARCH);
-    match inspect_runtime() {
-        Ok(version) => {
+    match pinned_runtime() {
+        Ok(runtime) => {
             p.runtime_installed = true;
-            if let Some(v) = &version {
-                if *v != sdk_version() {
+            p.msb_path = Some(runtime.msb_path.clone());
+            if let Some(v) = &runtime.version {
+                if *v != sdk_version().to_string() {
                     p.problems.push(format!(
                         "installed microsandbox runtime is {v} but this harness is built against {}",
                         sdk_version()
                     ));
                 }
             }
-            p.msb_runtime_version = version.map(|v| v.to_string());
+            p.msb_runtime_version = runtime.version.clone();
         }
         Err(why) => p.problems.push(format!("microsandbox runtime not usable: {why}")),
     }
@@ -107,17 +114,71 @@ pub fn preflight_with(kvm_path: &Path, os: &str, arch: &str) -> Preflight {
         can_run_vms: problems.is_empty(),
         runtime_installed: false,
         msb_runtime_version: None,
+        msb_path: None,
         os: os.to_string(),
         arch: arch.to_string(),
         problems,
     }
 }
 
-/// The runtime version (`None` when the build records none) if a complete runtime resolves.
-fn inspect_runtime() -> std::result::Result<Option<microsandbox::setup::Version>, String> {
-    let ctx = LocalContext::lazy().map_err(|e| e.to_string())?;
-    let runtime = resolve_runtime(ctx.config()).map_err(|e| e.to_string())?;
-    resolve_runtime_version(&runtime.msb_path).map_err(|e| e.to_string())
+/// The microsandbox runtime (`msb` and its `libkrunfw`) this process uses for preflight, run
+/// metadata and every proof context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedRuntime {
+    pub msb_path: PathBuf,
+    pub libkrunfw_path: PathBuf,
+    /// `None` when the runtime build records no version.
+    pub version: Option<String>,
+}
+
+impl PinnedRuntime {
+    /// `<msb path> (version <v>)`, for preflight output and report notes.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} (version {})",
+            self.msb_path.display(),
+            self.version.as_deref().unwrap_or("not recorded by the runtime")
+        )
+    }
+}
+
+static PINNED_RUNTIME: OnceLock<std::result::Result<PinnedRuntime, String>> = OnceLock::new();
+
+/// Resolve the runtime once, as the operator's own context resolves it (`MSB_PATH`, then
+/// `paths.msb`, then `<operator home>/bin`, then the SDK package), and pin that pair for the whole
+/// process with the SDK's process-level overrides (`config::set_sdk_msb_path`,
+/// `set_libkrunfw_path`): a proof context's home has no `bin/`, so without the pin it would resolve
+/// differently. `local_ctx` refuses a context that still resolves another pair (e.g. a managed
+/// policy override). Reads only; installs nothing.
+pub fn pinned_runtime() -> std::result::Result<&'static PinnedRuntime, String> {
+    PINNED_RUNTIME
+        .get_or_init(|| {
+            let ctx = LocalContext::lazy().map_err(|e| e.to_string())?;
+            let runtime = resolve_runtime(ctx.config()).map_err(|e| e.to_string())?;
+            let version = resolve_runtime_version(&runtime.msb_path).map_err(|e| e.to_string())?;
+            microsandbox::config::set_sdk_msb_path(&runtime.msb_path);
+            microsandbox::set_libkrunfw_path(&runtime.libkrunfw_path);
+            Ok(PinnedRuntime {
+                msb_path: runtime.msb_path,
+                libkrunfw_path: runtime.libkrunfw_path,
+                version: version.map(|v| v.to_string()),
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Why a context resolving `msb`/`libkrunfw` is not on the pinned runtime, if it is not.
+fn runtime_mismatch(pinned: &PinnedRuntime, msb: &Path, libkrunfw: &Path) -> Option<String> {
+    (msb != pinned.msb_path || libkrunfw != pinned.libkrunfw_path).then(|| {
+        format!(
+            "this proof context resolves the runtime {} with {}, not the pinned {} with {}",
+            msb.display(),
+            libkrunfw.display(),
+            pinned.msb_path.display(),
+            pinned.libkrunfw_path.display()
+        )
+    })
 }
 
 /// The `microsandbox` crate version compiled in.
@@ -179,9 +240,20 @@ impl ProofCx {
         proof_homes_root().join(self.name(proof, "home"))
     }
 
-    /// `proof-<proof id>-<run id>-<role>`, e.g. `proof-p0-10-1a2b3c4d-gw`.
+    /// `proof-<proof id>-<run id>-<role>`, e.g. `proof-p0-10-1a2b3c4d-gw`. The role is lowercased.
+    ///
+    /// Panics if the result is not a proof name (e.g. a role with `_` or an empty role): cleanup
+    /// would not recognise such a sandbox and would keep its home, secrets included. `run_proof`
+    /// turns the panic into a visible skip.
     pub fn name(&self, proof: &str, role: &str) -> String {
-        format!("proof-{}-{}-{}", proof.to_ascii_lowercase(), self.meta.run_id, role)
+        let name = format!(
+            "proof-{}-{}-{}",
+            proof.to_ascii_lowercase(),
+            self.meta.run_id,
+            role.to_ascii_lowercase()
+        );
+        assert!(is_proof_name(&name), "{name:?} is not a proof name: the role must be [a-z0-9-]+");
+        name
     }
 
     /// The same run with another image family's resolved image.
@@ -221,7 +293,53 @@ pub fn local_ctx(home: &Path) -> Result<LocalContext> {
             ("run", cfg.run_dir()),
         ],
     )?;
+    let status = ctx.secret_store_status().map_err(|e| anyhow!("the secret store cannot be resolved: {e}"))?;
+    check_isolation(&status, cfg.deployment_profile, home)?;
+    if let Some(Ok(pinned)) = PINNED_RUNTIME.get() {
+        let runtime = resolve_runtime(cfg).map_err(|e| anyhow!("the proof context has no runtime: {e}"))?;
+        if let Some(why) = runtime_mismatch(pinned, &runtime.msb_path, &runtime.libkrunfw_path) {
+            bail!("{why}: the operator's config or managed policy overrides it");
+        }
+    }
     Ok(ctx)
+}
+
+/// The settings `local_ctx` asks the builder for must be the effective ones: the operator's
+/// `managed.json` and `MSB_SECRET_STORE` outrank the builder, and a managed deployment profile
+/// outranks it too. Stored proof secrets must go to the file store inside the home (never the
+/// operator's OS keyring), and sandboxes must be single-tenant.
+pub fn check_isolation(store: &SecretStoreStatus, profile: Option<DeploymentProfile>, home: &Path) -> Result<()> {
+    if store.mode != SecretStoreMode::File {
+        let by = match store.source {
+            SecretStoreSource::Env => "the MSB_SECRET_STORE environment variable".to_string(),
+            SecretStoreSource::ManagedConfig => format!(
+                "the operator's managed policy{}",
+                store.source_path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default()
+            ),
+            SecretStoreSource::UserConfig => format!(
+                "the operator's config{}",
+                store.source_path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default()
+            ),
+            SecretStoreSource::Default => "the built-in default".to_string(),
+        };
+        bail!(
+            "the effective secret store is {} (selected by {by}), not the file store in the proof home: \
+             proof secrets would land outside it",
+            store.mode
+        );
+    }
+    if let Some(dir) = &store.file_dir {
+        ensure_within(home, &[("secret store", dir.clone())])?;
+    }
+    match profile {
+        Some(DeploymentProfile::SingleTenant) => Ok(()),
+        Some(other) => bail!(
+            "the effective deployment profile is {}, not single-tenant: the operator's config or \
+             managed policy overrides it",
+            format!("{other:?}").to_ascii_lowercase()
+        ),
+        None => bail!("no deployment profile is in effect; the proofs need single-tenant"),
+    }
 }
 
 
@@ -296,16 +414,18 @@ async fn command_output(program: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-async fn proofs_commit() -> String {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap_or(Path::new("."));
-    let repo = repo.to_string_lossy();
-    let Some(head) = command_output("git", &["-C", &repo, "rev-parse", "HEAD"]).await else {
-        return "unknown".to_string();
-    };
-    let dirty = command_output("git", &["-C", &repo, "status", "--porcelain"])
-        .await
-        .is_none_or(|s| !s.is_empty());
-    if dirty { format!("{head}-dirty") } else { head }
+/// The commit this binary was built from (embedded by `build.rs`), `-dirty` when the tree had
+/// changes or their absence could not be established, `unknown` without git.
+pub fn proofs_commit() -> String {
+    commit_label(env!("MSB_PROOFS_COMMIT"), env!("MSB_PROOFS_DIRTY"))
+}
+
+fn commit_label(commit: &str, dirty: &str) -> String {
+    match (commit, dirty) {
+        ("unknown", _) | ("", _) => "unknown".to_string(),
+        (c, "false") => c.to_string(),
+        (c, _) => format!("{c}-dirty"),
+    }
 }
 
 /// Start a run: a fresh run id and its metadata. `out_dir` is the base for reports; the run's own
@@ -324,9 +444,9 @@ pub async fn make_cx(out_dir: &Path, fixtures: Fixtures, keep: bool) -> Result<P
         None => std::env::consts::ARCH.to_string(),
     };
     let kernel = command_output("uname", &["-sr"]).await.unwrap_or_else(|| "unknown".to_string());
-    let msb_runtime_version = match inspect_runtime() {
-        Ok(Some(v)) => v.to_string(),
-        Ok(None) => "unknown (the installed runtime records no version)".to_string(),
+    let msb_runtime_version = match pinned_runtime() {
+        Ok(PinnedRuntime { version: Some(v), .. }) => v.clone(),
+        Ok(_) => "unknown (the installed runtime records no version)".to_string(),
         Err(_) => "not installed".to_string(),
     };
     let started_at = command_output("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"])
@@ -345,7 +465,7 @@ pub async fn make_cx(out_dir: &Path, fixtures: Fixtures, keep: bool) -> Result<P
         msb_sdk_version: sdk_version().to_string(),
         image_family: "alpine".to_string(),
         image_digest: String::new(),
-        proofs_commit: proofs_commit().await,
+        proofs_commit: proofs_commit(),
         fixtures_mode: fixtures.mode.clone(),
         supplementary: false,
     };
@@ -410,14 +530,30 @@ async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> 
 // Reports
 //--------------------------------------------------------------------------------------------------
 
-/// The full expected inventory, nothing evaluated: Required and KnownLimit checks `Skipped`,
-/// Observations `Recorded` as not run, each with `why`. The reason is also noted on the report.
-pub fn skipped_inventory(def: &ProofDef, cx: &ProofCx, why: &str) -> ProofReport {
-    let title = def.id;
-    let mut report = ProofReport::new(def.id, title, &cx.meta);
+/// `cx.meta` as it applies to `def`: the proof's own image family. The digest is kept only when
+/// `cx` already holds that family's resolved image; otherwise it is empty (not resolved).
+fn meta_for(def: &ProofDef, cx: &ProofCx) -> RunMeta {
+    let mut meta = cx.meta.clone();
+    if meta.image_family != def.image_family {
+        meta.image_family = def.image_family.to_string();
+        meta.image_digest = String::new();
+    }
+    meta
+}
+
+/// A report for `def` with its title and image family, and its full inventory unevaluated.
+fn inventory_report(def: &ProofDef, cx: &ProofCx, why: &str) -> ProofReport {
+    let mut report = ProofReport::new(def.id, def.title, &meta_for(def, cx));
     for e in (def.expected)(&cx.fixtures) {
         report.checks.push(inventory_entry(&e, why));
     }
+    report
+}
+
+/// The full expected inventory, nothing evaluated: Required and KnownLimit checks `Skipped`,
+/// Observations `Recorded` as not run, each with `why`. The reason is also noted on the report.
+pub fn skipped_inventory(def: &ProofDef, cx: &ProofCx, why: &str) -> ProofReport {
+    let mut report = inventory_report(def, cx, why);
     report.note(format!("not run: {why}"));
     report
 }
@@ -445,28 +581,52 @@ pub fn write_report(cx: &ProofCx, report: &ProofReport) -> Result<PathBuf> {
 // Running a proof
 //--------------------------------------------------------------------------------------------------
 
-/// Run one proof as its own task, so a panic cannot take the runner down. A panic becomes a common
-/// Required `skip("panicked", ...)`. Unless `cx.keep`, everything the run created is then removed.
+/// Run one proof as its own task, so a panic cannot take the runner down, for at most
+/// `PROOF_DEADLINE`. A panic becomes a common Required `skip("panicked", ...)`, an expired deadline a
+/// common Required `skip("deadline", ...)`; either report also lists the proof's inventory as not
+/// evaluated. Unless `cx.keep`, everything the run created is then removed, whatever happened.
 pub async fn run_proof(def: &ProofDef, cx: &ProofCx) -> ProofReport {
+    run_proof_with(def, cx, PROOF_DEADLINE, &proof_homes_root()).await
+}
+
+async fn run_proof_with(def: &ProofDef, cx: &ProofCx, deadline: Duration, root: &Path) -> ProofReport {
     let run = def.run;
     let owned = cx.clone();
-    let joined = tokio::spawn(async move { run(&owned).await }).await;
-    let mut report = match joined {
-        Ok(report) => report,
-        Err(e) => {
+    let mut task = tokio::spawn(async move { run(&owned).await });
+    let mut report = match tokio::time::timeout(deadline, &mut task).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(e)) => {
             let why = if e.is_panic() {
                 panic_text(e.into_panic())
             } else {
                 "the proof task was cancelled".to_string()
             };
-            let mut report = ProofReport::new(def.id, def.id, &cx.meta);
+            let mut report = inventory_report(def, cx, &why);
             report.on(None).skip("panicked", "the proof ran to completion", why);
             report
         }
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            let why = format!("proof exceeded overall deadline of {} s", deadline.as_secs_f32());
+            let mut report = inventory_report(def, cx, &why);
+            report.on(None).skip("deadline", "the proof finished within its overall deadline", why);
+            report
+        }
     };
+    // Whatever the proof built its report from, the report describes this proof's own image family.
+    if report.meta.image_family != def.image_family {
+        report.meta.image_family = def.image_family.to_string();
+        report.meta.image_digest = String::new();
+    }
+    if report.title.is_empty() || report.title == def.id {
+        report.title = def.title.to_string();
+    }
     if !cx.keep {
-        if let Err(e) = cleanup_run(&cx.meta.run_id).await {
-            report.note(format!("cleanup after the proof failed: {e:#}"));
+        match cleanup_run_in(root, &cx.meta.run_id).await {
+            Ok(removed) if removed.is_empty() => report.note("cleanup ran: nothing of this run was left"),
+            Ok(removed) => report.note(format!("cleanup ran: {}", removed.join("; "))),
+            Err(e) => report.note(format!("cleanup after the proof failed: {e:#}")),
         }
     }
     report
@@ -505,7 +665,12 @@ pub async fn cleanup_all() -> Result<Vec<String>> {
 
 /// Remove what one run created: its sandboxes, stored secrets, volumes and files.
 pub async fn cleanup_run(run_id: &str) -> Result<Vec<String>> {
-    let homes = proof_homes_in(&proof_homes_root())
+    cleanup_run_in(&proof_homes_root(), run_id).await
+}
+
+/// `cleanup_run` under `root` instead of `proof_homes_root()`.
+async fn cleanup_run_in(root: &Path, run_id: &str) -> Result<Vec<String>> {
+    let homes = proof_homes_in(root)
         .into_iter()
         .filter(|h| {
             h.file_name()
@@ -548,7 +713,7 @@ async fn cleanup_home(home: &Path) -> Result<Vec<String>> {
     let mut failed = Vec::new();
 
     let mut cursor: Option<String> = None;
-    let mut foreign = false;
+    let mut foreign: Vec<String> = Vec::new();
     loop {
         let page = timed("list sandboxes", LIFECYCLE_LIMIT, async {
             microsandbox::Sandbox::ctx(&ctx)
@@ -566,7 +731,7 @@ async fn cleanup_home(home: &Path) -> Result<Vec<String>> {
         for sb in &page.sandboxes {
             let sb_name = sb.name().to_string();
             if !is_proof_name(&sb_name) {
-                foreign = true;
+                foreign.push(format!("sandbox {sb_name}"));
                 continue;
             }
             // A stopped sandbox cannot be killed; that error is expected and does not matter.
@@ -593,7 +758,7 @@ async fn cleanup_home(home: &Path) -> Result<Vec<String>> {
     for v in &volumes {
         let v_name = v.name().to_string();
         if !is_proof_name(&v_name) {
-            foreign = true;
+            foreign.push(format!("volume {v_name}"));
             continue;
         }
         let gone = timed("remove volume", LIFECYCLE_LIMIT, async {
@@ -610,11 +775,17 @@ async fn cleanup_home(home: &Path) -> Result<Vec<String>> {
     if !failed.is_empty() {
         bail!("{}", failed.join("; "));
     }
-    if !foreign {
+    match kept_home_line(&foreign) {
         // Stored secrets (file store) and run files live inside the home.
-        std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?;
+        None => std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?,
+        Some(line) => removed.push(format!("{}: {line}", home.display())),
     }
     Ok(removed)
+}
+
+/// What cleanup says about a home it keeps because something not ours lives in it.
+fn kept_home_line(foreign: &[String]) -> Option<String> {
+    (!foreign.is_empty()).then(|| format!("home kept: foreign entries {}", foreign.join(", ")))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -626,6 +797,7 @@ mod tests {
     use super::*;
     use crate::harness::{Kind, Outcome};
     use crate::proofs::{ProofDef, RunSpec};
+    use microsandbox::{SecretStoreSource, SecretStoreStatus};
 
     fn test_cx() -> ProofCx {
         ProofCx {
@@ -728,6 +900,7 @@ mod tests {
     fn panicking_proof() -> ProofDef {
         ProofDef {
             id: "PX-0",
+            title: "Panicking proof",
             mandatory: false,
             image_family: "alpine",
             runs: &[] as &[RunSpec],
@@ -762,9 +935,151 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_run_with_no_matching_home_removes_nothing() {
-        // No home for this run id exists under the real root, so nothing is listed and nothing touched.
-        let removed = cleanup_run("00000000").await.unwrap();
+        // A root holding another run's home and a foreign directory: nothing matches this run id.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("proof-p0-1-1a2b3c4d-home")).unwrap();
+        std::fs::create_dir(root.path().join("devbox")).unwrap();
+        let removed = cleanup_run_in(root.path(), "00000000").await.unwrap();
         assert!(removed.is_empty());
+        assert!(root.path().join("proof-p0-1-1a2b3c4d-home").is_dir());
+        assert!(root.path().join("devbox").is_dir());
+    }
+
+    // ---- I4: roles ----
+
+    #[test]
+    fn name_lowercases_the_role() {
+        let cx = test_cx();
+        assert_eq!(cx.name("P0-3", "A"), "proof-p0-3-1a2b3c4d-a");
+        assert_eq!(cx.name("P0-3", "Gw-B"), "proof-p0-3-1a2b3c4d-gw-b");
+    }
+
+    #[test]
+    #[should_panic(expected = "not a proof name")]
+    fn name_refuses_a_role_cleanup_could_not_recognise() {
+        test_cx().name("P0-3", "a_b");
+    }
+
+    #[test]
+    #[should_panic(expected = "not a proof name")]
+    fn name_refuses_an_empty_role() {
+        test_cx().name("P0-3", "");
+    }
+
+    #[test]
+    fn a_kept_home_names_its_foreign_entries() {
+        assert_eq!(kept_home_line(&[]), None);
+        let line = kept_home_line(&["sandbox devbox".to_string(), "volume data".to_string()]).unwrap();
+        assert_eq!(line, "home kept: foreign entries sandbox devbox, volume data");
+    }
+
+    // ---- I8: titles and image family ----
+
+    #[test]
+    fn skipped_reports_carry_the_proofs_own_family_and_title() {
+        let reg = crate::proofs::registry();
+        let p17 = reg.iter().find(|d| d.id == "P1-7").unwrap();
+        let mut cx = test_cx();
+        cx.meta.image_digest = "sha256:alpine-digest".to_string();
+        let report = skipped_inventory(p17, &cx, "no kvm");
+        assert_eq!(report.meta.image_family, "node");
+        assert_eq!(report.meta.image_digest, "", "the node digest was never resolved");
+        assert_eq!(report.title, "OpenCode against a gateway");
+        for d in &reg {
+            assert_ne!(d.title, d.id, "{} needs a real title", d.id);
+            assert!(!d.title.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_report_carries_the_proofs_own_family_and_title() {
+        let mut def = panicking_proof();
+        def.image_family = "node";
+        def.title = "A panicking proof";
+        let report = run_proof(&def, &test_cx()).await;
+        assert_eq!(report.title, "A panicking proof");
+        assert_eq!(report.meta.image_family, "node");
+        assert_eq!(report.meta.image_digest, "");
+    }
+
+    // ---- overall deadline ----
+
+    #[tokio::test]
+    async fn a_proof_past_its_deadline_is_skipped_and_cleanup_still_runs() {
+        let mut def = panicking_proof();
+        def.run = |_cx| Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            unreachable!()
+        });
+        // An empty root, so the cleanup that must follow touches nothing real; it reports what it did.
+        let root = tempfile::tempdir().unwrap();
+        let mut cx = test_cx();
+        cx.keep = false;
+        let started = std::time::Instant::now();
+        let report = run_proof_with(&def, &cx, Duration::from_millis(50), root.path()).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let check = report.checks.iter().find(|c| c.id == "deadline").expect("a deadline check");
+        assert_eq!((check.kind, check.outcome, check.path.clone()), (Kind::Required, Outcome::Skipped, None));
+        assert!(check.detail.contains("proof exceeded overall deadline"), "{}", check.detail);
+        assert!(report.notes.iter().any(|n| n.contains("cleanup ran")), "{:?}", report.notes);
+    }
+
+    // ---- I1: effective secret store and deployment profile ----
+
+    fn status(mode: SecretStoreMode, source: SecretStoreSource, file_dir: Option<&Path>) -> SecretStoreStatus {
+        SecretStoreStatus { mode, source, source_path: None, file_dir: file_dir.map(Path::to_path_buf) }
+    }
+
+    #[test]
+    fn isolation_needs_the_file_store_in_the_home_and_single_tenant() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        std::fs::create_dir(&home).unwrap();
+        let secrets = home.join("secrets");
+        let ok = status(SecretStoreMode::File, SecretStoreSource::UserConfig, Some(&secrets));
+        assert!(check_isolation(&ok, Some(DeploymentProfile::SingleTenant), &home).is_ok());
+
+        let env = status(SecretStoreMode::Keyring, SecretStoreSource::Env, None);
+        let e = format!("{:#}", check_isolation(&env, Some(DeploymentProfile::SingleTenant), &home).unwrap_err());
+        assert!(e.contains("keyring") && e.contains("MSB_SECRET_STORE"), "{e}");
+
+        let mut managed = status(SecretStoreMode::Keyring, SecretStoreSource::ManagedConfig, None);
+        managed.source_path = Some(PathBuf::from("/etc/microsandbox/managed.json"));
+        let e = format!("{:#}", check_isolation(&managed, Some(DeploymentProfile::SingleTenant), &home).unwrap_err());
+        assert!(e.contains("managed") && e.contains("/etc/microsandbox/managed.json"), "{e}");
+
+        let elsewhere = status(SecretStoreMode::File, SecretStoreSource::ManagedConfig, Some(&t.path().join("x")));
+        assert!(check_isolation(&elsewhere, Some(DeploymentProfile::SingleTenant), &home).is_err());
+
+        let e = format!("{:#}", check_isolation(&ok, Some(DeploymentProfile::MultiTenant), &home).unwrap_err());
+        assert!(e.contains("deployment profile") && e.contains("multi"), "{e}");
+        assert!(check_isolation(&ok, None, &home).is_err());
+    }
+
+    // ---- I2: one runtime for preflight, metadata and every proof context ----
+
+    #[test]
+    fn the_commit_is_embedded_at_build_time() {
+        assert_eq!(commit_label("abc123", "false"), "abc123");
+        assert_eq!(commit_label("abc123", "true"), "abc123-dirty");
+        assert_eq!(commit_label("abc123", "unknown"), "abc123-dirty", "unproven clean is not clean");
+        assert_eq!(commit_label("unknown", "unknown"), "unknown");
+        let c = proofs_commit();
+        assert!(c == "unknown" || c.split('-').next().is_some_and(|h| h.len() == 40), "{c}");
+    }
+
+    #[test]
+    fn a_context_resolving_another_runtime_is_refused() {
+        let pinned = PinnedRuntime {
+            msb_path: PathBuf::from("/opt/msb/bin/msb"),
+            libkrunfw_path: PathBuf::from("/opt/msb/lib/libkrunfw.so"),
+            version: Some("0.8.5".to_string()),
+        };
+        assert_eq!(runtime_mismatch(&pinned, &pinned.msb_path, &pinned.libkrunfw_path), None);
+        let m = runtime_mismatch(&pinned, Path::new("/home/x/.microsandbox/bin/msb"), &pinned.libkrunfw_path).unwrap();
+        assert!(m.contains("/opt/msb/bin/msb") && m.contains("/home/x/.microsandbox/bin/msb"), "{m}");
+        assert!(runtime_mismatch(&pinned, &pinned.msb_path, Path::new("/other/libkrunfw.so")).is_some());
+        assert_eq!(pinned.describe(), "/opt/msb/bin/msb (version 0.8.5)");
     }
 
     #[test]

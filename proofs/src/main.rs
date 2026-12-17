@@ -32,6 +32,9 @@ struct Cli {
     /// Run supplementary (non-approval) runs.
     #[arg(long, global = true)]
     supplementary: bool,
+    /// Directory for reports (each run writes `<out>/<run id>/`). Relative to the current directory.
+    #[arg(long, global = true, default_value = "proofs/out")]
+    out: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -101,8 +104,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::Run { id } => run_selected(&cli, Some(id)).await,
         Command::All => run_selected(&cli, None).await,
         Command::Cleanup => cleanup().await,
-        Command::Smoke => smoke().await,
-        Command::ProbeSelftest => probe::selftest(&Path::new(env!("CARGO_MANIFEST_DIR")).join("out")).await,
+        Command::Smoke => smoke(&cli.out).await,
+        Command::ProbeSelftest => probe::selftest(&cli.out).await,
         Command::Receiver { listen, admin_token_file } => receiver(*listen, admin_token_file).await,
         Command::HostNet { action } => {
             match action {
@@ -132,6 +135,10 @@ fn print_preflight() -> i32 {
     println!(
         "msb_runtime_version: {}",
         p.msb_runtime_version.as_deref().unwrap_or("(none recorded)")
+    );
+    println!(
+        "msb_path: {}",
+        p.msb_path.as_ref().map(|m| m.display().to_string()).as_deref().unwrap_or("(no runtime resolved)")
     );
     for problem in &p.problems {
         println!("problem: {problem}");
@@ -167,6 +174,11 @@ async fn receiver(listen: std::net::SocketAddr, token_file: &Path) -> Result<i32
 //--------------------------------------------------------------------------------------------------
 // run, all
 //--------------------------------------------------------------------------------------------------
+
+/// 2 if any report could not be written (the run's record is incomplete), otherwise `exit_code`.
+fn finish(verdicts: &[Verdict], write_errors: &[String]) -> i32 {
+    if write_errors.is_empty() { exit_code(verdicts) } else { 2 }
+}
 
 /// 0 if every verdict is Pass or FallbackVerified; 1 if any is Fail; 3 otherwise. No verdicts at all
 /// proves nothing, so it is 3.
@@ -221,12 +233,16 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
         None => registry.iter().filter(|d| run_spec(d, os, cli.supplementary).is_some()).collect(),
     };
 
-    let out_base = Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
-    let mut cx = host::make_cx(&out_base, fixtures, cli.keep).await?;
+    // Preflight first: it pins the runtime every proof context and the run metadata will use.
+    let pre = host::preflight();
+    let runtime_note = match host::pinned_runtime() {
+        Ok(r) => format!("microsandbox runtime: {}", r.describe()),
+        Err(why) => format!("microsandbox runtime: none resolved ({why})"),
+    };
+    let mut cx = host::make_cx(&cli.out, fixtures, cli.keep).await?;
     cx.meta.supplementary = cli.supplementary;
     println!("run {} ({mode}, {} proofs) -> {}", cx.meta.run_id, selected.len(), cx.out_dir.display());
 
-    let pre = host::preflight();
     let blocked = (!pre.problems.is_empty()).then(|| pre.problems.join("; "));
     // Fixtures are validated from this host once, and only when a runnable proof needs them.
     let needs_fixtures = blocked.is_none()
@@ -236,6 +252,7 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     let fixture_problems = if needs_fixtures { fixtures::validate(&cx.fixtures).await } else { Vec::new() };
     let mut prepared: HashMap<&str, std::result::Result<FamilyImage, String>> = HashMap::new();
     let mut verdicts = Vec::new();
+    let mut write_errors = Vec::new();
 
     for def in selected {
         let spec = run_spec(def, os, cli.supplementary).expect("selected proofs have a run here");
@@ -255,13 +272,20 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
             }
         }
         let expected = (def.expected)(&cx.fixtures);
-        let report = match (&why, &proof_cx) {
+        let mut report = match (&why, &proof_cx) {
             (None, Some(pcx)) => host::run_proof(def, pcx).await,
             (why, _) => host::skipped_inventory(def, &cx, why.as_deref().unwrap_or("not run")),
         };
+        report.note(runtime_note.clone());
         let verdict = report.verdict(&expected);
-        let path = host::write_report(&cx, &report)?;
-        println!("{} {verdict} -> {}", def.id, path.display());
+        // One report that cannot be written must not stop the others.
+        match host::write_report(&cx, &report) {
+            Ok(path) => println!("{} {verdict} -> {}", def.id, path.display()),
+            Err(e) => {
+                eprintln!("{} {verdict}: the report could not be written: {e:#}", def.id);
+                write_errors.push(format!("{}: {e:#}", def.id));
+            }
+        }
         if verdict != Verdict::Pass && verdict != Verdict::FallbackVerified {
             for note in &report.notes {
                 println!("  {note}");
@@ -269,7 +293,10 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
         }
         verdicts.push(verdict);
     }
-    Ok(exit_code(&verdicts))
+    if !write_errors.is_empty() {
+        eprintln!("{} report(s) could not be written: {}", write_errors.len(), write_errors.join("; "));
+    }
+    Ok(finish(&verdicts, &write_errors))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -278,9 +305,9 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
 
 /// A hands-on check for a KVM host: create a proof sandbox, run `echo ok`, print what `verify_tools`
 /// found, and exit without cleaning up so `cleanup` can be checked against it.
-async fn smoke() -> Result<i32> {
-    let out_base = Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
-    let cx = host::make_cx(&out_base, Fixtures::none(), true).await?;
+async fn smoke(out_base: &Path) -> Result<i32> {
+    host::pinned_runtime().map_err(|why| anyhow!("microsandbox runtime not usable: {why}"))?;
+    let cx = host::make_cx(out_base, Fixtures::none(), true).await?;
     let name = cx.name("P0-0", "smoke");
     let home = cx.home("P0-0");
     let ctx = host::local_ctx(&home)?;
@@ -329,6 +356,26 @@ mod tests {
         assert!(run_spec(p01, "macos", false).is_none());
         let p10 = reg.iter().find(|d| d.id == "P0-10").unwrap();
         assert!(run_spec(p10, "macos", false).is_some());
+    }
+
+    #[test]
+    fn out_defaults_to_proofs_out_under_the_current_directory() {
+        let cli = Cli::try_parse_from(["msb-proofs", "all"]).unwrap();
+        assert_eq!(cli.out, PathBuf::from("proofs/out"));
+        assert!(cli.out.is_relative());
+        let cli = Cli::try_parse_from(["msb-proofs", "run", "P0-1", "--out", "/srv/reports"]).unwrap();
+        assert_eq!(cli.out, PathBuf::from("/srv/reports"));
+        let cli = Cli::try_parse_from(["msb-proofs", "--out", "x", "probe-selftest"]).unwrap();
+        assert_eq!(cli.out, PathBuf::from("x"));
+    }
+
+    #[test]
+    fn a_report_that_could_not_be_written_makes_the_run_exit_non_zero() {
+        use Verdict::*;
+        assert_eq!(finish(&[Pass, Pass], &[]), 0);
+        assert_eq!(finish(&[Pass, Pass], &["P0-2: disk full".to_string()]), 2);
+        assert_eq!(finish(&[Fail], &["x".to_string()]), 2);
+        assert_eq!(finish(&[Inconclusive], &[]), 3);
     }
 
     #[test]

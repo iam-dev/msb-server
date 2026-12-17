@@ -28,6 +28,8 @@ pub type ProofFn = for<'a> fn(&'a ProofCx) -> Pin<Box<dyn Future<Output = ProofR
 
 pub struct ProofDef {
     pub id: &'static str,
+    /// The proof's title, from the plan's task heading.
+    pub title: &'static str,
     // Read by the completeness check in the report command.
     #[allow(dead_code)]
     pub mandatory: bool,
@@ -41,10 +43,15 @@ fn no_expected(_: &Fixtures) -> Vec<Expected> {
     Vec::new()
 }
 
-/// A placeholder `run`: a report with no checks.
+/// A placeholder `run`: a report with no checks, titled like its entry.
 macro_rules! stub {
-    ($id:literal, $title:literal) => {
-        |cx| Box::pin(async move { ProofReport::new($id, $title, &cx.meta) })
+    ($id:literal) => {
+        |cx| {
+            Box::pin(async move {
+                let title = registry().into_iter().find(|d| d.id == $id).map(|d| d.title).unwrap_or($id);
+                ProofReport::new($id, title, &cx.meta)
+            })
+        }
     };
 }
 
@@ -56,6 +63,7 @@ pub fn registry() -> Vec<ProofDef> {
     vec![
         ProofDef {
             id: "P0-1",
+            title: "A sandbox can reach exactly one host port",
             mandatory: true,
             image_family: "alpine",
             runs: &[
@@ -63,50 +71,56 @@ pub fn registry() -> Vec<ProofDef> {
                 RunSpec { os: "macos", approval: false, fixtures: FixtureNeed::AnyDeclared },
             ],
             expected: no_expected,
-            run: stub!("P0-1", "A sandbox can reach exactly one host port"),
+            run: stub!("P0-1"),
         },
         ProofDef {
             id: "P0-2",
+            title: "Restart with changed policy, secrets, environment and credentials",
             mandatory: true,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
             expected: no_expected,
-            run: stub!("P0-2", "Restart with changed policy, secrets, environment and credentials"),
+            run: stub!("P0-2"),
         },
         ProofDef {
             id: "P0-3",
+            title: "Gateway identity isolation",
             mandatory: true,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
             expected: no_expected,
-            run: stub!("P0-3", "Gateway identity isolation"),
+            run: stub!("P0-3"),
         },
         ProofDef {
             id: "P0-4",
+            title: "Mandatory rules win; what single-tenant gives up",
             mandatory: true,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
             expected: no_expected,
-            run: stub!("P0-4", "Mandatory rules win; what single-tenant gives up"),
+            run: stub!("P0-4"),
         },
         ProofDef {
             id: "P0-5",
+            title: "Secret binding, rotation and removal",
             mandatory: true,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
             expected: no_expected,
-            run: stub!("P0-5", "Secret binding, rotation and removal"),
+            run: stub!("P0-5"),
         },
         ProofDef {
             id: "P0-6",
+            title: "Crash and orphan recovery",
             mandatory: true,
             image_family: "alpine",
             runs: &[LINUX_UNUSED],
             expected: no_expected,
-            run: stub!("P0-6", "Crash and orphan recovery"),
+            run: stub!("P0-6"),
         },
         ProofDef {
             id: "P0-10",
+            title: "Local mode on Linux and Apple Silicon",
             mandatory: true,
             image_family: "alpine",
             runs: &[
@@ -114,31 +128,34 @@ pub fn registry() -> Vec<ProofDef> {
                 RunSpec { os: "macos", approval: true, fixtures: FixtureNeed::NotUsed },
             ],
             expected: no_expected,
-            run: stub!("P0-10", "Local mode on Linux and Apple Silicon"),
+            run: stub!("P0-10"),
         },
         ProofDef {
             id: "P1-7",
+            title: "OpenCode against a gateway",
             mandatory: false,
             image_family: "node",
             runs: &[LINUX_UNUSED],
             expected: no_expected,
-            run: stub!("P1-7", "OpenCode against a gateway"),
+            run: stub!("P1-7"),
         },
         ProofDef {
             id: "P1-8",
+            title: "Interactive terminal with resize",
             mandatory: false,
             image_family: "alpine",
             runs: &[LINUX_UNUSED],
             expected: no_expected,
-            run: stub!("P1-8", "Interactive terminal with resize"),
+            run: stub!("P1-8"),
         },
         ProofDef {
             id: "P2-9",
+            title: "Denied-connection feed",
             mandatory: false,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
             expected: no_expected,
-            run: stub!("P2-9", "Denied-connection feed"),
+            run: stub!("P2-9"),
         },
     ]
 }
