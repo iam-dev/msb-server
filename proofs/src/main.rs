@@ -102,7 +102,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::All => run_selected(&cli, None).await,
         Command::Cleanup => cleanup().await,
         Command::Smoke => smoke().await,
-        Command::ProbeSelftest => probe::selftest().await,
+        Command::ProbeSelftest => probe::selftest(&Path::new(env!("CARGO_MANIFEST_DIR")).join("out")).await,
         Command::Receiver { listen, admin_token_file } => receiver(*listen, admin_token_file).await,
         Command::HostNet { action } => {
             match action {
