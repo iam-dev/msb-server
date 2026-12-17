@@ -104,8 +104,8 @@ throw away.
 ### Recording the results
 
 Write what you ran, on which host, and what happened into the
-[execution notes](../superpowers/plans/2026-12-17-m0-tasks-1-3-execution-notes.md). Pull
-request 1 is not to be merged before these have run.
+[execution notes](../superpowers/plans/2026-12-17-m0-tasks-1-3-execution-notes.md). They
+were a merge condition of pull request 1 and are still open.
 
 ## Related
 
