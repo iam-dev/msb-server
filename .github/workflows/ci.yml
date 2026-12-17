@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   # No job here starts a microVM. The proofs themselves run by hand on a KVM host:
-  # see docs/developer-guide/running-proofs.md.
+  # see docs/developer-guide/testing.md.
   proofs:
     name: Proof harness (Rust)
     runs-on: ubuntu-latest

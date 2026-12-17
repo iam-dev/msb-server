@@ -25,7 +25,7 @@ the harness itself on a KVM host and are described in
 |---|---|
 | `--fixtures <path>` | Use this fixtures file |
 | `--public-fixtures` | Use public hostnames as stand-ins. The run is labelled as public |
-| `--supplementary` | Also run the supplementary runs, which do not count for approval |
+| `--supplementary` | Run only the supplementary runs, which do not count for approval. Run the command again without this flag for the approval runs |
 | `--keep` | Keep sandboxes and stored secrets after the run |
 | `--out <dir>` | Directory for reports. Default `proofs/out`, relative to the current directory |
 
