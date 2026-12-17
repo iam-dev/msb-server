@@ -88,11 +88,15 @@ A proof run must not see or change the operator's own sandboxes, secrets or keyr
   preflight and the proofs use the same ones.
 - Sandbox names have the form `proof-p<n>-<digits>-<8 hex>-<role>`. `cleanup` acts only on
   names that parse as that form, and only inside the proof homes.
-- The `<8 hex>` part is the run id. `new_run_dir` refuses an id that an existing proof home
-  carries or whose report directory exists, and creates the run's directory exclusively.
-  `write_report` creates files and never replaces one.
-- `run_proof` returns the report together with a `CleanupStatus`. A failed cleanup never
-  changes the verdict; `main.rs` turns it into exit code `4`.
+- The `<8 hex>` part is the run id. `new_run_dir` reserves it atomically with a file in
+  `run-ids/` under the proof homes root, which every run on the host shares. It also
+  refuses an id that an existing proof home carries or whose report directory exists, and
+  creates the run's directory exclusively. `write_report` creates files and never replaces
+  one.
+- Cleanup returns `Cleaned`, with what it removed and which homes it kept. A home is kept
+  when it holds foreign entries, and a kept home still holds the run's own state.
+- `run_proof` returns the report together with a `CleanupStatus`. `Failed` and `Incomplete`
+  (a kept home) never change the verdict; `main.rs` turns both into exit code `4`.
 
 ## Probes
 

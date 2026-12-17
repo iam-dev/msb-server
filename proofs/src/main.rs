@@ -149,8 +149,18 @@ fn print_preflight() -> i32 {
 
 async fn cleanup() -> Result<i32> {
     match host::cleanup_all().await {
-        Ok(removed) if removed.is_empty() => println!("nothing to remove"),
-        Ok(removed) => removed.iter().for_each(|line| println!("removed {line}")),
+        Ok(cleaned) => {
+            cleaned.removed.iter().for_each(|line| println!("removed {line}"));
+            if !cleaned.is_complete() {
+                // Foreign entries are left alone on purpose, but the proofs' own state in those
+                // homes (stored secrets included) is still there: that is not a clean host.
+                cleaned.kept.iter().for_each(|line| eprintln!("kept {line}"));
+                return Ok(1);
+            }
+            if cleaned.removed.is_empty() {
+                println!("nothing to remove");
+            }
+        }
         Err(e) => {
             eprintln!("error: {e:#}");
             return Ok(1);
@@ -287,8 +297,12 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
         let mut report = match (&why, &proof_cx) {
             (None, Some(pcx)) => {
                 let run = host::run_proof(def, pcx).await;
-                if let CleanupStatus::Failed(e) = run.cleanup {
-                    eprintln!("{}: cleanup after the proof failed: {e}", def.id);
+                if let Some(e) = run.cleanup.problem() {
+                    let what = match run.cleanup {
+                        CleanupStatus::Incomplete(_) => "was incomplete",
+                        _ => "failed",
+                    };
+                    eprintln!("{}: cleanup after the proof {what}: {e}", def.id);
                     cleanup_errors.push(format!("{}: {e}", def.id));
                 }
                 run.report
@@ -317,11 +331,17 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     }
     if !cleanup_errors.is_empty() {
         eprintln!(
-            "cleanup failed after {} proof(s): sandboxes, volumes or stored secrets of run {} may remain; \
-             run `msb-proofs cleanup`",
+            "cleanup failed or was incomplete after {} proof(s): sandboxes, volumes or stored secrets of \
+             run {} may remain; run `msb-proofs cleanup`",
             cleanup_errors.len(),
             cx.meta.run_id
         );
+    } else if !cli.keep {
+        // Nothing of the run is left, so its id is free again. With `--keep`, or after a cleanup
+        // problem, the homes remain and the id stays taken until `msb-proofs cleanup`.
+        if let Err(e) = host::release_run_id(&cx.meta.run_id) {
+            eprintln!("warning: {e:#}");
+        }
     }
     Ok(finish(&verdicts, &write_errors, &cleanup_errors))
 }

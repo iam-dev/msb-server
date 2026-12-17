@@ -47,8 +47,11 @@ pub async fn metadata_service_answers() -> bool {
 /// One `GET /` to a would-be stand-in: the body of a 200 answer, or why there was none. A TCP
 /// connection alone is not an answer.
 async fn stand_in_answer(addr: &str, port: u16, limit: Duration) -> std::result::Result<String, String> {
+    // No redirects: the answer must come from the address itself. A redirect to some other
+    // endpoint that happens to return the stand-in's body is not the stand-in.
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(limit)
         .build()
         .map_err(|e| format!("could not build an HTTP client: {e}"))?;
@@ -737,6 +740,21 @@ mod tests {
         let e = decide_ready(true, &stand_in_answer("127.0.0.1", odd.port, limit).await).unwrap_err();
         assert!(e.contains("418"), "{e}");
         odd.stop().await;
+
+        // A redirect to a listener that returns the right marker is not the stand-in: the probe
+        // must not follow it.
+        let real = Listener::start_with(local, host_net_router()).await.unwrap();
+        let target = format!("http://127.0.0.1:{}/", real.port);
+        let redirector = Router::new().fallback(move || {
+            let target = target.clone();
+            async move { axum::response::Redirect::temporary(&target) }
+        });
+        let redirecting = Listener::start_with(local, redirector).await.unwrap();
+        let answer = stand_in_answer("127.0.0.1", redirecting.port, limit).await;
+        let e = decide_ready(true, &answer).unwrap_err();
+        assert!(e.contains("307"), "{e}");
+        redirecting.stop().await;
+        real.stop().await;
 
         // A port that accepts TCP connections and never speaks HTTP: the old check passed here.
         let silent = tokio::net::TcpListener::bind((local, 0)).await.unwrap();

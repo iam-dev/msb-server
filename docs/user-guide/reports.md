@@ -7,9 +7,15 @@ Where a run's results are written and how to read a verdict.
 Each run gets a run id and writes its reports to `<out>/<run id>/`. `<out>` is `proofs/out`
 unless you pass `--out`. The directory is git-ignored.
 
-A run never reuses a run id whose directory already exists under `<out>`, or that a proof
-home left on the host still carries. It creates its own directory and never writes over a
-report that is already there.
+A run reserves its run id for the whole host, in `run-ids/` under the proof homes
+directory, so two runs at the same time cannot share one even with different `--out`
+directories. It also never reuses a run id whose directory already exists under `<out>`,
+or that a proof home left on the host still carries. It creates its own directory and
+never writes over a report that is already there.
+
+The reservation is released when the run ends with nothing of its own left on the host.
+After `--keep`, a crash or a cleanup problem it stays until `msb-proofs cleanup` has
+removed the run's homes.
 
 Every report records what it ran on: the operating system and architecture, the
 microsandbox runtime it used, the image digest and the commit the binary was built from.

@@ -39,7 +39,7 @@ For `run` and `all`:
 | `1` | At least one verdict is `Fail` |
 | `2` | An error stopped the run, or a report could not be written |
 | `3` | No `Fail`, and at least one verdict is `Inconclusive` |
-| `4` | The automatic cleanup after a proof failed. Sandboxes, volumes or stored secrets of the run may remain |
+| `4` | The automatic cleanup after a proof failed, or had to keep a proof home because something foreign lives in it. Sandboxes, volumes or stored secrets of the run may remain |
 
 `2` and `4` are about the run, not about what the proofs established, and they win over
 `0`, `1` and `3`. `2` wins over `4`. The verdicts are still printed and stored in the
@@ -50,7 +50,7 @@ For the others:
 | Command | Codes |
 |---|---|
 | `preflight` | `0` no problems, `2` at least one problem |
-| `cleanup` | `0` done or nothing to remove, `1` it could not list or remove something |
+| `cleanup` | `0` done or nothing to remove, `1` it could not list or remove something, or it kept a proof home that holds foreign entries |
 | any | `2` for a usage error or an unexpected error |
 
 ## `host-net`
@@ -65,7 +65,7 @@ Running `down` twice is safe.
 
 `up` reports success only when the listener it started is still running and an HTTP
 request to the address gets the stand-in's own answer. Something else accepting
-connections there is not enough.
+connections there is not enough, and the request does not follow redirects.
 
 > [!WARNING]
 > `host-net` changes the host's networking and needs root. It has not been run on a real

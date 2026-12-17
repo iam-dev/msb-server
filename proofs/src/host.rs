@@ -431,10 +431,83 @@ fn commit_label(commit: &str, dirty: &str) -> String {
 /// How many run ids `new_run_dir` tries before giving up.
 const RUN_ID_ATTEMPTS: usize = 16;
 
+/// The directory under the proof homes root that holds one reservation file per run id in use.
+/// Its name is not a proof name, so cleanup never mistakes it for a home.
+const RUN_ID_RESERVATIONS: &str = "run-ids";
+
+/// Claim `run_id` for this run, host-wide: `Ok(true)` if the reservation file was created,
+/// `Ok(false)` if another run already holds the id. Creating the file is atomic, so two runs that
+/// draw the same id at the same moment, with different `--out` directories and before either has
+/// a proof home, cannot both get it.
+fn reserve_run_id(homes_root: &Path, run_id: &str, out_dir: &Path) -> Result<bool> {
+    use std::io::Write;
+    let dir = homes_root.join(RUN_ID_RESERVATIONS);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(run_id);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut f) => {
+            // For whoever finds a stale reservation; nothing reads it back.
+            let _ = writeln!(f, "pid={}\nout={}", std::process::id(), out_dir.display());
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reserving run id {run_id} at {}", path.display())),
+    }
+}
+
+fn release_run_id_in(homes_root: &Path, run_id: &str) -> Result<()> {
+    let path = homes_root.join(RUN_ID_RESERVATIONS).join(run_id);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("releasing run id {run_id} at {}", path.display())),
+    }
+}
+
+/// Give a finished run's id back. Call it only once nothing of the run is left on the host: while
+/// a home with the id exists (`--keep`, or a cleanup that failed or kept a home), the id must stay
+/// taken. A reservation a run never released (it crashed, or kept its homes) goes when
+/// `msb-proofs cleanup` has removed the run's homes.
+pub fn release_run_id(run_id: &str) -> Result<()> {
+    release_run_id_in(&proof_homes_root(), run_id)
+}
+
+/// Drop every reservation whose run has no proof home left under `root`. Only `cleanup_all` calls
+/// this: like the rest of `msb-proofs cleanup`, it assumes no run is in progress.
+fn release_unused_run_ids(root: &Path) -> Result<()> {
+    let dir = root.join(RUN_ID_RESERVATIONS);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let in_use = run_ids_with_homes(root)?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading an entry of {}", dir.display()))?;
+        if let Some(id) = entry.file_name().to_str() {
+            if !in_use.iter().any(|u| u == id) {
+                release_run_id_in(root, id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The run ids the proof homes under `root` carry.
+fn run_ids_with_homes(root: &Path) -> Result<Vec<String>> {
+    Ok(proof_homes_in(root)?
+        .iter()
+        .filter_map(|h| h.file_name().and_then(|n| n.to_str()).and_then(parse_proof_name))
+        .map(|(run, _)| run.to_string())
+        .collect())
+}
+
 /// A run id nothing on this host uses yet, and the directory `<out_dir>/<run id>` created for it.
 ///
 /// The id stays 8 hex digits because it is part of every sandbox and home name, so uniqueness comes
-/// from checking, not from width: an id is refused when a proof home of an earlier run still
+/// from checking, not from width. The id is first reserved atomically under the proof homes root,
+/// which every run on the host shares whatever its `--out` (`reserve_run_id`), so two concurrent
+/// runs cannot hold the same id. It is also refused when a proof home of an earlier run still
 /// carries it (this run's cleanup would remove that run's sandboxes), and the directory is created
 /// exclusively, so a run can never write into, or over, another run's evidence.
 fn new_run_dir(out_dir: &Path, homes_root: &Path) -> Result<(String, PathBuf)> {
@@ -443,22 +516,29 @@ fn new_run_dir(out_dir: &Path, homes_root: &Path) -> Result<(String, PathBuf)> {
 
 fn new_run_dir_with(out_dir: &Path, homes_root: &Path, mut next_id: impl FnMut() -> String) -> Result<(String, PathBuf)> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let in_use: Vec<String> = proof_homes_in(homes_root)?
-        .iter()
-        .filter_map(|h| h.file_name().and_then(|n| n.to_str()).and_then(parse_proof_name))
-        .map(|(run, _)| run.to_string())
-        .collect();
     for _ in 0..RUN_ID_ATTEMPTS {
         let run_id = next_id();
-        if in_use.contains(&run_id) {
+        if !reserve_run_id(homes_root, &run_id, out_dir)? {
+            continue;
+        }
+        // The id is ours from here. Homes are listed after the reservation, so a home another run
+        // made from an id it never reserved (an older binary) is still seen.
+        if run_ids_with_homes(homes_root)?.contains(&run_id) {
+            // That run's homes exist, so its id stays reserved: `cleanup` releases it with them.
             continue;
         }
         let run_dir = out_dir.join(&run_id);
         // `create_dir`, never `create_dir_all`: an existing directory is another run's evidence.
         match std::fs::create_dir(&run_dir) {
             Ok(()) => return Ok((run_id, run_dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("creating {}", run_dir.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                release_run_id_in(homes_root, &run_id)?;
+                continue;
+            }
+            Err(e) => {
+                let _ = release_run_id_in(homes_root, &run_id);
+                return Err(e).with_context(|| format!("creating {}", run_dir.display()));
+            }
         }
     }
     bail!(
@@ -532,8 +612,12 @@ pub async fn prepare_family(cx: &ProofCx, family: &str) -> Result<FamilyImage> {
     // The throwaway sandbox never outlives this call, `--keep` or not.
     let cleanup = cleanup_home(&home).await;
     let digest = outcome?;
-    if let Err(e) = cleanup {
-        bail!("the throwaway sandbox could not be removed: {e:#}");
+    match cleanup {
+        Err(e) => bail!("the throwaway sandbox could not be removed: {e:#}"),
+        Ok(cleaned) if !cleaned.kept.is_empty() => {
+            bail!("the throwaway sandbox's home could not be removed: {}", cleaned.kept.join("; "))
+        }
+        Ok(_) => {}
     }
     Ok(FamilyImage { reference: format!("{repo}@{digest}"), digest })
 }
@@ -639,8 +723,46 @@ pub enum CleanupStatus {
     Kept,
     /// Everything the run created is gone.
     Clean,
+    /// Nothing failed, but a proof home of this run was kept because something that is not ours
+    /// lives in it. The foreign entries are untouched; the run's own files in that home, stored
+    /// secrets included, are still there. The text names the homes.
+    Incomplete(String),
     /// Sandboxes, volumes or stored secrets of this run may remain; the text says what failed.
     Failed(String),
+}
+
+impl CleanupStatus {
+    /// Why the run may have left something of its own on the host, if it may have.
+    pub fn problem(&self) -> Option<&str> {
+        match self {
+            CleanupStatus::Kept | CleanupStatus::Clean => None,
+            CleanupStatus::Incomplete(why) | CleanupStatus::Failed(why) => Some(why),
+        }
+    }
+}
+
+/// What a cleanup did. `kept` is not an error (foreign entries are deliberately left alone), but a
+/// cleanup with anything in it is not complete: the run's own state remains in those homes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cleaned {
+    /// Sandboxes, volumes and homes that are gone.
+    pub removed: Vec<String>,
+    /// Proof homes left in place, each with the foreign entries that kept it.
+    pub kept: Vec<String>,
+}
+
+impl Cleaned {
+    pub fn is_complete(&self) -> bool {
+        self.kept.is_empty()
+    }
+
+    fn status(&self) -> CleanupStatus {
+        if self.is_complete() {
+            CleanupStatus::Clean
+        } else {
+            CleanupStatus::Incomplete(self.kept.join("; "))
+        }
+    }
 }
 
 /// A proof's report and what its cleanup did.
@@ -653,8 +775,9 @@ pub struct ProofRun {
 /// `PROOF_DEADLINE`. A panic becomes a common Required `skip("panicked", ...)`, an expired deadline a
 /// common Required `skip("deadline", ...)`; either report also lists the proof's inventory as not
 /// evaluated. Unless `cx.keep`, everything the run created is then removed, whatever happened; a
-/// cleanup that fails is noted on the report and returned as `CleanupStatus::Failed`, so the caller
-/// can fail the run without touching the proof's verdict.
+/// cleanup that fails, or that has to keep a home, is noted on the report and returned as
+/// `CleanupStatus::Failed` or `Incomplete`, so the caller can fail the run without touching the
+/// proof's verdict.
 pub async fn run_proof(def: &ProofDef, cx: &ProofCx) -> ProofRun {
     run_proof_with(def, cx, PROOF_DEADLINE, &proof_homes_root()).await
 }
@@ -696,13 +819,16 @@ async fn run_proof_with(def: &ProofDef, cx: &ProofCx, deadline: Duration, root: 
         CleanupStatus::Kept
     } else {
         match cleanup_run_in(root, &cx.meta.run_id).await {
-            Ok(removed) => {
-                if removed.is_empty() {
+            Ok(cleaned) => {
+                if cleaned.removed.is_empty() {
                     report.note("cleanup ran: nothing of this run was left");
                 } else {
-                    report.note(format!("cleanup ran: {}", removed.join("; ")));
+                    report.note(format!("cleanup ran: {}", cleaned.removed.join("; ")));
                 }
-                CleanupStatus::Clean
+                if !cleaned.is_complete() {
+                    report.note(format!("cleanup incomplete: {}", cleaned.kept.join("; ")));
+                }
+                cleaned.status()
             }
             Err(e) => {
                 let why = format!("{e:#}");
@@ -752,18 +878,25 @@ fn proof_homes_in(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(homes)
 }
 
-/// Remove every proof home of every run: proof sandboxes, volumes, and the home itself.
-pub async fn cleanup_all() -> Result<Vec<String>> {
-    cleanup_homes(proof_homes_in(&proof_homes_root())?).await
+/// Remove every proof home of every run: proof sandboxes, volumes, and the home itself. Run id
+/// reservations whose homes are all gone are released.
+pub async fn cleanup_all() -> Result<Cleaned> {
+    cleanup_all_in(&proof_homes_root()).await
+}
+
+async fn cleanup_all_in(root: &Path) -> Result<Cleaned> {
+    let cleaned = cleanup_homes(proof_homes_in(root)?).await?;
+    release_unused_run_ids(root)?;
+    Ok(cleaned)
 }
 
 /// Remove what one run created: its sandboxes, stored secrets, volumes and files.
-pub async fn cleanup_run(run_id: &str) -> Result<Vec<String>> {
+pub async fn cleanup_run(run_id: &str) -> Result<Cleaned> {
     cleanup_run_in(&proof_homes_root(), run_id).await
 }
 
 /// `cleanup_run` under `root` instead of `proof_homes_root()`.
-async fn cleanup_run_in(root: &Path, run_id: &str) -> Result<Vec<String>> {
+async fn cleanup_run_in(root: &Path, run_id: &str) -> Result<Cleaned> {
     let homes = proof_homes_in(root)?
         .into_iter()
         .filter(|h| {
@@ -776,31 +909,41 @@ async fn cleanup_run_in(root: &Path, run_id: &str) -> Result<Vec<String>> {
     cleanup_homes(homes).await
 }
 
-async fn cleanup_homes(homes: Vec<PathBuf>) -> Result<Vec<String>> {
-    let mut removed = Vec::new();
+async fn cleanup_homes(homes: Vec<PathBuf>) -> Result<Cleaned> {
+    let mut all = Cleaned::default();
     let mut failed = Vec::new();
     for home in homes {
         match cleanup_home(&home).await {
-            Ok(items) => removed.extend(items),
+            Ok(cleaned) => {
+                all.removed.extend(cleaned.removed);
+                all.kept.extend(cleaned.kept);
+            }
             Err(e) => failed.push(format!("{}: {e:#}", home.display())),
         }
     }
     if failed.is_empty() {
-        Ok(removed)
+        Ok(all)
     } else {
-        bail!("cleanup incomplete. removed: [{}]. failed: [{}]", removed.join("; "), failed.join("; "))
+        bail!(
+            "cleanup incomplete. removed: [{}]. kept: [{}]. failed: [{}]",
+            all.removed.join("; "),
+            all.kept.join("; "),
+            failed.join("; ")
+        )
     }
 }
 
 /// Clean one proof home. The home directory itself goes only if nothing else lives in it (a
-/// sandbox or volume that is not ours means someone shares the directory: leave it).
-async fn cleanup_home(home: &Path) -> Result<Vec<String>> {
+/// sandbox or volume that is not ours means someone shares the directory: leave it). A home left
+/// that way is returned in `Cleaned::kept`, never in `removed`: the stored secrets and files of
+/// the run are still inside it.
+async fn cleanup_home(home: &Path) -> Result<Cleaned> {
     let name = home.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if !is_proof_name(name) {
         bail!("{} is not a proof home", home.display());
     }
     if !home.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Ok(Vec::new());
+        return Ok(Cleaned::default());
     }
     let ctx = local_ctx(home)?;
     let mut removed = Vec::new();
@@ -869,12 +1012,19 @@ async fn cleanup_home(home: &Path) -> Result<Vec<String>> {
     if !failed.is_empty() {
         bail!("{}", failed.join("; "));
     }
-    match kept_home_line(&foreign) {
+    Ok(finish_home(home, removed, &foreign)?)
+}
+
+/// The last step of `cleanup_home`, once the proof's own sandboxes and volumes are gone: remove
+/// the home, or keep it (and say so in `kept`) when foreign entries live in it.
+fn finish_home(home: &Path, removed: Vec<String>, foreign: &[String]) -> Result<Cleaned> {
+    let mut cleaned = Cleaned { removed, kept: Vec::new() };
+    match kept_home_line(foreign) {
         // Stored secrets (file store) and run files live inside the home.
         None => std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?,
-        Some(line) => removed.push(format!("{}: {line}", home.display())),
+        Some(line) => cleaned.kept.push(format!("{}: {line}", home.display())),
     }
-    Ok(removed)
+    Ok(cleaned)
 }
 
 /// What cleanup says about a home it keeps because something not ours lives in it.
@@ -1037,7 +1187,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("never-created");
         assert_eq!(proof_homes_in(&absent).unwrap(), Vec::<PathBuf>::new());
-        assert!(cleanup_run_in(&absent, "1a2b3c4d").await.unwrap().is_empty());
+        assert_eq!(cleanup_run_in(&absent, "1a2b3c4d").await.unwrap(), Cleaned::default());
 
         let not_a_dir = dir.path().join("root-is-a-file");
         std::fs::write(&not_a_dir, b"x").unwrap();
@@ -1077,6 +1227,104 @@ mod tests {
         // With `--keep` nothing is attempted, so nothing can fail.
         cx.keep = true;
         assert_eq!(run_proof_with(&def, &cx, Duration::from_secs(5), &not_a_dir).await.cleanup, CleanupStatus::Kept);
+    }
+
+    // ---- PR 5 review, finding 1: a kept home is not a clean cleanup ----
+
+    #[test]
+    fn a_home_kept_for_foreign_entries_is_reported_as_kept_and_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("proof-p0-1-1a2b3c4d-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("secret"), b"stored secret").unwrap();
+        let cleaned =
+            finish_home(&home, vec!["sandbox proof-p0-1-1a2b3c4d-a".to_string()], &["sandbox devbox".to_string()])
+                .unwrap();
+        assert_eq!(cleaned.removed, vec!["sandbox proof-p0-1-1a2b3c4d-a".to_string()]);
+        assert_eq!(cleaned.kept.len(), 1);
+        assert!(cleaned.kept[0].contains("home kept: foreign entries sandbox devbox"), "{:?}", cleaned.kept);
+        assert!(!cleaned.is_complete());
+        assert!(home.join("secret").exists(), "a kept home is not touched");
+        match cleaned.status() {
+            CleanupStatus::Incomplete(why) => assert!(why.contains("proof-p0-1-1a2b3c4d-home"), "{why}"),
+            other => panic!("expected an incomplete cleanup, got {other:?}"),
+        }
+
+        // With nothing foreign the home goes and the cleanup is complete.
+        let cleaned = finish_home(&home, Vec::new(), &[]).unwrap();
+        assert!(cleaned.is_complete() && !home.exists());
+        assert_eq!(cleaned.status(), CleanupStatus::Clean);
+    }
+
+    #[test]
+    fn only_incomplete_and_failed_cleanups_are_problems() {
+        assert_eq!(CleanupStatus::Kept.problem(), None);
+        assert_eq!(CleanupStatus::Clean.problem(), None);
+        assert_eq!(CleanupStatus::Incomplete("home x".into()).problem(), Some("home x"));
+        assert_eq!(CleanupStatus::Failed("boom".into()).problem(), Some("boom"));
+    }
+
+    // ---- PR 5 review, finding 3: run ids are reserved host-wide ----
+
+    #[test]
+    fn two_runs_with_different_out_directories_cannot_share_a_run_id() {
+        let homes = tempfile::tempdir().unwrap();
+        let (out_a, out_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Both runs draw the same id first; neither has a proof home yet.
+        let mut a = ["aaaaaaaa", "bbbbbbbb"].into_iter();
+        let mut b = ["aaaaaaaa", "cccccccc"].into_iter();
+        let (id_a, _) = new_run_dir_with(out_a.path(), homes.path(), || a.next().unwrap().to_string()).unwrap();
+        let (id_b, _) = new_run_dir_with(out_b.path(), homes.path(), || b.next().unwrap().to_string()).unwrap();
+        assert_eq!((id_a.as_str(), id_b.as_str()), ("aaaaaaaa", "cccccccc"));
+        assert!(!out_b.path().join("aaaaaaaa").exists());
+        assert!(homes.path().join(RUN_ID_RESERVATIONS).join("aaaaaaaa").is_file());
+    }
+
+    #[test]
+    fn a_reservation_is_exclusive_and_can_be_released() {
+        let homes = tempfile::tempdir().unwrap();
+        let out = Path::new("out");
+        assert!(reserve_run_id(homes.path(), "aaaaaaaa", out).unwrap());
+        assert!(!reserve_run_id(homes.path(), "aaaaaaaa", out).unwrap());
+        release_run_id_in(homes.path(), "aaaaaaaa").unwrap();
+        release_run_id_in(homes.path(), "aaaaaaaa").unwrap();
+        assert!(reserve_run_id(homes.path(), "aaaaaaaa", out).unwrap());
+    }
+
+    #[test]
+    fn many_threads_drawing_one_id_get_exactly_one_reservation() {
+        let homes = tempfile::tempdir().unwrap();
+        let root = homes.path().to_path_buf();
+        let won: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| reserve_run_id(&root, "aaaaaaaa", Path::new("out")).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap() as usize).sum()
+        });
+        assert_eq!(won, 1);
+    }
+
+    #[test]
+    fn the_reservation_directory_is_not_a_proof_home() {
+        let homes = tempfile::tempdir().unwrap();
+        assert!(reserve_run_id(homes.path(), "aaaaaaaa", Path::new("out")).unwrap());
+        assert!(!is_proof_name(RUN_ID_RESERVATIONS));
+        assert_eq!(proof_homes_in(homes.path()).unwrap(), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn cleanup_all_releases_only_reservations_without_homes() {
+        let homes = tempfile::tempdir().unwrap();
+        let out = Path::new("out");
+        assert!(reserve_run_id(homes.path(), "aaaaaaaa", out).unwrap());
+        assert!(reserve_run_id(homes.path(), "bbbbbbbb", out).unwrap());
+        std::fs::create_dir(homes.path().join("proof-p0-1-bbbbbbbb-home")).unwrap();
+        release_unused_run_ids(homes.path()).unwrap();
+        let dir = homes.path().join(RUN_ID_RESERVATIONS);
+        assert!(!dir.join("aaaaaaaa").exists());
+        assert!(dir.join("bbbbbbbb").exists(), "a run whose home remains keeps its id");
+        // No reservations at all is fine too.
+        cleanup_all_in(tempfile::tempdir().unwrap().path()).await.unwrap();
     }
 
     // ---- review finding 5: run ids and evidence are never reused or overwritten ----
@@ -1147,7 +1395,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("proof-p0-1-1a2b3c4d-home")).unwrap();
         std::fs::create_dir(root.path().join("devbox")).unwrap();
-        let removed = cleanup_run_in(root.path(), "00000000").await.unwrap();
+        let removed = cleanup_run_in(root.path(), "00000000").await.unwrap().removed;
         assert!(removed.is_empty());
         assert!(root.path().join("proof-p0-1-1a2b3c4d-home").is_dir());
         assert!(root.path().join("devbox").is_dir());
