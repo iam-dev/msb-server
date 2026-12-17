@@ -1,0 +1,69 @@
+# Commands
+
+Every `msb-proofs` subcommand, the global flags and the exit codes.
+
+## Subcommands
+
+| Command | What it does |
+|---|---|
+| `preflight` | Checks the host for KVM and the microsandbox runtime |
+| `run <id>` | Runs one proof by id, for example `run P0-1` |
+| `all` | Runs every proof |
+| `cleanup` | Removes every `proof-*` sandbox under the harness's state directory |
+| `report` | Will build the results matrix from stored reports. Not implemented yet: it prints `not implemented` and exits `1` |
+| `receiver --listen <addr> --admin-token-file <file>` | Runs the secret receiver. See [Fixtures](fixtures.md) |
+| `host-net up` | Adds `169.254.169.254/32` to `lo` and starts a listener there. Run with `sudo` |
+| `host-net down` | Stops that listener and removes the address. Run with `sudo` |
+
+Two more subcommands, `smoke` and `probe-selftest`, are hidden from `--help`. They check
+the harness itself on a KVM host and are described in
+[Testing](../developer-guide/testing.md).
+
+## Global flags
+
+| Flag | Effect |
+|---|---|
+| `--fixtures <path>` | Use this fixtures file |
+| `--public-fixtures` | Use public hostnames as stand-ins. The run is labelled as public |
+| `--supplementary` | Also run the supplementary runs, which do not count for approval |
+| `--keep` | Keep sandboxes and stored secrets after the run |
+| `--out <dir>` | Directory for reports. Default `proofs/out`, relative to the current directory |
+
+## Exit codes
+
+For `run` and `all`:
+
+| Code | Meaning |
+|---|---|
+| `0` | Every verdict is `Pass` or `FallbackVerified` |
+| `1` | At least one verdict is `Fail` |
+| `2` | An error stopped the run, or a report could not be written |
+| `3` | No `Fail`, and at least one verdict is `Inconclusive` |
+
+For the others:
+
+| Command | Codes |
+|---|---|
+| `preflight` | `0` no problems, `2` at least one problem |
+| `cleanup` | `0` done or nothing to remove, `1` it could not list or remove something |
+| any | `2` for a usage error or an unexpected error |
+
+## `host-net`
+
+Some proofs need something to answer at the cloud metadata address `169.254.169.254:80`.
+On a host that has no metadata service, `host-net up` provides one.
+
+`up` refuses to act if the address or a route to it already exists, or if something
+already answers there. It records what it did in `/run/msb-proofs-host-net.state`. `down`
+undoes only what that file records, so it does not remove an address it did not add.
+Running `down` twice is safe.
+
+> [!WARNING]
+> `host-net` changes the host's networking and needs root. It has not been run on a real
+> host yet. Try it on a disposable machine first.
+
+## Related
+
+- [Getting started](getting-started.md)
+- [Reports](reports.md)
+- [Troubleshooting](troubleshooting.md)

@@ -1,0 +1,89 @@
+# Getting started
+
+This page takes you from a fresh clone to a first run of `msb-proofs`.
+
+## Prerequisites
+
+| You need | Why |
+|---|---|
+| Linux with `/dev/kvm`, and a user who can open it read-write | microsandbox runs each sandbox in a microVM |
+| The microsandbox runtime, version `0.8.5` | The harness is built against exactly this version and refuses another |
+| `rustup` | It installs the Rust version named in `rust-toolchain.toml` |
+| Outbound HTTPS | Sandboxes pull the `alpine:3.22` image, and some proofs contact the fixture hosts |
+
+Install the runtime by following the
+[microsandbox documentation](https://docs.microsandbox.dev/getting-started/introduction).
+
+macOS on Apple Silicon is accepted by preflight. One proof, P0-10, has a run there. All
+approval runs are on Linux.
+
+Run the proofs as an ordinary user. Only `host-net up` and `host-net down` need `sudo`.
+
+## Build
+
+```bash
+git clone https://github.com/iam-dev/msb-server
+cd msb-server
+cargo build --release --locked -p msb-proofs
+```
+
+The binary is `target/release/msb-proofs`. The examples below call it `msb-proofs`.
+
+## Check the host
+
+```bash
+msb-proofs preflight
+```
+
+It prints the operating system, the architecture, whether the host can run VMs, and the
+runtime it found. Each thing that is wrong gets a `problem:` line. The exit code is `0`
+with no problems and `2` otherwise. [Troubleshooting](troubleshooting.md) lists the
+problems and their fixes.
+
+## Run the proofs
+
+With public stand-in hosts, for a first look:
+
+```bash
+msb-proofs all --public-fixtures
+```
+
+With hosts you control, which is what an approval run needs:
+
+```bash
+cp proofs/fixtures.example.toml proofs/fixtures.toml
+# edit proofs/fixtures.toml
+msb-proofs all --fixtures proofs/fixtures.toml
+```
+
+To run one proof, give its id:
+
+```bash
+msb-proofs run P0-1
+```
+
+Reports go to `proofs/out/<run id>/`, relative to the directory you ran from. Change that
+with `--out`.
+
+> [!NOTE]
+> All ten proofs are stubs today. They record no checks, so every verdict is `Inconclusive`
+> and the exit code is `3`. That is the expected result until tasks 4 to 13
+> of the milestone 0 plan are built.
+
+## Clean up
+
+Sandboxes and stored secrets are removed at the end of a run unless you pass `--keep`. To
+remove what an interrupted run left behind:
+
+```bash
+msb-proofs cleanup
+```
+
+It removes only sandboxes whose names start with `proof-`, and only inside the harness's
+own state directory. It prints one `removed` line per sandbox, or `nothing to remove`.
+
+## Related
+
+- [Concepts](concepts.md)
+- [Commands](commands.md)
+- [Fixtures](fixtures.md)
