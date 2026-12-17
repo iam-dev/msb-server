@@ -49,10 +49,15 @@ without ever showing that value to anyone.
 `msb-proofs receiver` is that destination:
 
 ```bash
-head -c 32 /dev/urandom | base64 > receiver-admin.token
-chmod 600 receiver-admin.token
-msb-proofs receiver --listen 127.0.0.1:8080 --admin-token-file receiver-admin.token
+mkdir -p ~/.config/msb-proofs
+(umask 077 && head -c 32 /dev/urandom | base64 \
+  > ~/.config/msb-proofs/receiver-admin.token)
+msb-proofs receiver --listen 127.0.0.1:8080 \
+  --admin-token-file ~/.config/msb-proofs/receiver-admin.token
 ```
+
+- Keep the token file outside the repository, as above, so that `git add .` cannot commit
+  it. The `umask 077` creates it readable only by its owner from the start.
 
 - It serves plain HTTP. Put your own TLS in front of it and give that public address as
   `secret_receiver_url`. Off loopback, the harness accepts only `https`.
@@ -62,8 +67,9 @@ msb-proofs receiver --listen 127.0.0.1:8080 --admin-token-file receiver-admin.to
 - Its check endpoint answers `{"matched":true}` or `{"matched":false}` and nothing else.
   The secret is never sent back.
 
-In the fixtures file, a relative `secret_receiver_admin_token_file` is resolved against the
-directory the fixtures file is in.
+In the fixtures file, give `secret_receiver_admin_token_file` as an absolute path, such as
+`/home/you/.config/msb-proofs/receiver-admin.token`. A `~` is not expanded, and a relative
+path is resolved against the directory the fixtures file is in.
 
 ## Related
 
