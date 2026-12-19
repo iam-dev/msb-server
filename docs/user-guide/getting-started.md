@@ -66,9 +66,25 @@ Reports go to `proofs/out/<run id>/`, relative to the directory you ran from. Ch
 with `--out`.
 
 > [!NOTE]
-> All ten proofs are stubs today. They record no checks, so every verdict is `Inconclusive`
-> and the exit code is `3`. That is the expected result until tasks 4 to 13
-> of the milestone 0 plan are built.
+> P0-1 is implemented; the other nine proofs are still stubs. On Linux, P0-1's approval run
+> needs controlled fixtures (`--fixtures proofs/fixtures.toml`): with public stand-ins or no
+> fixtures it records its full inventory as skipped and the verdict is `Inconclusive`. P0-1
+> has not yet been run on a KVM host with controlled fixtures, so it has no live verdict.
+
+### What P0-1 needs
+
+- Linux with KVM and the microsandbox runtime at the pinned version.
+- Controlled fixtures, because the manifest marks P0-1's approval run as needing them.
+- A positive control for the metadata address. `metadata-denied` asks a control sandbox
+  (whose policy allows `169.254.169.254:80`) to reach it before the subject is asked to
+  fail. The harness accepts only the dedicated stand-in as that control: it answers exactly
+  `marker:80`, which is what `sudo msb-proofs host-net up` serves on a host with no
+  metadata service. A cloud metadata service, or any other answer, leaves the check
+  `Skipped`.
+- A host service on the LAN address, and a LAN address the host owns.
+
+A skipped Required check makes the verdict `Inconclusive`, so a P0-1 report with a skipped
+`metadata-denied` is not an approval even when every other check passed.
 
 ## Clean up
 

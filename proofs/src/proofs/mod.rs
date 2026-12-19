@@ -1,7 +1,7 @@
 //! The proof manifest: which proofs exist, where and how each runs.
 //!
-//! Every entry is a stub for now: no expected checks, and a report with no checks (so its verdict is
-//! `Inconclusive`). Each later task replaces its stub with the real module.
+//! An entry whose proof module exists points at its `expected` and `run`; every other entry is a
+//! stub: no expected checks, and a report with no checks (so its verdict is `Inconclusive`).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,6 +9,8 @@ use std::pin::Pin;
 use crate::fixtures::Fixtures;
 use crate::harness::{Expected, ProofReport};
 use crate::host::ProofCx;
+
+mod p0_1_gateway_port;
 
 pub enum FixtureNeed {
     Controlled,
@@ -70,8 +72,8 @@ pub fn registry() -> Vec<ProofDef> {
                 LINUX_CONTROLLED,
                 RunSpec { os: "macos", approval: false, fixtures: FixtureNeed::AnyDeclared },
             ],
-            expected: no_expected,
-            run: stub!("P0-1"),
+            expected: p0_1_gateway_port::expected,
+            run: |cx| Box::pin(p0_1_gateway_port::run(cx)),
         },
         ProofDef {
             id: "P0-2",
