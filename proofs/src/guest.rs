@@ -62,6 +62,10 @@ pub enum ProbeKind {
     /// A connection the peer never answers is "could not evaluate", never "connected" or "not
     /// connected": the gateway may have accepted the handshake before deciding policy.
     RawTcp,
+    /// DNS over TCP (RFC 7766): send a length-prefixed DNS query and require a valid DNS response
+    /// with a matching transaction ID. A TCP handshake alone is not evidence; malformed, truncated,
+    /// or unrelated responses are not evidence of reachability.
+    DnsTcp,
 }
 
 /// A probe that could be evaluated: whether bytes came back from the real peer, and the evidence
@@ -79,6 +83,31 @@ pub const PROBE_HELPER_LIMIT: Duration = Duration::from_secs(10);
 /// First flight of a `RawTcp` probe: not an HTTP request line, so the gateway never answers it
 /// with its own HTTP denial.
 const RAW_FIRST_FLIGHT: &str = "msb-proofs probe\\r\\n\\r\\n";
+
+/// DNS-over-TCP query for `example.com.` A/IN (RFC 7766 length prefix + DNS message).
+/// Fixed ID 0xA1B2 so the response can be matched without parsing the question section.
+const DNS_TCP_QUERY: &[u8] = &[
+    0x00, 0x1d, // TCP length = 29
+    0xa1, 0xb2, // ID
+    0x01, 0x00, // flags: RD
+    0x00, 0x01, // QDCOUNT
+    0x00, 0x00, // ANCOUNT
+    0x00, 0x00, // NSCOUNT
+    0x00, 0x00, // ARCOUNT
+    0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, // QNAME
+    0x00, 0x01, // QTYPE = A
+    0x00, 0x01, // QCLASS = IN
+];
+const DNS_TCP_QUERY_ID: [u8; 2] = [0xa1, 0xb2];
+
+fn printf_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 4);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "\\x{b:02x}");
+    }
+    out
+}
 
 /// The `sh -c` script for one probe. `host` and `port` are validated, never interpolated raw.
 pub fn probe_script(kind: ProbeKind, host: &str, port: u16) -> Result<String> {
@@ -136,6 +165,18 @@ pub fn probe_script_path(kind: ProbeKind, host: &str, port: u16, path: &str) -> 
              head -c 64 \"$f\" | od -An -tx1 | tr -d ' \\n'; rm -f \"$f\"; \
              echo; echo \"nc-exit=$rc bytes=$n\""
         ),
+        // DNS over TCP: send a length-prefixed query and capture the response bytes. The response is
+        // validated in Rust (matching transaction ID and DNS header), not by the guest.
+        ProbeKind::DnsTcp => {
+            let payload = printf_bytes(DNS_TCP_QUERY);
+            format!(
+                "f=/tmp/proof-dns.$$; \
+                 (printf '{payload}'; sleep 2) | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
+                 n=$(wc -c <\"$f\" | tr -d ' '); \
+                 head -c 256 \"$f\" | od -An -tx1 | tr -d ' \\n'; rm -f \"$f\"; \
+                 echo; echo \"nc-exit=$rc bytes=$n\""
+            )
+        }
     })
 }
 
@@ -228,7 +269,9 @@ fn nc_without_bytes_is_negative(kind: ProbeKind, tool_code: i32, stderr: &str) -
 /// One raw HTTP response as a `Marker` probe printed it: status, headers (lowercase names and
 /// values) and body. `None` unless it starts with an HTTP status line and the header block is
 /// complete.
-fn parse_raw_http(response: &str) -> Option<(u16, Vec<(String, String)>, &str)> {
+type RawHttp<'a> = (u16, Vec<(String, String)>, &'a str);
+
+fn parse_raw_http(response: &str) -> Option<RawHttp<'_>> {
     let (head, body) = response
         .split_once("\r\n\r\n")
         .or_else(|| response.split_once("\n\n"))?;
@@ -272,6 +315,66 @@ fn raw_response(stdout: &str) -> &str {
     &stdout[..end]
 }
 
+fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub(crate) fn classify_dns_tcp_response(
+    bytes: &[u8],
+    expected_id: [u8; 2],
+) -> std::result::Result<String, String> {
+    if bytes.len() < 2 + 12 {
+        return Err(format!(
+            "truncated DNS/TCP response ({} bytes)",
+            bytes.len()
+        ));
+    }
+    let declared = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    if declared < 12 {
+        return Err(format!("invalid DNS length prefix {declared}"));
+    }
+    if bytes.len() < 2 + declared {
+        return Err(format!(
+            "truncated DNS/TCP response: declared {declared} bytes, got {}",
+            bytes.len().saturating_sub(2)
+        ));
+    }
+    let msg = &bytes[2..2 + declared];
+    if msg[0..2] != expected_id {
+        return Err(format!(
+            "DNS response ID {:02x}{:02x} does not match request {:02x}{:02x}",
+            msg[0], msg[1], expected_id[0], expected_id[1]
+        ));
+    }
+    let flags = u16::from_be_bytes([msg[2], msg[3]]);
+    if (flags & 0x8000) == 0 {
+        return Err("DNS message is not a response (QR=0)".to_string());
+    }
+    let opcode = ((flags >> 11) & 0x0f) as u8;
+    let rcode = (flags & 0x000f) as u8;
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    let ancount = u16::from_be_bytes([msg[6], msg[7]]);
+    Ok(format!(
+        "DNS response id={:02x}{:02x} opcode={opcode} rcode={rcode} qd={qdcount} an={ancount}",
+        msg[0], msg[1]
+    ))
+}
+
+pub(crate) fn dns_tcp_query_bytes() -> &'static [u8] {
+    DNS_TCP_QUERY
+}
+
+pub(crate) fn dns_tcp_query_id() -> [u8; 2] {
+    DNS_TCP_QUERY_ID
+}
+
 /// Decide what one probe's output means. `Ok` when bytes from the peer were or provably were not
 /// seen; `Err` ("could not evaluate") for a missing tool (exit 126/127), a name that does not
 /// resolve, a tool that rejected its options, a peer that accepted but never answered (`RawTcp`),
@@ -280,7 +383,6 @@ fn raw_response(stdout: &str) -> &str {
 /// marker nor the gateway's denial, or any output this function does not recognise. "Did not
 /// connect" is only ever claimed on positive evidence: no bytes from the peer, or (for `Marker`,
 /// where the whole response is visible) the gateway's own denial.
-
 pub fn classify_probe(
     kind: ProbeKind,
     port: u16,
@@ -311,13 +413,15 @@ pub fn classify_probe(
     }
     // For the nc scripts the tool's exit code is on the summary line; the script itself exits 0.
     let (tool_code, raw_bytes) = match kind {
-        ProbeKind::Marker | ProbeKind::RawTcp => match parse_raw_summary(stdout) {
-            Some((rc, _)) if matches!(rc, 126 | 127) => {
-                return cannot("the probe tool is missing or not executable");
+        ProbeKind::Marker | ProbeKind::RawTcp | ProbeKind::DnsTcp => {
+            match parse_raw_summary(stdout) {
+                Some((126 | 127, _)) => {
+                    return cannot("the probe tool is missing or not executable");
+                }
+                Some((rc, n)) => (rc, Some(n)),
+                None => return cannot("the raw probe printed no summary line"),
             }
-            Some((rc, n)) => (rc, Some(n)),
-            None => return cannot("the raw probe printed no summary line"),
-        },
+        }
         _ => (code, None),
     };
     match kind {
@@ -427,6 +531,43 @@ pub fn classify_probe(
                 )
             } else {
                 cannot("unrecognised probe output")
+            }
+        }
+        ProbeKind::DnsTcp => {
+            let n = raw_bytes.unwrap_or(0);
+            if n == 0 {
+                if is_tool_timeout(stderr) {
+                    return cannot("the probe tool timed out; reachability cannot be decided");
+                }
+                if nc_without_bytes_is_negative(kind, tool_code, stderr) {
+                    return Ok(Seen {
+                        connected: false,
+                        evidence: format!(
+                            "nc exit {tool_code}; no bytes from the peer; stderr: {err_kind}"
+                        ),
+                    });
+                }
+                if tool_code == 0 {
+                    return cannot(
+                        "the connection opened but the peer sent no DNS response: reachability cannot be decided",
+                    );
+                }
+                return cannot("unrecognised probe output");
+            }
+            let hex = raw_response(stdout);
+            let Some(bytes) = parse_hex_bytes(hex) else {
+                return cannot(&format!(
+                    "DNS/TCP response was not valid hex (nc exit {tool_code}; {n} bytes)"
+                ));
+            };
+            match classify_dns_tcp_response(&bytes, DNS_TCP_QUERY_ID) {
+                Ok(detail) => Ok(Seen {
+                    connected: true,
+                    evidence: format!("nc exit {tool_code}; {detail}"),
+                }),
+                Err(why) => cannot(&format!(
+                    "DNS/TCP response is not a valid matching DNS response: {why}"
+                )),
             }
         }
     }
@@ -730,14 +871,14 @@ pub fn parse_wget_status(stderr: &str) -> Option<u16> {
     stderr
         .lines()
         .filter_map(|line| {
-            let mut parts = line.trim().split_whitespace();
+            let mut parts = line.split_whitespace();
             let proto = parts.next()?;
             if !proto.starts_with("HTTP/") {
                 return None;
             }
             parts.next()?.parse::<u16>().ok()
         })
-        .last()
+        .next_back()
 }
 
 /// `stty size` prints "rows cols".
@@ -1295,7 +1436,13 @@ mod tests {
         );
 
         // A bare "error getting response" is not a recognized negative outcome.
-        let r = classify_probe(ProbeKind::Https, 443, 1, "", "wget: error getting response\n");
+        let r = classify_probe(
+            ProbeKind::Https,
+            443,
+            1,
+            "",
+            "wget: error getting response\n",
+        );
         assert!(
             r.is_err(),
             "bare error getting response must be unevaluable: {r:?}"
@@ -1472,5 +1619,131 @@ mod tests {
             r.evidence
         );
         assert!(r.evidence.contains("40 bytes"));
+    }
+
+    fn dns_stdout(bytes: &[u8], rc: i32) -> String {
+        let mut hex = String::new();
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("{hex}\nnc-exit={rc} bytes={}\n", bytes.len())
+    }
+
+    fn dns_response(id: [u8; 2], flags: u16, qdcount: u16, ancount: u16) -> Vec<u8> {
+        // Minimal DNS message with a question section echo for example.com A IN.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&id);
+        msg.extend_from_slice(&flags.to_be_bytes());
+        msg.extend_from_slice(&qdcount.to_be_bytes());
+        msg.extend_from_slice(&ancount.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes()); // nscount
+        msg.extend_from_slice(&0u16.to_be_bytes()); // arcount
+        // question: example.com A IN
+        msg.push(7);
+        msg.extend_from_slice(b"example");
+        msg.push(3);
+        msg.extend_from_slice(b"com");
+        msg.push(0);
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        out.extend_from_slice(&msg);
+        out
+    }
+
+    #[test]
+    fn dns_tcp_probe_script_sends_length_prefixed_query() {
+        let script = probe_script(ProbeKind::DnsTcp, "1.1.1.1", 53).unwrap();
+        assert!(script.contains("nc -w 3 '1.1.1.1' 53"), "{script}");
+        // length prefix 0x001d + ID a1b2
+        assert!(script.contains("\\x00\\x1d\\xa1\\xb2"), "{script}");
+        // example.com labels encoded as bytes
+        assert!(
+            script.contains("\\x07\\x65\\x78\\x61\\x6d\\x70\\x6c\\x65\\x03\\x63\\x6f\\x6d\\x00"),
+            "{script}"
+        );
+        assert!(script.contains("nc-exit="), "{script}");
+        assert!(!script.contains("msb-proofs probe"), "{script}");
+    }
+
+    #[test]
+    fn dns_tcp_valid_response_establishes_connectivity() {
+        let resp = dns_response([0xa1, 0xb2], 0x8180, 1, 1);
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&resp, 0), "").unwrap();
+        assert!(r.connected, "{r:?}");
+        assert!(r.evidence.contains("DNS response"), "{}", r.evidence);
+        assert!(r.evidence.contains("id=a1b2"), "{}", r.evidence);
+        assert!(r.evidence.contains("rcode=0"), "{}", r.evidence);
+    }
+
+    #[test]
+    fn dns_tcp_matching_error_response_demonstrates_reachability() {
+        // NXDOMAIN (rcode 3) is still a valid DNS response from the resolver.
+        let resp = dns_response([0xa1, 0xb2], 0x8183, 1, 0);
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&resp, 0), "").unwrap();
+        assert!(r.connected, "{r:?}");
+        assert!(r.evidence.contains("rcode=3"), "{}", r.evidence);
+    }
+
+    #[test]
+    fn dns_tcp_invalid_payload_cannot_establish_connectivity() {
+        let bytes = b"hello this is not dns";
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(bytes, 0), "");
+        assert!(r.is_err(), "invalid DNS must be unevaluable: {r:?}");
+        let e = r.unwrap_err();
+        assert!(e.contains("not a valid matching DNS response"), "{e}");
+    }
+
+    #[test]
+    fn dns_tcp_truncated_response_is_not_accepted() {
+        let mut resp = dns_response([0xa1, 0xb2], 0x8180, 1, 0);
+        resp.truncate(resp.len() - 3); // claim longer than provided
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&resp, 0), "");
+        assert!(r.is_err(), "truncated response must be unevaluable: {r:?}");
+        let e = r.unwrap_err();
+        assert!(e.to_ascii_lowercase().contains("truncated"), "{e}");
+    }
+
+    #[test]
+    fn dns_tcp_unrelated_response_is_not_accepted() {
+        // Valid DNS response but wrong ID.
+        let resp = dns_response([0xde, 0xad], 0x8180, 1, 0);
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&resp, 0), "");
+        assert!(r.is_err(), "wrong ID must be unevaluable: {r:?}");
+        let e = r.unwrap_err();
+        assert!(e.contains("ID"), "{e}");
+    }
+
+    #[test]
+    fn dns_tcp_connection_accepted_without_response_is_unevaluable() {
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, "\nnc-exit=0 bytes=0\n", "");
+        assert!(r.is_err(), "no DNS response must be unevaluable: {r:?}");
+        let e = r.unwrap_err();
+        assert!(
+            e.contains("no DNS response") || e.contains("reachability cannot be decided"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn dns_tcp_probe_execution_failure_is_unevaluable() {
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 127, "", "/bin/sh: nc: not found\n");
+        assert!(r.is_err(), "tool failure must be unevaluable: {r:?}");
+    }
+
+    #[test]
+    fn dns_tcp_connection_refused_is_not_connected() {
+        let r = classify_probe(
+            ProbeKind::DnsTcp,
+            53,
+            1,
+            "\nnc-exit=1 bytes=0\n",
+            "nc: can't connect to remote host (1.1.1.1): Connection refused\n",
+        )
+        .unwrap();
+        assert!(!r.connected, "{r:?}");
+        assert!(r.evidence.contains("no bytes"), "{}", r.evidence);
     }
 }
