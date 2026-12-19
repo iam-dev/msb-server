@@ -148,7 +148,13 @@ impl Scope<'_> {
     }
 
     pub fn observe(&mut self, id: &str, what: &str, detail: impl Into<String>) {
-        self.push(id, Kind::Observation, what, Outcome::Recorded, detail.into());
+        self.push(
+            id,
+            Kind::Observation,
+            what,
+            Outcome::Recorded,
+            detail.into(),
+        );
     }
 }
 
@@ -181,7 +187,10 @@ impl ProofReport {
     }
 
     pub fn on(&mut self, path: Option<&str>) -> Scope<'_> {
-        Scope { report: self, path: path.map(str::to_string) }
+        Scope {
+            report: self,
+            path: path.map(str::to_string),
+        }
     }
 
     pub fn note(&mut self, text: impl Into<String>) {
@@ -227,7 +236,11 @@ impl ProofReport {
     /// Ids of checks whose outcome their kind cannot have (see `Check::well_formed`), in report
     /// order. Any such check makes the verdict `Inconclusive`.
     pub fn malformed(&self) -> Vec<String> {
-        self.checks.iter().filter(|c| !c.well_formed()).map(|c| c.id.clone()).collect()
+        self.checks
+            .iter()
+            .filter(|c| !c.well_formed())
+            .map(|c| c.id.clone())
+            .collect()
     }
 
     /// Recorded Required checks the inventory does not list, in report order.
@@ -265,7 +278,11 @@ impl ProofReport {
                 _ => all_pass = false,
             }
         }
-        if any && all_pass { PathState::Satisfied } else { PathState::Undecided }
+        if any && all_pass {
+            PathState::Satisfied
+        } else {
+            PathState::Undecided
+        }
     }
 
     /// The path the proof's verdict rests on: `Some` only when the verdict is `Pass` or
@@ -337,11 +354,22 @@ impl ProofReport {
         }
         // 6 and 7.
         if let Some(sel) = self.satisfied_path() {
-            let is_primary = self.paths.iter().any(|(n, r)| *n == sel && *r == PathRole::Primary);
-            let verdict = if is_primary { Verdict::Pass } else { Verdict::FallbackVerified };
+            let is_primary = self
+                .paths
+                .iter()
+                .any(|(n, r)| *n == sel && *r == PathRole::Primary);
+            let verdict = if is_primary {
+                Verdict::Pass
+            } else {
+                Verdict::FallbackVerified
+            };
             return (verdict, Some(sel));
         }
-        if self.paths.iter().all(|(n, _)| self.path_state(n) == PathState::Failed) {
+        if self
+            .paths
+            .iter()
+            .all(|(n, _)| self.path_state(n) == PathState::Failed)
+        {
             (Verdict::Fail, None)
         } else {
             (Verdict::Inconclusive, None)
@@ -358,7 +386,10 @@ impl ProofReport {
 
 /// Escape a table cell: backslashes and pipes are escaped, newlines become spaces.
 fn cell(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('|', "\\|").replace("\r\n", " ").replace(['\n', '\r'], " ")
+    s.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
 }
 
 fn outcome_str(o: Outcome) -> &'static str {
@@ -385,7 +416,10 @@ fn check_table(out: &mut String, checks: &[&Check]) {
     out.push('\n');
 }
 
-pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs: &[String]) -> String {
+pub fn render_markdown(
+    reports: &[(ProofReport, Vec<Expected>)],
+    missing_proofs: &[String],
+) -> String {
     let mut out = String::new();
     out.push_str("# Milestone 0 results\n\n");
 
@@ -431,7 +465,10 @@ pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs:
         ));
     }
     for p in missing_proofs {
-        out.push_str(&format!("| {} | - | Missing | - | - | - | - | - |\n", cell(p)));
+        out.push_str(&format!(
+            "| {} | - | Missing | - | - | - | - | - |\n",
+            cell(p)
+        ));
     }
     out.push('\n');
 
@@ -454,15 +491,24 @@ pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs:
 
         let missing = r.missing(exp);
         if !missing.is_empty() {
-            out.push_str(&format!("Missing expected checks: {}\n\n", cell(&missing.join(", "))));
+            out.push_str(&format!(
+                "Missing expected checks: {}\n\n",
+                cell(&missing.join(", "))
+            ));
         }
         let unexpected = r.unexpected(exp);
         if !unexpected.is_empty() {
-            out.push_str(&format!("Unexpected checks: {}\n\n", cell(&unexpected.join(", "))));
+            out.push_str(&format!(
+                "Unexpected checks: {}\n\n",
+                cell(&unexpected.join(", "))
+            ));
         }
         let undeclared = r.undeclared_paths(exp);
         if !undeclared.is_empty() {
-            out.push_str(&format!("Undeclared paths: {}\n\n", cell(&undeclared.join(", "))));
+            out.push_str(&format!(
+                "Undeclared paths: {}\n\n",
+                cell(&undeclared.join(", "))
+            ));
         }
         let failed = r.failed_required();
         if !failed.is_empty() {
@@ -474,7 +520,11 @@ pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs:
         groups.extend(r.paths.iter().map(|(n, _)| Some(n.as_str())));
         let required: Vec<&Check> = groups
             .iter()
-            .flat_map(|g| r.checks.iter().filter(move |c| c.kind == Kind::Required && c.path.as_deref() == *g))
+            .flat_map(|g| {
+                r.checks
+                    .iter()
+                    .filter(move |c| c.kind == Kind::Required && c.path.as_deref() == *g)
+            })
             .collect();
         check_table(&mut out, &required);
         // Checks on paths that were never declared are still shown, each under its own heading.
@@ -491,11 +541,19 @@ pub fn render_markdown(reports: &[(ProofReport, Vec<Expected>)], missing_proofs:
         }
 
         out.push_str("### Known limits\n\n");
-        let limits: Vec<&Check> = r.checks.iter().filter(|c| c.kind == Kind::KnownLimit).collect();
+        let limits: Vec<&Check> = r
+            .checks
+            .iter()
+            .filter(|c| c.kind == Kind::KnownLimit)
+            .collect();
         check_table(&mut out, &limits);
 
         out.push_str("### Observations\n\n");
-        let obs: Vec<&Check> = r.checks.iter().filter(|c| c.kind == Kind::Observation).collect();
+        let obs: Vec<&Check> = r
+            .checks
+            .iter()
+            .filter(|c| c.kind == Kind::Observation)
+            .collect();
         check_table(&mut out, &obs);
 
         if !r.notes.is_empty() {
@@ -630,7 +688,8 @@ mod tests {
         r.declare_path("fallback", PathRole::Fallback);
         r.on(Some("primary")).require("p", "p", false, "");
         r.on(Some("fallback")).require("f", "f", true, "");
-        r.on(Some("fallback")).known_limit("k", "limit", false, "present");
+        r.on(Some("fallback"))
+            .known_limit("k", "limit", false, "present");
         assert_eq!(r.verdict(&inv(&r)), Verdict::FallbackVerified);
     }
 
@@ -642,7 +701,10 @@ mod tests {
         r.on(None).observe("o2", "o", "y");
         r.on(None).observe("o3", "o", "z");
         assert_eq!(r.verdict(&inv(&r)), Verdict::Pass);
-        let md = { let e = inv(&r); render_markdown(&[(r, e)], &[]) };
+        let md = {
+            let e = inv(&r);
+            render_markdown(&[(r, e)], &[])
+        };
         let row = md.lines().find(|l| l.starts_with("| P0-X |")).unwrap();
         let cols: Vec<&str> = row.split('|').map(str::trim).collect();
         // ["", proof, platform, verdict, passed, failed, skipped, limits, observations, ""]
@@ -654,7 +716,10 @@ mod tests {
     fn missing_expected_required_is_inconclusive() {
         let mut r = report();
         r.on(None).require("a", "a", true, "");
-        let e = [exp("a", None, Kind::Required), exp("x", None, Kind::Required)];
+        let e = [
+            exp("a", None, Kind::Required),
+            exp("x", None, Kind::Required),
+        ];
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         assert_eq!(r.missing(&e), vec!["x".to_string()]);
     }
@@ -663,7 +728,10 @@ mod tests {
     fn missing_expected_observation_is_inconclusive() {
         let mut r = report();
         r.on(None).require("a", "a", true, "");
-        let e = [exp("a", None, Kind::Required), exp("o", None, Kind::Observation)];
+        let e = [
+            exp("a", None, Kind::Required),
+            exp("o", None, Kind::Observation),
+        ];
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         assert_eq!(r.missing(&e), vec!["o".to_string()]);
     }
@@ -726,7 +794,8 @@ mod tests {
     fn path_with_no_required_checks_is_not_satisfied() {
         let mut r = report();
         r.declare_path("primary", PathRole::Primary);
-        r.on(Some("primary")).observe("o", "o", "only an observation");
+        r.on(Some("primary"))
+            .observe("o", "o", "only an observation");
         assert_eq!(r.selected_path(&inv(&r)), None);
         assert_eq!(r.verdict(&inv(&r)), Verdict::Inconclusive);
     }
@@ -753,7 +822,10 @@ mod tests {
         let mut r = report();
         r.on(None).require("a", "a", true, "");
         r.on(None).observe("b", "b", "recorded as observation");
-        let e = [exp("a", None, Kind::Required), exp("b", None, Kind::Required)];
+        let e = [
+            exp("a", None, Kind::Required),
+            exp("b", None, Kind::Required),
+        ];
         assert_eq!(r.missing(&e), vec!["b".to_string()]);
         assert_eq!(r.unexpected(&e), vec!["b".to_string()]);
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
@@ -764,7 +836,10 @@ mod tests {
         let mut r = report();
         r.on(None).require("a", "a", true, "");
         r.on(None).observe("b", "b", "wrong kind");
-        let e = vec![exp("a", None, Kind::Required), exp("b", None, Kind::Required)];
+        let e = vec![
+            exp("a", None, Kind::Required),
+            exp("b", None, Kind::Required),
+        ];
         let md = render_markdown(&[(r, e)], &[]);
         assert!(md.contains("Missing expected checks: b"), "{md}");
         assert!(md.contains("Unexpected checks: b"), "{md}");
@@ -781,10 +856,16 @@ mod tests {
         r.on(None).skip("d", "d", "why");
         r.on(None).known_limit("k", "k", false, "");
         r.on(None).observe("o", "o", "");
-        let md = { let e = inv(&r); render_markdown(&[(r, e)], &[]) };
+        let md = {
+            let e = inv(&r);
+            render_markdown(&[(r, e)], &[])
+        };
         let row = md.lines().find(|l| l.starts_with("| P0-X |")).unwrap();
         let cols: Vec<&str> = row.split('|').map(str::trim).collect();
-        assert_eq!(&cols[1..9], ["P0-X", "linux", "Fail", "2", "1", "1", "1", "1"]);
+        assert_eq!(
+            &cols[1..9],
+            ["P0-X", "linux", "Fail", "2", "1", "1", "1", "1"]
+        );
     }
 
     #[test]
@@ -799,7 +880,10 @@ mod tests {
         assert_eq!(cell("a|b\nc"), "a\\|b c");
         let mut r = report();
         r.on(None).require("id", "claim", true, "a|b\nc");
-        let md = { let e = inv(&r); render_markdown(&[(r, e)], &[]) };
+        let md = {
+            let e = inv(&r);
+            render_markdown(&[(r, e)], &[])
+        };
         assert!(md.contains("a\\|b c"));
         assert!(!md.contains("a|b"));
     }
@@ -810,12 +894,19 @@ mod tests {
     fn required_fail_on_an_undeclared_path_is_inconclusive_and_rendered() {
         let mut r = report();
         r.on(None).require("c", "c", true, "");
-        r.on(Some("primary")).require("p", "p claim", false, "it broke");
-        let e = vec![exp("c", None, Kind::Required), exp("p", Some("primary"), Kind::Required)];
+        r.on(Some("primary"))
+            .require("p", "p claim", false, "it broke");
+        let e = vec![
+            exp("c", None, Kind::Required),
+            exp("p", Some("primary"), Kind::Required),
+        ];
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         let md = render_markdown(&[(r, e)], &[]);
         assert!(md.contains("undeclared path: primary"), "{md}");
-        assert!(md.contains("| primary | p | p claim | Fail | it broke |"), "{md}");
+        assert!(
+            md.contains("| primary | p | p claim | Fail | it broke |"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -824,7 +915,10 @@ mod tests {
         r.declare_path("primary", PathRole::Primary);
         r.on(Some("primary")).require("p", "p", true, "");
         r.on(Some("primry")).require("q", "q", false, "typo");
-        let e = vec![exp("p", Some("primary"), Kind::Required), exp("q", Some("primry"), Kind::Required)];
+        let e = vec![
+            exp("p", Some("primary"), Kind::Required),
+            exp("q", Some("primry"), Kind::Required),
+        ];
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         let md = render_markdown(&[(r, e)], &[]);
         assert!(md.contains("undeclared path: primry"), "{md}");
@@ -871,7 +965,10 @@ mod tests {
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         let md = render_markdown(&[(r, e)], &[]);
         assert!(md.contains("Failed checks: extra"), "{md}");
-        assert!(md.contains("| common | extra | extra | Fail | boom |"), "{md}");
+        assert!(
+            md.contains("| common | extra | extra | Fail | boom |"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -886,7 +983,10 @@ mod tests {
     fn a_fail_next_to_a_missing_check_is_inconclusive_but_the_fail_is_shown() {
         let mut r = report();
         r.on(None).require("a", "a", false, "broken");
-        let e = vec![exp("a", None, Kind::Required), exp("b", None, Kind::Required)];
+        let e = vec![
+            exp("a", None, Kind::Required),
+            exp("b", None, Kind::Required),
+        ];
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         let md = render_markdown(&[(r, e)], &[]);
         assert!(md.contains("Failed checks: a"), "{md}");
@@ -899,8 +999,10 @@ mod tests {
     fn a_skipped_known_limit_satisfies_the_inventory_and_not_the_verdict() {
         let mut r = report();
         r.on(None).require("a", "a", true, "");
-        r.on(None).skip_kind(Kind::KnownLimit, "k", "limit", "could not evaluate");
-        r.on(None).skip_kind(Kind::Observation, "o", "obs", "could not evaluate");
+        r.on(None)
+            .skip_kind(Kind::KnownLimit, "k", "limit", "could not evaluate");
+        r.on(None)
+            .skip_kind(Kind::Observation, "o", "obs", "could not evaluate");
         let e = vec![
             exp("a", None, Kind::Required),
             exp("k", None, Kind::KnownLimit),
@@ -945,7 +1047,8 @@ mod tests {
     #[test]
     fn a_common_required_check_that_is_only_recorded_is_never_a_pass() {
         let mut r = report();
-        r.checks.push(raw("a", None, Kind::Required, Outcome::Recorded));
+        r.checks
+            .push(raw("a", None, Kind::Required, Outcome::Recorded));
         assert_eq!(r.verdict(&inv(&r)), Verdict::Inconclusive);
         // Next to a real pass too.
         r.on(None).require("b", "b", true, "");
@@ -959,7 +1062,9 @@ mod tests {
         r.on(None).require("a", "a", true, "");
         let e = inv(&r);
         assert_eq!(r.verdict(&e), Verdict::Pass);
-        let json = serde_json::to_string(&r).unwrap().replace("\"outcome\":\"Pass\"", "\"outcome\":\"Recorded\"");
+        let json = serde_json::to_string(&r)
+            .unwrap()
+            .replace("\"outcome\":\"Pass\"", "\"outcome\":\"Recorded\"");
         let back: ProofReport = serde_json::from_str(&json).unwrap();
         assert_eq!(back.checks[0].outcome, Outcome::Recorded);
         assert_eq!(back.verdict(&e), Verdict::Inconclusive);
@@ -969,7 +1074,8 @@ mod tests {
     fn a_recorded_required_check_on_a_path_does_not_satisfy_it() {
         let mut r = report();
         r.declare_path("primary", PathRole::Primary);
-        r.checks.push(raw("p", Some("primary"), Kind::Required, Outcome::Recorded));
+        r.checks
+            .push(raw("p", Some("primary"), Kind::Required, Outcome::Recorded));
         assert_eq!(r.evaluate(&inv(&r)), (Verdict::Inconclusive, None));
     }
 
@@ -978,14 +1084,23 @@ mod tests {
         use Kind::*;
         use Outcome::*;
         let ok = [
-            (Required, Pass), (Required, Fail), (Required, Skipped),
-            (KnownLimit, Pass), (KnownLimit, Fail), (KnownLimit, Skipped),
-            (Observation, Recorded), (Observation, Skipped),
+            (Required, Pass),
+            (Required, Fail),
+            (Required, Skipped),
+            (KnownLimit, Pass),
+            (KnownLimit, Fail),
+            (KnownLimit, Skipped),
+            (Observation, Recorded),
+            (Observation, Skipped),
         ];
         for kind in [Required, KnownLimit, Observation] {
             for outcome in [Pass, Fail, Skipped, Recorded] {
                 let c = raw("x", None, kind, outcome);
-                assert_eq!(c.well_formed(), ok.contains(&(kind, outcome)), "{kind:?} {outcome:?}");
+                assert_eq!(
+                    c.well_formed(),
+                    ok.contains(&(kind, outcome)),
+                    "{kind:?} {outcome:?}"
+                );
             }
         }
     }
@@ -1003,7 +1118,10 @@ mod tests {
             let e = inv(&r);
             assert_eq!(r.verdict(&e), Verdict::Inconclusive, "{kind:?} {outcome:?}");
             let md = render_markdown(&[(r, e)], &[]);
-            assert!(md.contains("Malformed checks (an outcome their kind cannot have): odd"), "{md}");
+            assert!(
+                md.contains("Malformed checks (an outcome their kind cannot have): odd"),
+                "{md}"
+            );
         }
     }
 
@@ -1011,7 +1129,8 @@ mod tests {
     fn a_failed_check_in_a_malformed_report_is_still_shown() {
         let mut r = report();
         r.on(None).require("a", "a", false, "broken");
-        r.checks.push(raw("odd", None, Kind::Required, Outcome::Recorded));
+        r.checks
+            .push(raw("odd", None, Kind::Required, Outcome::Recorded));
         let e = inv(&r);
         assert_eq!(r.verdict(&e), Verdict::Inconclusive);
         let md = render_markdown(&[(r, e)], &[]);
@@ -1025,7 +1144,10 @@ mod tests {
         let mut r = report();
         r.declare_path("primary", PathRole::Primary);
         r.on(Some("primary")).require("p", "p", true, "");
-        let e = vec![exp("p", Some("primary"), Kind::Required), exp("c", None, Kind::Required)];
+        let e = vec![
+            exp("p", Some("primary"), Kind::Required),
+            exp("c", None, Kind::Required),
+        ];
         assert_eq!(r.evaluate(&e), (Verdict::Inconclusive, None));
         assert_eq!(r.selected_path(&e), None);
         let md = render_markdown(&[(r, e)], &[]);
@@ -1059,9 +1181,15 @@ mod tests {
         r.on(Some("primary")).require("p", "p", false, "");
         r.on(Some("fallback")).require("f", "f", true, "");
         let e = inv(&r);
-        assert_eq!(r.evaluate(&e), (Verdict::FallbackVerified, Some("fallback".to_string())));
+        assert_eq!(
+            r.evaluate(&e),
+            (Verdict::FallbackVerified, Some("fallback".to_string()))
+        );
         let md = render_markdown(&[(r, e)], &[]);
-        assert!(md.contains("Verdict: **FallbackVerified** (selected path: fallback)"), "{md}");
+        assert!(
+            md.contains("Verdict: **FallbackVerified** (selected path: fallback)"),
+            "{md}"
+        );
     }
 
     #[test]
