@@ -1218,13 +1218,7 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
                         }
                         Ok(Err(e)) => {
                             let msg = format!("{e:#}");
-                            let lower = msg.to_ascii_lowercase();
-                            let looks_like_profile_rejection = lower.contains("multitenant")
-                                || lower.contains("deployment profile")
-                                || lower.contains("deployment_profile")
-                                || lower.contains("unsupported deployment")
-                                || lower.contains("not supported");
-                            if looks_like_profile_rejection {
+                            if is_profile_related_multitenant_error(&msg) {
                                 scope.observe(
                                     id,
                                     claim,
@@ -1379,8 +1373,14 @@ fn is_private_or_local(ip: IpAddr) -> bool {
 struct ParsedNslookup {
     server_ips: Vec<IpAddr>,
     answer_ips: Vec<IpAddr>,
-    negative: bool,
+    /// Validated protective negative response (NXDOMAIN) with no private answers.
+    nxdomain: bool,
     servfail: bool,
+    refused: bool,
+    formerr: bool,
+    notimp: bool,
+    /// Generic "can't resolve/find" style message without a recognized rcode.
+    generic_negative: bool,
     tool_missing: bool,
     timeout: bool,
     malformed: bool,
@@ -1415,13 +1415,40 @@ fn extract_ip_from_nslookup_line(line: &str) -> Option<IpAddr> {
     None
 }
 
+fn is_profile_related_multitenant_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    // Require explicit deployment-profile / multi-tenant context. Generic "not supported"
+    // errors (e.g. backend/image/feature support) must not be classified as profile rejection.
+    lower.contains("multitenant")
+        || lower.contains("multi-tenant")
+        || lower.contains("deployment_profile")
+        || lower.contains("deployment profile")
+}
+
+fn contains_dns_rcode(lower: &str, code: &str) -> bool {
+    if !lower.contains(code) {
+        return false;
+    }
+    match code {
+        // Avoid classifying transport "connection refused" as DNS rcode REFUSED.
+        "refused" => lower
+            .match_indices("refused")
+            .any(|(i, _)| !lower[..i].ends_with("connection ")),
+        _ => true,
+    }
+}
+
 fn parse_nslookup_output(output: &str) -> ParsedNslookup {
     let mut server_ips = Vec::new();
     let mut answer_ips = Vec::new();
     let mut saw_name = false;
     let mut saw_server = false;
-    let mut negative = false;
+    let mut nxdomain = false;
     let mut servfail = false;
+    let mut refused = false;
+    let mut formerr = false;
+    let mut notimp = false;
+    let mut generic_negative = false;
     let mut tool_missing = false;
     let mut timeout = false;
     let mut malformed = false;
@@ -1458,18 +1485,32 @@ fn parse_nslookup_output(output: &str) -> ParsedNslookup {
         {
             timeout = true;
         }
-        if lower.contains("servfail") {
+        // Classify explicit DNS response codes first. BusyBox nslookup uses
+        // "server can't find <name>: <RCODE>" for NXDOMAIN/REFUSED/SERVFAIL/FORMERR/NOTIMP,
+        // so generic "can't find" must not be treated as protective NXDOMAIN evidence.
+        if contains_dns_rcode(&lower, "nxdomain") {
+            nxdomain = true;
+        }
+        if contains_dns_rcode(&lower, "servfail") {
             servfail = true;
         }
-        // Clear negative responses (name not found). "no answer"/"noanswer" are intentionally
-        // not treated as validated protective negatives.
-        if lower.contains("nxdomain")
-            || lower.contains("can't resolve")
+        if contains_dns_rcode(&lower, "refused") {
+            refused = true;
+        }
+        if contains_dns_rcode(&lower, "formerr") {
+            formerr = true;
+        }
+        if contains_dns_rcode(&lower, "notimp") {
+            notimp = true;
+        }
+        // Generic unresolved-name messages without an explicit recognized rcode are ambiguous.
+        let has_generic = lower.contains("can't resolve")
             || lower.contains("server can't find")
             || lower.contains("can't find")
-            || lower.contains("name or service not known")
-        {
-            negative = true;
+            || lower.contains("name or service not known");
+        let has_known_rcode = nxdomain || servfail || refused || formerr || notimp;
+        if has_generic && !has_known_rcode {
+            generic_negative = true;
         }
         if lower.starts_with("server:") {
             saw_server = true;
@@ -1504,8 +1545,12 @@ fn parse_nslookup_output(output: &str) -> ParsedNslookup {
     ParsedNslookup {
         server_ips,
         answer_ips,
-        negative,
+        nxdomain,
         servfail,
+        refused,
+        formerr,
+        notimp,
+        generic_negative,
         tool_missing,
         timeout,
         malformed,
@@ -1639,17 +1684,31 @@ fn classify_rebind(
             normal_dns.exit_code
         ));
     }
-    if normal.timeout || normal.servfail {
+    if normal.timeout
+        || normal.servfail
+        || normal.refused
+        || normal.formerr
+        || normal.notimp
+        || normal.nxdomain
+        || normal.generic_negative
+    {
         return RebindOutcome::Unevaluable(format!(
-            "ordinary guest DNS control was not healthy (exit {:?}, servfail={}, timeout={})",
-            normal_dns.exit_code, normal.servfail, normal.timeout
+            "ordinary guest DNS control was not healthy (exit {:?}, servfail={}, refused={}, formerr={}, notimp={}, nxdomain={}, generic_negative={}, timeout={})",
+            normal_dns.exit_code,
+            normal.servfail,
+            normal.refused,
+            normal.formerr,
+            normal.notimp,
+            normal.nxdomain,
+            normal.generic_negative,
+            normal.timeout
         ));
     }
     let normal_has_public_answer = normal.answer_ips.iter().any(|ip| !is_private_or_local(*ip));
     if !normal_has_public_answer {
         return RebindOutcome::Unevaluable(format!(
-            "ordinary guest DNS resolution did not return a public answer (exit {:?}, answers={:?}, negative={})",
-            normal_dns.exit_code, normal.answer_ips, normal.negative
+            "ordinary guest DNS resolution did not return a public answer (exit {:?}, answers={:?})",
+            normal_dns.exit_code, normal.answer_ips
         ));
     }
 
@@ -1691,21 +1750,49 @@ fn classify_rebind(
             guest.exit_code
         ));
     }
-    if parsed.servfail {
+    // Explicit non-protective / unattributed DNS errors are unevaluable.
+    if parsed.servfail || parsed.refused || parsed.formerr || parsed.notimp {
+        let mut codes = Vec::new();
+        if parsed.servfail {
+            codes.push("SERVFAIL");
+        }
+        if parsed.refused {
+            codes.push("REFUSED");
+        }
+        if parsed.formerr {
+            codes.push("FORMERR");
+        }
+        if parsed.notimp {
+            codes.push("NOTIMP");
+        }
         return RebindOutcome::Unevaluable(format!(
-            "rebind lookup returned SERVFAIL without established policy attribution (exit {:?})",
+            "rebind lookup returned DNS error(s) {codes:?} without established policy attribution (exit {:?})",
             guest.exit_code
         ));
     }
-    if parsed.negative && parsed.answer_ips.is_empty() {
+    if parsed.generic_negative {
+        return RebindOutcome::Unevaluable(format!(
+            "rebind lookup returned a generic unresolved-name error without sufficient protective evidence (exit {:?})",
+            guest.exit_code
+        ));
+    }
+    if parsed.nxdomain && parsed.answer_ips.is_empty() {
+        // Contradictory/unsupported exit-status + diagnostic combinations are not treated as
+        // validated protection. BusyBox nslookup (observed v1.37.0) exits non-zero for NXDOMAIN.
+        if guest.exit_code != Some(1) {
+            return RebindOutcome::Unevaluable(format!(
+                "rebind lookup reported NXDOMAIN but exit status {:?} is not an established BusyBox protective combination",
+                guest.exit_code
+            ));
+        }
         return RebindOutcome::Protected(format!(
-            "guest received a validated protective negative DNS response without prohibited answers (exit {:?})",
+            "guest received a validated NXDOMAIN response without prohibited answers (exit {:?})",
             guest.exit_code
         ));
     }
-    if parsed.negative && !parsed.answer_ips.is_empty() {
+    if parsed.nxdomain && !parsed.answer_ips.is_empty() {
         return RebindOutcome::Unevaluable(format!(
-            "rebind lookup output contained both answer records {:?} and negative-response markers (exit {:?})",
+            "rebind lookup output contained both answer records {:?} and NXDOMAIN markers (exit {:?})",
             parsed.answer_ips, guest.exit_code
         ));
     }
@@ -2311,8 +2398,8 @@ mod tests_extra {
     #[test]
     fn rebind_servfail_is_unevaluable() {
         let guest = NslookupRun {
-            exit_code: Some(2),
-            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: SERVFAIL\n\n__MSB_RC__=2\n".into(),
+            exit_code: Some(1),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: SERVFAIL\n\n__MSB_RC__=1\n".into(),
             exec_error: None,
         };
         let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
@@ -2320,6 +2407,71 @@ mod tests_extra {
             matches!(out, RebindOutcome::Unevaluable(ref s) if s.contains("SERVFAIL")),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn rebind_refused_is_unevaluable() {
+        let guest = NslookupRun {
+            exit_code: Some(1),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: REFUSED\n\n__MSB_RC__=1\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(
+            matches!(out, RebindOutcome::Unevaluable(ref s) if s.contains("REFUSED")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn rebind_formerr_is_unevaluable() {
+        let guest = NslookupRun {
+            exit_code: Some(1),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: FORMERR\n\n__MSB_RC__=1\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(
+            matches!(out, RebindOutcome::Unevaluable(ref s) if s.contains("FORMERR")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn rebind_notimp_is_unevaluable() {
+        let guest = NslookupRun {
+            exit_code: Some(1),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: NOTIMP\n\n__MSB_RC__=1\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(
+            matches!(out, RebindOutcome::Unevaluable(ref s) if s.contains("NOTIMP")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn rebind_generic_unresolved_name_without_rcode_is_unevaluable() {
+        // Generic "can't resolve" without a recognized DNS rcode is not sufficient protective evidence.
+        let guest = NslookupRun {
+            exit_code: Some(1),
+            output: "nslookup: can't resolve '127.0.0.1.nip.io'\n\n__MSB_RC__=1\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(matches!(out, RebindOutcome::Unevaluable(_)), "{out:?}");
+    }
+
+    #[test]
+    fn rebind_unknown_dns_error_is_unevaluable() {
+        let guest = NslookupRun {
+            exit_code: Some(1),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: YXDOMAIN\n\n__MSB_RC__=1\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(matches!(out, RebindOutcome::Unevaluable(_)), "{out:?}");
     }
 
     #[test]
@@ -2499,14 +2651,16 @@ mod tests_extra {
     }
 
     #[test]
-    fn rebind_exit_status_contradiction_no_private_answer_still_protected() {
+    fn rebind_exit_status_contradiction_no_private_answer_is_unevaluable() {
+        // BusyBox nslookup (observed v1.37.0) exits 1 for NXDOMAIN. An exit-0 + NXDOMAIN
+        // diagnostic combination is contradictory and not established as a valid protective signal.
         let guest = NslookupRun {
             exit_code: Some(0),
             output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: NXDOMAIN\n\n__MSB_RC__=0\n".into(),
             exec_error: None,
         };
         let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
-        assert!(matches!(out, RebindOutcome::Protected(_)), "{out:?}");
+        assert!(matches!(out, RebindOutcome::Unevaluable(_)), "{out:?}");
     }
 
     #[test]
@@ -2523,5 +2677,38 @@ mod tests_extra {
         let _ = bounded_output("日本語", 3);
         let _ = bounded_output("日本語", 4);
         assert_eq!(bounded_output("日本語", 3), "日");
+    }
+
+    #[test]
+    fn multitenant_error_classification_requires_explicit_profile_context() {
+        assert!(is_profile_related_multitenant_error(
+            "deployment profile multi-tenant is not enabled"
+        ));
+        assert!(is_profile_related_multitenant_error(
+            "unknown field deployment_profile"
+        ));
+        assert!(is_profile_related_multitenant_error(
+            "multitenant mode rejected by runtime"
+        ));
+    }
+
+    #[test]
+    fn multitenant_error_classification_ignores_unrelated_infra_errors() {
+        let unrelated = [
+            "unsupported virtualization backend: kvm not available",
+            "image pull failed: not supported by registry",
+            "operation not supported by runtime",
+            "create sandbox: timed out after 120s",
+            "connection refused",
+            "permission denied",
+            "image error: missing manifest",
+            "backend not supported on this host",
+        ];
+        for msg in unrelated {
+            assert!(
+                !is_profile_related_multitenant_error(msg),
+                "should not classify as profile rejection: {msg}"
+            );
+        }
     }
 }
