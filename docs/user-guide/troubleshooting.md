@@ -67,9 +67,11 @@ duration of the run.
 ## `host-net up` refuses
 
 It refuses when `169.254.169.254` is already assigned, when a route to it exists, or when
-something answers there. That is the intended behaviour on a cloud VM with a real
-metadata service: use the real one, or use a dedicated test host for the proof. Never
-disable or replace an existing metadata service to make the stand-in fit.
+something answers there. That is the intended behaviour on a cloud VM with a real metadata
+service. The implemented P0-1 approval check requires the dedicated stand-in returning the
+exact expected marker, so a real metadata service cannot satisfy it. When a real metadata
+service already exists, use a suitable dedicated test host for the proof. Never disable or
+replace an existing metadata service to make the stand-in fit.
 
 It also refuses on a host with a zeroconf link route for `169.254.0.0/16`. There is no
 override flag yet.

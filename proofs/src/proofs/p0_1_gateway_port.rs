@@ -1381,6 +1381,80 @@ mod tests {
         assert_eq!(report.checks[0].outcome, Outcome::Pass);
     }
 
+    #[test]
+    fn guest_secret_never_reaches_report_or_markdown() {
+        use crate::guest::{ProbeKind, classify_probe};
+        use crate::probe::decide_denied;
+
+        const SENTINEL: &str = "SYNTHETIC_GUEST_SECRET_MUST_NEVER_APPEAR_57329";
+
+        let control_before = Ok(seen(true));
+        let control_after = Ok(seen(true));
+
+        // Unexpected body containing sentinel -> classification error.
+        let subject = classify_probe(
+            ProbeKind::Marker,
+            4000,
+            0,
+            &format!("HTTP/1.0 200 OK\r\n\r\n{SENTINEL}\nnc-exit=0 bytes=100\n"),
+            "",
+        );
+        assert!(subject.is_err());
+        let err = subject.clone().unwrap_err();
+        assert!(
+            !err.contains(SENTINEL),
+            "classification leaked sentinel: {err}"
+        );
+
+        let decision = decide_denied(&control_before, &subject, &control_after, "the target");
+        let detail = match &decision {
+            Decision::Pass(d) | Decision::Fail(d) | Decision::Skip(d) => d.clone(),
+        };
+        assert!(
+            !detail.contains(SENTINEL),
+            "decision leaked sentinel: {detail}"
+        );
+
+        // Stderr containing sentinel must also not leak.
+        let subject_stderr = classify_probe(
+            ProbeKind::Https,
+            443,
+            1,
+            "",
+            &format!("wget: can't connect to remote host: {SENTINEL}\n"),
+        );
+        let stderr_msg = match &subject_stderr {
+            Ok(s) => s.evidence.clone(),
+            Err(e) => e.clone(),
+        };
+        assert!(
+            !stderr_msg.contains(SENTINEL),
+            "stderr classification leaked sentinel: {stderr_msg}"
+        );
+
+        let mut report = ProofReport::new(PROOF, TITLE, &meta());
+        {
+            let mut scope = report.on(None);
+            probe::record(&mut scope, "other-port-denied", OTHER_PORT_DENIED, decision);
+            let stderr_decision = decide_denied(
+                &control_before,
+                &subject_stderr,
+                &control_after,
+                "the target",
+            );
+            probe::record(
+                &mut scope,
+                "second-port-denied",
+                SECOND_PORT_DENIED,
+                stderr_decision,
+            );
+        }
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains(SENTINEL), "JSON leaked sentinel: {json}");
+        let md = render_markdown(&[(report, expected(&Fixtures::none()))], &[]);
+        assert!(!md.contains(SENTINEL), "Markdown leaked sentinel: {md}");
+    }
+
     /// One raw HTTP GET to `port`, writing the answer away.
     async fn get(port: u16, path: &str) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

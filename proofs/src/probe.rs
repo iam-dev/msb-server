@@ -34,8 +34,18 @@ pub struct Probe {
 }
 
 impl Probe {
-    pub fn new(kind: ProbeKind, host: impl Into<String>, port: u16, label: impl Into<String>) -> Probe {
-        Probe { host: host.into(), port, label: label.into(), kind }
+    pub fn new(
+        kind: ProbeKind,
+        host: impl Into<String>,
+        port: u16,
+        label: impl Into<String>,
+    ) -> Probe {
+        Probe {
+            host: host.into(),
+            port,
+            label: label.into(),
+            kind,
+        }
     }
 
     /// A `Marker` probe of one of our host `Listener`s, as the guest reaches it
@@ -100,7 +110,12 @@ fn is_connected(r: &Reach) -> bool {
 /// breach). Otherwise it is a pass only if both control probes connected and the subject did not;
 /// any probe that could not be evaluated, or a control probe that did not connect, makes it a skip.
 /// The detail always states all three results.
-pub fn decide_denied(control_before: &Reach, subject: &Reach, control_after: &Reach, label: &str) -> Decision {
+pub fn decide_denied(
+    control_before: &Reach,
+    subject: &Reach,
+    control_after: &Reach,
+    label: &str,
+) -> Decision {
     let all = format!(
         "control before: {}; subject: {}; control after: {}",
         describe(control_before),
@@ -121,7 +136,9 @@ pub fn decide_denied(control_before: &Reach, subject: &Reach, control_after: &Re
         ));
     }
     if !is_connected(control_before) || !is_connected(control_after) {
-        return Decision::Skip(format!("control could not reach {label}; denial not demonstrated ({all})"));
+        return Decision::Skip(format!(
+            "control could not reach {label}; denial not demonstrated ({all})"
+        ));
     }
     Decision::Pass(format!("{label} is denied to the subject ({all})"))
 }
@@ -130,9 +147,15 @@ pub fn decide_denied(control_before: &Reach, subject: &Reach, control_after: &Re
 pub fn decide_allowed(subject: &Reach, label: &str) -> Decision {
     let detail = format!("subject: {}", describe(subject));
     match subject {
-        Ok(s) if s.connected => Decision::Pass(format!("{label} is reachable from the subject ({detail})")),
-        Ok(_) => Decision::Fail(format!("{label} is not reachable from the subject ({detail})")),
-        Err(_) => Decision::Skip(format!("the probe for {label} could not be evaluated ({detail})")),
+        Ok(s) if s.connected => {
+            Decision::Pass(format!("{label} is reachable from the subject ({detail})"))
+        }
+        Ok(_) => Decision::Fail(format!(
+            "{label} is not reachable from the subject ({detail})"
+        )),
+        Err(_) => Decision::Skip(format!(
+            "the probe for {label} could not be evaluated ({detail})"
+        )),
     }
 }
 
@@ -221,7 +244,13 @@ pub async fn assert_denied(
 
 /// Claim that `subject` can reach `probe`: a pass only on bytes from the real peer; a probe that
 /// could not be evaluated is a skip.
-pub async fn assert_allowed(scope: &mut Scope<'_>, id: &str, claim: &str, subject: &Sandbox, probe: &Probe) {
+pub async fn assert_allowed(
+    scope: &mut Scope<'_>,
+    id: &str,
+    claim: &str,
+    subject: &Sandbox,
+    probe: &Probe,
+) {
     let result = reach(subject, probe).await;
     record(scope, id, claim, decide_allowed(&result, &probe.label));
 }
@@ -229,15 +258,23 @@ pub async fn assert_allowed(scope: &mut Scope<'_>, id: &str, claim: &str, subjec
 fn clean_policy_host(host: &str) -> Result<()> {
     let clean = !host.is_empty()
         && !host.starts_with('-')
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
-    if clean { Ok(()) } else { bail!("probe host {host:?} has characters a policy rule will not take") }
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+    if clean {
+        Ok(())
+    } else {
+        bail!("probe host {host:?} has characters a policy rule will not take")
+    }
 }
 
 /// The policy of a control sandbox: default deny, gateway DNS (UDP and TCP 53 to the host group),
 /// and exactly `allow`, one rule each. A probe of the host alias is allowed as the `host` group, an
 /// IP literal as that IP, anything else by domain name; each on the probe's port only, TCP.
 pub fn policy_allowing(allow: &[Allow]) -> Result<NetworkPolicy> {
-    let mut builder = NetworkPolicy::builder().default_deny().egress(|e| e.udp().tcp().port(53).allow_host());
+    let mut builder = NetworkPolicy::builder()
+        .default_deny()
+        .egress(|e| e.udp().tcp().port(53).allow_host());
     for entry in allow {
         builder = match entry {
             Allow::HostAnyPort => builder.egress(|e| e.tcp().allow_host()),
@@ -266,7 +303,12 @@ pub fn control_policy(allow: &[Probe]) -> Result<NetworkPolicy> {
 
 /// A sandbox of this proof (role `role`) with exactly `policy`, created from the proof's image
 /// through the proof's own `local_ctx`.
-pub async fn sandbox_with(cx: &ProofCx, proof: &str, role: &str, policy: NetworkPolicy) -> Result<Sandbox> {
+pub async fn sandbox_with(
+    cx: &ProofCx,
+    proof: &str,
+    role: &str,
+    policy: NetworkPolicy,
+) -> Result<Sandbox> {
     let ctx = host::local_ctx(&cx.home(proof))?;
     let name = cx.name(proof, role);
     timed(&format!("create {role} sandbox"), PULL_LIMIT, async {
@@ -283,7 +325,12 @@ pub async fn sandbox_with(cx: &ProofCx, proof: &str, role: &str, policy: Network
 
 /// A control sandbox named by `role`: default deny + DNS + exactly `allow`. `Err` (including a
 /// home that is not isolated) should become a skip of whatever needed the control.
-pub async fn control_sandbox_as(cx: &ProofCx, proof: &str, role: &str, allow: &[Allow]) -> Result<Sandbox> {
+pub async fn control_sandbox_as(
+    cx: &ProofCx,
+    proof: &str,
+    role: &str,
+    allow: &[Allow],
+) -> Result<Sandbox> {
     sandbox_with(cx, proof, role, policy_allowing(allow)?).await
 }
 
@@ -308,7 +355,10 @@ pub async fn control_sandbox(cx: &ProofCx, proof: &str, allow: &[Probe]) -> Resu
 pub async fn selftest(out_base: &Path) -> Result<i32> {
     let pre = host::preflight();
     if !pre.problems.is_empty() {
-        eprintln!("probe-selftest needs a host that can run microVMs: {}", pre.problems.join("; "));
+        eprintln!(
+            "probe-selftest needs a host that can run microVMs: {}",
+            pre.problems.join("; ")
+        );
         return Ok(2);
     }
     let cx = host::make_cx(out_base, Fixtures::none(), false).await?;
@@ -325,7 +375,13 @@ pub async fn selftest(out_base: &Path) -> Result<i32> {
             eprintln!("{problem}; run `msb-proofs cleanup`");
             // A selftest that leaves anything of its own behind has not succeeded, whatever its
             // cases said.
-            result.map(|code| if code == 0 { host::EXIT_CLEANUP_FAILED } else { code })
+            result.map(|code| {
+                if code == 0 {
+                    host::EXIT_CLEANUP_FAILED
+                } else {
+                    code
+                }
+            })
         }
         None => {
             if let Err(e) = host::release_run_id(&cx.meta.run_id) {
@@ -351,15 +407,48 @@ async fn selftest_cases(cx: &ProofCx) -> Result<i32> {
     let listener = Listener::start(IpAddr::from([127, 0, 0, 1]), ok_marker).await?;
     let probe = Probe::host_listener(listener.port, "the selftest listener");
     let control = control_sandbox(cx, PROOF, std::slice::from_ref(&probe)).await?;
-    let control_domain = sandbox_with(cx, PROOF, "control-domain", domain_policy(HOST_ALIAS, probe.port)?).await?;
+    let control_domain = sandbox_with(
+        cx,
+        PROOF,
+        "control-domain",
+        domain_policy(HOST_ALIAS, probe.port)?,
+    )
+    .await?;
     let denied = sandbox_with(cx, PROOF, "denied", control_policy(&[])?).await?;
-    let allowed = sandbox_with(cx, PROOF, "allowed", control_policy(std::slice::from_ref(&probe))?).await?;
-    let unrelated =
-        sandbox_with(cx, PROOF, "unrelated-domain", domain_policy("unrelated.example.org", probe.port)?).await?;
+    let allowed = sandbox_with(
+        cx,
+        PROOF,
+        "allowed",
+        control_policy(std::slice::from_ref(&probe))?,
+    )
+    .await?;
+    let unrelated = sandbox_with(
+        cx,
+        PROOF,
+        "unrelated-domain",
+        domain_policy("unrelated.example.org", probe.port)?,
+    )
+    .await?;
 
     let mut report = ProofReport::new(PROOF, "probe selftest", &cx.meta);
-    assert_denied(&mut report.on(None), "a", "subject denies, control allows", &denied, &control, &probe).await;
-    assert_denied(&mut report.on(None), "b", "subject allows", &allowed, &control, &probe).await;
+    assert_denied(
+        &mut report.on(None),
+        "a",
+        "subject denies, control allows",
+        &denied,
+        &control,
+        &probe,
+    )
+    .await;
+    assert_denied(
+        &mut report.on(None),
+        "b",
+        "subject allows",
+        &allowed,
+        &control,
+        &probe,
+    )
+    .await;
     assert_denied(
         &mut report.on(None),
         "e",
@@ -370,7 +459,15 @@ async fn selftest_cases(cx: &ProofCx) -> Result<i32> {
     )
     .await;
     listener.stop().await;
-    assert_denied(&mut report.on(None), "c", "listener stopped", &denied, &control, &probe).await;
+    assert_denied(
+        &mut report.on(None),
+        "c",
+        "listener stopped",
+        &denied,
+        &control,
+        &probe,
+    )
+    .await;
     assert_denied(
         &mut report.on(None),
         "d",
@@ -398,7 +495,14 @@ async fn selftest_cases(cx: &ProofCx) -> Result<i32> {
         }
         ok &= got == Some(expected);
     }
-    println!("probe-selftest: {}", if ok { "all five cases recorded as stated" } else { "MISMATCH" });
+    println!(
+        "probe-selftest: {}",
+        if ok {
+            "all five cases recorded as stated"
+        } else {
+            "MISMATCH"
+        }
+    );
     Ok(if ok { 0 } else { 1 })
 }
 
@@ -415,10 +519,16 @@ mod tests {
     }
 
     fn yes() -> Reach {
-        Ok(Seen { connected: true, evidence: "marker:4000".into() })
+        Ok(Seen {
+            connected: true,
+            evidence: "marker:4000".into(),
+        })
     }
     fn no() -> Reach {
-        Ok(Seen { connected: false, evidence: "exit 1; connection refused".into() })
+        Ok(Seen {
+            connected: false,
+            evidence: "exit 1; connection refused".into(),
+        })
     }
     fn err(e: &str) -> Reach {
         Err(e.into())
@@ -430,7 +540,10 @@ mod tests {
         assert!(matches!(d, Decision::Pass(_)), "{d:?}");
         let t = text(&d);
         assert!(t.contains("control before: connected (marker:4000)"), "{t}");
-        assert!(t.contains("subject: did not connect (exit 1; connection refused)"), "{t}");
+        assert!(
+            t.contains("subject: did not connect (exit 1; connection refused)"),
+            "{t}"
+        );
         assert!(t.contains("control after: connected"), "{t}");
     }
 
@@ -445,17 +558,33 @@ mod tests {
     fn denial_is_skipped_when_control_cannot_connect() {
         let d = decide_denied(&no(), &no(), &no(), "the gateway port");
         assert!(matches!(d, Decision::Skip(_)), "{d:?}");
-        assert!(text(&d).contains("control could not reach the gateway port; denial not demonstrated"), "{d:?}");
+        assert!(
+            text(&d).contains("control could not reach the gateway port; denial not demonstrated"),
+            "{d:?}"
+        );
     }
 
     /// A subject that connected saw bytes from the real peer: that is a demonstrated failure
     /// whatever the control did. A broken control only weakens "did not connect".
     #[test]
     fn a_subject_connection_fails_whatever_the_control_did() {
-        for (cb, ca) in [(no(), no()), (no(), yes()), (yes(), no()), (err("e"), yes()), (yes(), err("e")), (err("a"), err("b"))] {
+        for (cb, ca) in [
+            (no(), no()),
+            (no(), yes()),
+            (yes(), no()),
+            (err("e"), yes()),
+            (yes(), err("e")),
+            (err("a"), err("b")),
+        ] {
             let d = decide_denied(&cb, &yes(), &ca, "the gateway port");
-            assert!(matches!(d, Decision::Fail(_)), "control {cb:?}/{ca:?}: {d:?}");
-            assert!(text(&d).contains("the gateway port is reachable from the subject"), "{d:?}");
+            assert!(
+                matches!(d, Decision::Fail(_)),
+                "control {cb:?}/{ca:?}: {d:?}"
+            );
+            assert!(
+                text(&d).contains("the gateway port is reachable from the subject"),
+                "{d:?}"
+            );
         }
     }
 
@@ -464,17 +593,33 @@ mod tests {
         let d = decide_denied(&yes(), &no(), &no(), "the listener");
         assert!(matches!(d, Decision::Skip(_)), "{d:?}");
         assert!(text(&d).contains("control after: did not connect"), "{d:?}");
-        assert!(matches!(decide_denied(&yes(), &no(), &err("timed out"), "x"), Decision::Skip(_)));
+        assert!(matches!(
+            decide_denied(&yes(), &no(), &err("timed out"), "x"),
+            Decision::Skip(_)
+        ));
     }
 
     #[test]
     fn denial_is_skipped_when_a_probe_could_not_be_evaluated() {
-        let d = decide_denied(&err("guest reachability probe: timed out"), &no(), &yes(), "x");
+        let d = decide_denied(
+            &err("guest reachability probe: timed out"),
+            &no(),
+            &yes(),
+            "x",
+        );
         assert!(matches!(d, Decision::Skip(_)), "{d:?}");
-        assert!(text(&d).contains("control before: could not evaluate: guest reachability probe: timed out"), "{d:?}");
+        assert!(
+            text(&d).contains(
+                "control before: could not evaluate: guest reachability probe: timed out"
+            ),
+            "{d:?}"
+        );
         let d = decide_denied(&yes(), &err("boom"), &yes(), "x");
         assert!(matches!(d, Decision::Skip(_)), "{d:?}");
-        assert!(text(&d).contains("subject: could not evaluate: boom"), "{d:?}");
+        assert!(
+            text(&d).contains("subject: could not evaluate: boom"),
+            "{d:?}"
+        );
     }
 
     /// Every combination of (control before, subject, control after) in {connected, not, Err}.
@@ -495,10 +640,15 @@ mod tests {
                         Decision::Fail(_) => "fail",
                         Decision::Skip(_) => "skip",
                     };
-                    assert_eq!(got, want, "control before {cb}, subject {s}, control after {ca}: {d:?}");
+                    assert_eq!(
+                        got, want,
+                        "control before {cb}, subject {s}, control after {ca}: {d:?}"
+                    );
                     let t = text(&d);
                     assert!(
-                        t.contains("control before: ") && t.contains("subject: ") && t.contains("control after: "),
+                        t.contains("control before: ")
+                            && t.contains("subject: ")
+                            && t.contains("control after: "),
                         "{t}"
                     );
                 }
@@ -511,7 +661,83 @@ mod tests {
         assert!(matches!(decide_allowed(&yes(), "x"), Decision::Pass(_)));
         assert!(matches!(decide_allowed(&no(), "x"), Decision::Fail(_)));
         let d = decide_allowed(&err("e"), "x");
-        assert!(matches!(d, Decision::Skip(_)) && text(&d).contains("subject: could not evaluate: e"), "{d:?}");
+        assert!(
+            matches!(d, Decision::Skip(_)) && text(&d).contains("subject: could not evaluate: e"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn classification_to_decision_path_timeout_is_not_a_denial() {
+        use crate::guest::{ProbeKind, classify_probe};
+
+        let control_before = classify_probe(
+            ProbeKind::Marker,
+            4000,
+            0,
+            "HTTP/1.0 200 OK\r\ncontent-length: 11\r\n\r\nmarker:4000\nnc-exit=0 bytes=51\n",
+            "",
+        );
+        let control_after = control_before.clone();
+        // Subject times out: must be unevaluable, so the whole denial is a Skip.
+        let subject_timeout =
+            classify_probe(ProbeKind::Https, 443, 1, "", "wget: download timed out\n");
+        assert!(
+            subject_timeout.is_err(),
+            "timeout must be unevaluable: {subject_timeout:?}"
+        );
+        let d = decide_denied(
+            &control_before,
+            &subject_timeout,
+            &control_after,
+            "the control host",
+        );
+        assert!(
+            matches!(d, Decision::Skip(_)),
+            "timeout must not become a pass: {d:?}"
+        );
+
+        // A connected subject is still a Fail.
+        let subject_connected = classify_probe(
+            ProbeKind::Https,
+            443,
+            0,
+            "",
+            "  HTTP/1.1 200 OK\n  Content-Length: 5\n",
+        );
+        let d = decide_denied(
+            &control_before,
+            &subject_connected,
+            &control_after,
+            "the control host",
+        );
+        assert!(
+            matches!(d, Decision::Fail(_)),
+            "connected subject must fail: {d:?}"
+        );
+
+        // Explicit refusal remains negative evidence.
+        let subject_refused = classify_probe(
+            ProbeKind::Https,
+            443,
+            1,
+            "",
+            "wget: can't connect to remote host (93.184.216.34): Connection refused\n",
+        );
+        assert_eq!(
+            subject_refused.as_ref().ok().map(|s| s.connected),
+            Some(false)
+        );
+        let d = decide_denied(
+            &control_before,
+            &subject_refused,
+            &control_after,
+            "the control host",
+        );
+        assert!(
+            matches!(d, Decision::Pass(_)),
+            "refusal is negative evidence: {d:?}"
+        );
     }
 
     fn field<T: serde::Serialize>(v: &T) -> serde_json::Value {
@@ -527,7 +753,11 @@ mod tests {
         ];
         let policy: NetworkPolicy = control_policy(&allow).unwrap();
         assert_eq!(policy.default_egress, NetworkAction::Deny);
-        assert_eq!(policy.rules.len(), 4, "DNS rule + one rule per probe, nothing else");
+        assert_eq!(
+            policy.rules.len(),
+            4,
+            "DNS rule + one rule per probe, nothing else"
+        );
 
         let dns = &policy.rules[0];
         assert_eq!(field(&dns.direction), json!("egress"));
@@ -546,12 +776,22 @@ mod tests {
             assert_eq!(field(&rule.direction), json!("egress"), "rule {}", i + 1);
             assert_eq!(&field(&rule.destination), dest, "rule {}", i + 1);
             assert_eq!(field(&rule.protocols), json!(["tcp"]), "rule {}", i + 1);
-            assert_eq!(field(&rule.ports), json!([{"start": port, "end": port}]), "rule {}", i + 1);
+            assert_eq!(
+                field(&rule.ports),
+                json!([{"start": port, "end": port}]),
+                "rule {}",
+                i + 1
+            );
             assert_eq!(rule.action, NetworkAction::Allow, "rule {}", i + 1);
         }
         // The IP literal is a one-address CIDR, not a domain.
         let ip = field(&policy.rules[2].destination);
-        assert!(ip.get("cidr").and_then(|c| c.as_str()).is_some_and(|c| c.starts_with("203.0.113.7")), "{ip}");
+        assert!(
+            ip.get("cidr")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.starts_with("203.0.113.7")),
+            "{ip}"
+        );
 
         let dns_only = control_policy(&[]).unwrap();
         assert_eq!(dns_only.rules.len(), 1, "no probes: DNS only");
@@ -571,8 +811,15 @@ mod tests {
         assert_eq!(field(&rule.ports), json!([]), "no port list: every port");
         assert_eq!(rule.action, NetworkAction::Allow);
         // Mixed with a probe, each entry is one rule, in order.
-        let mixed = policy_allowing(&[Allow::HostAnyPort, Probe::https("a.example.org", "a").into()]).unwrap();
+        let mixed = policy_allowing(&[
+            Allow::HostAnyPort,
+            Probe::https("a.example.org", "a").into(),
+        ])
+        .unwrap();
         assert_eq!(mixed.rules.len(), 3);
-        assert_eq!(field(&mixed.rules[2].destination), json!({"domain": "a.example.org"}));
+        assert_eq!(
+            field(&mixed.rules[2].destination),
+            json!({"domain": "a.example.org"})
+        );
     }
 }
