@@ -63,6 +63,12 @@ impl Probe {
     pub fn raw_tcp(host: impl Into<String>, port: u16, label: impl Into<String>) -> Probe {
         Probe::new(ProbeKind::RawTcp, host, port, label)
     }
+
+    /// A DNS-over-TCP probe: sends a length-prefixed DNS query and requires a valid matching
+    /// DNS response. A TCP handshake alone is insufficient.
+    pub fn dns_tcp(host: impl Into<String>, port: u16, label: impl Into<String>) -> Probe {
+        Probe::new(ProbeKind::DnsTcp, host, port, label)
+    }
 }
 
 /// One entry of a control sandbox's allow list.
@@ -100,7 +106,7 @@ fn describe(r: &Reach) -> String {
     }
 }
 
-fn is_connected(r: &Reach) -> bool {
+pub(crate) fn is_connected(r: &Reach) -> bool {
     matches!(r, Ok(s) if s.connected)
 }
 
@@ -625,7 +631,8 @@ mod tests {
     /// Every combination of (control before, subject, control after) in {connected, not, Err}.
     #[test]
     fn decide_denied_over_every_combination() {
-        let states: [(&str, fn() -> Reach); 3] = [("C", yes), ("N", no), ("E", || err("e"))];
+        type ReachFn = fn() -> Reach;
+        let states: [(&str, ReachFn); 3] = [("C", yes), ("N", no), ("E", || err("e"))];
         for (cb, f_cb) in states {
             for (s, f_s) in states {
                 for (ca, f_ca) in states {
@@ -669,7 +676,12 @@ mod tests {
 
     #[test]
     fn valid_controls_and_ambiguous_subject_skip() {
-        let d = decide_denied(&yes(), &err("unrecognised probe output"), &yes(), "the target");
+        let d = decide_denied(
+            &yes(),
+            &err("unrecognised probe output"),
+            &yes(),
+            "the target",
+        );
         assert!(matches!(d, Decision::Skip(_)), "{d:?}");
     }
 
