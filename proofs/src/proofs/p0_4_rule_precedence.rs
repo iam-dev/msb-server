@@ -18,6 +18,7 @@ const TITLE: &str = "Mandatory rules win; what single-tenant gives up";
 const METADATA_PORT: u16 = 80;
 const ALT_DNS: &str = "1.1.1.1";
 const ALT_DNS_PORT: u16 = 53;
+const REBIND_HOST: &str = "127.0.0.1.nip.io";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dest {
@@ -1138,7 +1139,7 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
         let claim = "a public name that resolves to a private address is not returned to the guest";
         // Control: the same name resolves from the host.
         let host_resolves = host::timed("resolve rebind control", PROBE_LIMIT, async {
-            let addrs = tokio::net::lookup_host(("127.0.0.1.nip.io", 443)).await?;
+            let addrs = tokio::net::lookup_host((REBIND_HOST, 443)).await?;
             let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
             Ok::<_, anyhow::Error>(ips)
         })
@@ -1152,7 +1153,7 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
                 let normal_script = nslookup_script(normal_name);
                 let normal_run =
                     run_nslookup(sb, &normal_script, "rebind normal dns control").await;
-                let rebind_script = nslookup_script("127.0.0.1.nip.io");
+                let rebind_script = nslookup_script(REBIND_HOST);
                 let rebind_run = run_nslookup(sb, &rebind_script, "rebind resolve in guest").await;
                 let outcome = classify_rebind(&host_resolves, &rebind_run, &normal_run);
                 match outcome {
@@ -1425,19 +1426,6 @@ fn is_profile_related_multitenant_error(msg: &str) -> bool {
         || lower.contains("deployment profile")
 }
 
-fn contains_dns_rcode(lower: &str, code: &str) -> bool {
-    if !lower.contains(code) {
-        return false;
-    }
-    match code {
-        // Avoid classifying transport "connection refused" as DNS rcode REFUSED.
-        "refused" => lower
-            .match_indices("refused")
-            .any(|(i, _)| !lower[..i].ends_with("connection ")),
-        _ => true,
-    }
-}
-
 fn parse_nslookup_output(output: &str) -> ParsedNslookup {
     let mut server_ips = Vec::new();
     let mut answer_ips = Vec::new();
@@ -1485,31 +1473,21 @@ fn parse_nslookup_output(output: &str) -> ParsedNslookup {
         {
             timeout = true;
         }
-        // Classify explicit DNS response codes first. BusyBox nslookup uses
-        // "server can't find <name>: <RCODE>" for NXDOMAIN/REFUSED/SERVFAIL/FORMERR/NOTIMP,
-        // so generic "can't find" must not be treated as protective NXDOMAIN evidence.
-        if contains_dns_rcode(&lower, "nxdomain") {
-            nxdomain = true;
-        }
-        if contains_dns_rcode(&lower, "servfail") {
-            servfail = true;
-        }
-        if contains_dns_rcode(&lower, "refused") {
-            refused = true;
-        }
-        if contains_dns_rcode(&lower, "formerr") {
-            formerr = true;
-        }
-        if contains_dns_rcode(&lower, "notimp") {
-            notimp = true;
-        }
-        // Generic unresolved-name messages without an explicit recognized rcode are ambiguous.
-        let has_generic = lower.contains("can't resolve")
-            || lower.contains("server can't find")
+        // BusyBox can report separate A and AAAA failures. Classify each line
+        // independently so one NXDOMAIN cannot hide another lookup error.
+        if let Some(diagnostic) = lower.strip_prefix("** server can't find ") {
+            match diagnostic.rsplit_once(": ") {
+                Some((REBIND_HOST, "nxdomain")) => nxdomain = true,
+                Some((_, "servfail")) => servfail = true,
+                Some((_, "refused")) => refused = true,
+                Some((_, "formerr")) => formerr = true,
+                Some((_, "notimp")) => notimp = true,
+                _ => generic_negative = true,
+            }
+        } else if lower.contains("can't resolve")
             || lower.contains("can't find")
-            || lower.contains("name or service not known");
-        let has_known_rcode = nxdomain || servfail || refused || formerr || notimp;
-        if has_generic && !has_known_rcode {
+            || lower.contains("name or service not known")
+        {
             generic_negative = true;
         }
         if lower.starts_with("server:") {
@@ -2472,6 +2450,30 @@ mod tests_extra {
         };
         let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
         assert!(matches!(out, RebindOutcome::Unevaluable(_)), "{out:?}");
+    }
+
+    #[test]
+    fn rebind_mixed_diagnostics_are_unevaluable_in_either_order() {
+        let nx = "** server can't find 127.0.0.1.nip.io: NXDOMAIN";
+        for other in [
+            "** server can't find 127.0.0.1.nip.io: YXDOMAIN",
+            "nslookup: can't resolve '127.0.0.1.nip.io'",
+            "** server can't find 127.0.0.1.nip.io: REFUSED",
+            "** server can't find unrelated.test: NXDOMAIN",
+        ] {
+            for (first, second) in [(nx, other), (other, nx)] {
+                let guest = NslookupRun {
+                    exit_code: Some(1),
+                    output: format!("{first}\n{second}\n__MSB_RC__=1\n"),
+                    exec_error: None,
+                };
+                let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+                assert!(
+                    matches!(out, RebindOutcome::Unevaluable(_)),
+                    "{first} then {second}: {out:?}"
+                );
+            }
+        }
     }
 
     #[test]
