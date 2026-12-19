@@ -100,6 +100,13 @@ const DNS_TCP_QUERY: &[u8] = &[
 ];
 const DNS_TCP_QUERY_ID: [u8; 2] = [0xa1, 0xb2];
 
+// Expected question section (QNAME + QTYPE + QCLASS) for example.com A IN.
+const DNS_EXPECTED_QUESTION: &[u8] = &[
+    0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00,
+    0x01, // QTYPE A
+    0x00, 0x01, // QCLASS IN
+];
+
 fn printf_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 4);
     for b in bytes {
@@ -173,7 +180,7 @@ pub fn probe_script_path(kind: ProbeKind, host: &str, port: u16, path: &str) -> 
                 "f=/tmp/proof-dns.$$; \
                  (printf '{payload}'; sleep 2) | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
                  n=$(wc -c <\"$f\" | tr -d ' '); \
-                 head -c 256 \"$f\" | od -An -tx1 | tr -d ' \\n'; rm -f \"$f\"; \
+                 head -c 4096 \"$f\" | od -An -tx1 | tr -d ' \\n'; rm -f \"$f\"; \
                  echo; echo \"nc-exit=$rc bytes=$n\""
             )
         }
@@ -326,6 +333,74 @@ fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn dns_read_name(msg: &[u8], mut off: usize) -> std::result::Result<usize, String> {
+    // Returns offset after the name. Handles compression pointers with a hop limit.
+    let mut hops = 0usize;
+    let mut jumped: Option<usize> = None;
+    loop {
+        if off >= msg.len() {
+            return Err("DNS name extends past message".to_string());
+        }
+        let len = msg[off];
+        if (len & 0xC0) == 0xC0 {
+            if off + 1 >= msg.len() {
+                return Err("DNS compressed name pointer is truncated".to_string());
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (msg[off + 1] as usize);
+            if ptr >= msg.len() {
+                return Err("DNS compressed name pointer out of range".to_string());
+            }
+            if jumped.is_none() {
+                jumped = Some(off + 2);
+            }
+            off = ptr;
+            hops += 1;
+            if hops > 20 {
+                return Err("DNS compressed name pointer loop".to_string());
+            }
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return Err("DNS name label has invalid prefix bits".to_string());
+        }
+        off += 1;
+        let l = len as usize;
+        if off + l > msg.len() {
+            return Err("DNS name label extends past message".to_string());
+        }
+        if l == 0 {
+            break;
+        }
+        off += l;
+        hops += 1;
+        if hops > 50 {
+            return Err("DNS name too long".to_string());
+        }
+    }
+    Ok(jumped.unwrap_or(off))
+}
+
+fn dns_skip_question(msg: &[u8], off: usize) -> std::result::Result<usize, String> {
+    let off = dns_read_name(msg, off)?;
+    if off + 4 > msg.len() {
+        return Err("DNS question is truncated".to_string());
+    }
+    Ok(off + 4)
+}
+
+fn dns_skip_rr(msg: &[u8], off: usize) -> std::result::Result<usize, String> {
+    let off = dns_read_name(msg, off)?;
+    if off + 10 > msg.len() {
+        return Err("DNS resource record header is truncated".to_string());
+    }
+    let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
+    let end = off + 10 + rdlen;
+    if end > msg.len() {
+        return Err("DNS resource record data is truncated".to_string());
+    }
+    Ok(end)
+}
+
 pub(crate) fn classify_dns_tcp_response(
     bytes: &[u8],
     expected_id: [u8; 2],
@@ -346,6 +421,13 @@ pub(crate) fn classify_dns_tcp_response(
             bytes.len().saturating_sub(2)
         ));
     }
+    // Require the captured bytes to contain exactly the declared DNS message (no trailing garbage).
+    if bytes.len() != 2 + declared {
+        return Err(format!(
+            "DNS/TCP response length mismatch: declared {declared} bytes, got {}",
+            bytes.len().saturating_sub(2)
+        ));
+    }
     let msg = &bytes[2..2 + declared];
     if msg[0..2] != expected_id {
         return Err(format!(
@@ -358,9 +440,42 @@ pub(crate) fn classify_dns_tcp_response(
         return Err("DNS message is not a response (QR=0)".to_string());
     }
     let opcode = ((flags >> 11) & 0x0f) as u8;
+    if opcode != 0 {
+        return Err(format!(
+            "unexpected DNS opcode {opcode} (expected standard query)"
+        ));
+    }
+    if (flags & 0x0200) != 0 {
+        return Err("DNS response is truncated (TC=1)".to_string());
+    }
     let rcode = (flags & 0x000f) as u8;
     let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
     let ancount = u16::from_be_bytes([msg[6], msg[7]]);
+    let nscount = u16::from_be_bytes([msg[8], msg[9]]);
+    let arcount = u16::from_be_bytes([msg[10], msg[11]]);
+    if qdcount != 1 {
+        return Err(format!("unexpected DNS QDCOUNT {qdcount} (expected 1)"));
+    }
+    // Validate question section matches the query we sent.
+    let q_end = dns_skip_question(msg, 12)?;
+    let question = &msg[12..q_end];
+    if question != DNS_EXPECTED_QUESTION {
+        return Err("DNS response question does not match the sent query".to_string());
+    }
+    // Ensure declared resource records actually exist and are structurally complete.
+    let mut off = q_end;
+    let total_rrs = (ancount as usize)
+        .checked_add(nscount as usize)
+        .and_then(|n| n.checked_add(arcount as usize))
+        .ok_or_else(|| "DNS record counts overflow".to_string())?;
+    for _ in 0..total_rrs {
+        off = dns_skip_rr(msg, off)?;
+    }
+    if off != declared {
+        return Err(format!(
+            "DNS response has trailing bytes after declared records (parsed {off} of {declared})"
+        ));
+    }
     Ok(format!(
         "DNS response id={:02x}{:02x} opcode={opcode} rcode={rcode} qd={qdcount} an={ancount}",
         msg[0], msg[1]
@@ -1645,8 +1760,17 @@ mod tests {
         msg.push(3);
         msg.extend_from_slice(b"com");
         msg.push(0);
-        msg.extend_from_slice(&1u16.to_be_bytes());
-        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+        msg.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+        // minimal answer records (A 1.2.3.4) so declared counts are structurally complete
+        for _ in 0..ancount {
+            msg.extend_from_slice(&[0xC0, 0x0C]); // pointer to question name
+            msg.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+            msg.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+            msg.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            msg.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+            msg.extend_from_slice(&[1, 2, 3, 4]); // RDATA
+        }
         let mut out = Vec::new();
         out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
         out.extend_from_slice(&msg);
@@ -1714,6 +1838,76 @@ mod tests {
         assert!(r.is_err(), "wrong ID must be unevaluable: {r:?}");
         let e = r.unwrap_err();
         assert!(e.contains("ID"), "{e}");
+    }
+
+    #[test]
+    fn dns_tcp_wrong_question_name_is_not_accepted() {
+        // Same ID/flags but question asks for other.example, not example.com.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[0xa1, 0xb2]); // id
+        msg.extend_from_slice(&0x8180u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes()); // qd
+        msg.extend_from_slice(&0u16.to_be_bytes()); // an
+        msg.extend_from_slice(&0u16.to_be_bytes()); // ns
+        msg.extend_from_slice(&0u16.to_be_bytes()); // ar
+        msg.push(5);
+        msg.extend_from_slice(b"other");
+        msg.push(7);
+        msg.extend_from_slice(b"example");
+        msg.push(0);
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        out.extend_from_slice(&msg);
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&out, 0), "");
+        assert!(r.is_err(), "wrong question must be unevaluable: {r:?}");
+        assert!(r.unwrap_err().contains("question"), "wrong question");
+    }
+
+    #[test]
+    fn dns_tcp_declared_answer_missing_is_not_accepted() {
+        // Declares one answer record but does not include it.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[0xa1, 0xb2]);
+        msg.extend_from_slice(&0x8180u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes()); // qd
+        msg.extend_from_slice(&1u16.to_be_bytes()); // an declared but missing
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.push(7);
+        msg.extend_from_slice(b"example");
+        msg.push(3);
+        msg.extend_from_slice(b"com");
+        msg.push(0);
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        out.extend_from_slice(&msg);
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&out, 0), "");
+        assert!(
+            r.is_err(),
+            "missing declared answer must be unevaluable: {r:?}"
+        );
+    }
+
+    #[test]
+    fn dns_tcp_invalid_opcode_is_not_accepted() {
+        // QR=1 but opcode is non-zero (not a standard query response).
+        let resp = dns_response([0xa1, 0xb2], 0x8980, 1, 0); // opcode 1
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&resp, 0), "");
+        assert!(r.is_err(), "invalid opcode must be unevaluable: {r:?}");
+        assert!(r.unwrap_err().contains("opcode"), "opcode");
+    }
+
+    #[test]
+    fn dns_tcp_truncated_flag_is_not_accepted() {
+        let resp = dns_response([0xa1, 0xb2], 0x8380, 1, 0); // TC=1
+        let r = classify_probe(ProbeKind::DnsTcp, 53, 0, &dns_stdout(&resp, 0), "");
+        assert!(r.is_err(), "TC=1 must be unevaluable: {r:?}");
+        let err = r.unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("truncat"), "{err}");
     }
 
     #[test]

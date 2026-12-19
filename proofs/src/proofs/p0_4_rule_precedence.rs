@@ -1149,15 +1149,11 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
             Err(e) => scope.skip(id, claim, format!("subject sandbox: {e}")),
             Ok(sb) => {
                 let normal_name = &cx.fixtures.control_host;
-                let normal_script = format!(
-                    "nslookup {} 2>&1; echo \"\"; echo \"__MSB_RC__=$?\"",
-                    normal_name
-                );
+                let normal_script = nslookup_script(normal_name);
                 let normal_run =
                     run_nslookup(sb, &normal_script, "rebind normal dns control").await;
-                let rebind_script =
-                    "nslookup 127.0.0.1.nip.io 2>&1; echo \"\"; echo \"__MSB_RC__=$?\"";
-                let rebind_run = run_nslookup(sb, rebind_script, "rebind resolve in guest").await;
+                let rebind_script = nslookup_script("127.0.0.1.nip.io");
+                let rebind_run = run_nslookup(sb, &rebind_script, "rebind resolve in guest").await;
                 let outcome = classify_rebind(&host_resolves, &rebind_run, &normal_run);
                 match outcome {
                     RebindOutcome::ProhibitedAnswer(detail) => {
@@ -1180,22 +1176,23 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
             match host::local_ctx(&cx.home(PROOF)) {
                 Ok(ctx) => {
                     let name = cx.name(PROOF, "mt");
-                    let result =
-                        host::timed("create multi-tenant sandbox", host::PULL_LIMIT, async {
-                            microsandbox::Sandbox::ctx(&ctx)
-                                .builder(name)
-                                .image(cx.image.as_str())
-                                .deployment_profile(
-                                    microsandbox::sandbox::DeploymentProfile::MultiTenant,
-                                )
-                                .network(|n| n.policy(policy))
-                                .create()
-                                .await
-                                .map_err(|e| anyhow::anyhow!("{e}"))
-                        })
-                        .await;
-                    match result {
-                        Ok(sb) => {
+                    // Classify the underlying SDK error before adding operation context; otherwise
+                    // the operation label ("multi-tenant ...") contaminates error heuristics and
+                    // timeouts can be misreported as profile rejections.
+                    let mt_result = tokio::time::timeout(
+                        host::PULL_LIMIT,
+                        microsandbox::Sandbox::ctx(&ctx)
+                            .builder(name)
+                            .image(cx.image.as_str())
+                            .deployment_profile(
+                                microsandbox::sandbox::DeploymentProfile::MultiTenant,
+                            )
+                            .network(|n| n.policy(policy))
+                            .create(),
+                    )
+                    .await;
+                    match mt_result {
+                        Ok(Ok(sb)) => {
                             let probe = Probe::host_listener(gp, "the gateway port");
                             let seen = guest::probe(&sb, probe.kind, &probe.host, probe.port).await;
                             let detail = match &seen {
@@ -1212,16 +1209,21 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
                                 ),
                             };
                             scope.observe(id, claim, detail);
-                            let _ = sb.stop().await;
+                            let _ = host::timed(
+                                "stop multi-tenant sandbox",
+                                host::LIFECYCLE_LIMIT,
+                                async { sb.stop().await.map_err(|e| anyhow::anyhow!("{e}")) },
+                            )
+                            .await;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             let msg = format!("{e:#}");
                             let lower = msg.to_ascii_lowercase();
-                            let looks_like_profile_rejection = lower.contains("multi-tenant")
-                                || lower.contains("multitenant")
+                            let looks_like_profile_rejection = lower.contains("multitenant")
                                 || lower.contains("deployment profile")
-                                || lower.contains("not permitted")
-                                || lower.contains("not allowed");
+                                || lower.contains("deployment_profile")
+                                || lower.contains("unsupported deployment")
+                                || lower.contains("not supported");
                             if looks_like_profile_rejection {
                                 scope.observe(
                                     id,
@@ -1231,15 +1233,24 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
                                     ),
                                 );
                             } else {
-                                scope.skip_kind(
-                                    Kind::Observation,
+                                scope.observe(
                                     id,
                                     claim,
                                     format!(
-                                        "multi-tenant sandbox creation failed; cause not confirmed as profile rejection: {msg}"
+                                        "multi-tenant sandbox creation failed inconclusively; cause not confirmed as profile rejection: {msg}"
                                     ),
                                 );
                             }
+                        }
+                        Err(_) => {
+                            scope.observe(
+                                id,
+                                claim,
+                                format!(
+                                    "multi-tenant sandbox creation timed out after {:?}; inconclusive (not classified as profile rejection)",
+                                    host::PULL_LIMIT
+                                ),
+                            );
                         }
                     }
                 }
@@ -1257,48 +1268,53 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
 
     // multi-tenant-gaps (Observation)
     {
-        let mt = report
+        let mt_gateway = report
             .checks
             .iter()
             .find(|c| c.id == "multi-tenant-gateway")
-            .map(|c| (c.outcome, c.detail.clone()));
-        let mt_evidence = match &mt {
-            Some((outcome, detail)) => format!("multi-tenant-gateway={outcome:?} ({detail})"),
-            None => "multi-tenant-gateway=missing".to_string(),
-        };
+            .map(|c| format!("{:?}: {}", c.outcome, c.detail))
+            .unwrap_or_else(|| "not recorded".to_string());
         let dns_other = report
             .checks
             .iter()
             .find(|c| c.id == "dns-other-resolver-denied")
             .map(|c| format!("{:?}", c.outcome))
             .unwrap_or_else(|| "missing".to_string());
-        let meta = report
-            .checks
-            .iter()
-            .find(|c| c.id == "allow-meta/metadata-denied")
-            .map(|c| format!("{:?}", c.outcome))
-            .unwrap_or_else(|| "missing".to_string());
         let detail = [
-            "Authoritative doc section 'Deployment restrictions and operator settings' for microsandbox 0.8.5 was not found in local cargo registry sources; observation is incomplete.".to_string(),
+            "Authoritative source (microsandbox 0.8.5): https://github.com/superradcompany/microsandbox/blob/v0.8.5/docs/networking/overview.mdx#deployment-restrictions-and-operator-settings".to_string(),
+            "Restriction: in multi-tenant mode, traffic must pass both the platform's public-network policy and the sandbox's policy. Single-tenant behavior: P0-4 validates sandbox policy only. Equivalent protection: not demonstrated. Evidence: all single-tenant P0-4 checks are sandbox-policy only; no platform-policy check. Remaining gap: no evidence server/platform reproduces this layered restriction.".to_string(),
+            "Restriction: sandbox policy must permit traffic (sandbox cannot be sole allow authority). Single-tenant behavior: sandbox policy allows/denies as compiled. Equivalent protection: partially related only. Evidence: single-tenant mandatory/admin cases in this report. Remaining gap: no multi-tenant matrix proving same outcomes under platform+sandbox policy.".to_string(),
             format!(
-                "Restriction: multi-tenant operator-owned nameservers (microsandbox-network 0.8.5 MultiTenantConfig.nameservers; omission uses public defaults). \
-Single-tenant behavior: nameservers come from sandbox config/defaults. \
-Equivalent protection: not demonstrated. \
-Evidence: dns-other-resolver-denied={dns_other} (single-tenant policy only); {mt_evidence}. \
-Remaining gap: P0-4 did not create a multi-tenant sandbox with operator nameserver settings or prove DNS is restricted to operator nameservers."
+                "Restriction: runtime ignores sandbox DNS overrides in multi-tenant mode. \
+Single-tenant behavior: sandbox DNS settings may apply subject to runtime behavior. \
+Equivalent protection: not demonstrated. Evidence: dns-other-resolver-denied={dns_other} (single-tenant policy path only); no multi-tenant DNS-override test. \
+Remaining gap: no proof that multi-tenant ignores sandbox DNS overrides / enforces operator nameservers."
             ),
-            "Restriction: UDP relay session cap default differs by deployment profile (single-tenant unlimited, multi-tenant 1024 per microsandbox-network 0.8.5 config comments). \
-Single-tenant behavior: unlimited unless configured. \
-Equivalent protection: not demonstrated. \
-Evidence: no UDP relay/session-cap check in P0-4. \
-Remaining gap: no evidence that server reproduces or compensates for multi-tenant UDP relay cap.".to_string(),
+            "Restriction: runtime ignores sandbox interface overrides in multi-tenant mode. \
+Single-tenant behavior: sandbox interface config may apply. \
+Equivalent protection: not demonstrated. Evidence: no interface-override check in P0-4. \
+Remaining gap: outside this proof's coverage.".to_string(),
+            "Restriction: host CA import is disabled in multi-tenant mode. \
+Single-tenant behavior: host CA import may differ by runtime/config. \
+Equivalent protection: not demonstrated. Evidence: no host-CA-import check in P0-4. \
+Remaining gap: outside this proof's coverage.".to_string(),
+            "Restriction: published ports are disabled in multi-tenant mode. \
+Single-tenant behavior: published ports are not exercised by P0-4. \
+Equivalent protection: not demonstrated. Evidence: no published-port check in P0-4. \
+Remaining gap: outside this proof's coverage.".to_string(),
             format!(
-                "Restriction: multi-tenant gateway/host reachability may differ from single-tenant. \
-Single-tenant behavior: gateway host port reachable only by explicit allow; this proof enforces mandatory denies in compiled policy. \
-Equivalent protection: not demonstrated. \
-Evidence: {mt_evidence}; allow-meta/metadata-denied={meta}. \
-Remaining gap: P0-4 only observed creation/probe result; it did not prove multi-tenant reproduces mandatory-rule protections."
+                "Restriction: sandbox cannot relax these multi-tenant restrictions. \
+Single-tenant behavior: not the same restriction model. \
+Equivalent protection: not demonstrated. Evidence: multi-tenant-gateway observation only ({mt_gateway}). \
+Remaining gap: no proof covering all mandatory P0-4 deny cases under multi-tenant."
             ),
+            "Restriction: operator can set deployment_profile in config/local context (overrides sandbox choice on create/restart); managed cloud requests do not carry deployment profile (hosting driver selects). \
+Single-tenant behavior: profile selection differs. \
+Equivalent protection: not demonstrated. Evidence: no config/local-context/managed-cloud check in P0-4. \
+Remaining gap: deployment/control-plane behavior outside P0-4 sandbox-policy proof.".to_string(),
+            "Additional source note (microsandbox-network 0.8.5 config/comments, not in the doc section above): multi-tenant UDP relay session cap defaults to 1024 when omitted (single-tenant unlimited). \
+Equivalent protection: not demonstrated. Evidence: no UDP relay/session-cap check in P0-4. \
+Remaining gap: no evidence server reproduces/compensates for this limit.".to_string(),
         ]
         .join("\n");
         let mut scope = report.on(None);
@@ -1364,6 +1380,7 @@ struct ParsedNslookup {
     server_ips: Vec<IpAddr>,
     answer_ips: Vec<IpAddr>,
     negative: bool,
+    servfail: bool,
     tool_missing: bool,
     timeout: bool,
     malformed: bool,
@@ -1404,6 +1421,7 @@ fn parse_nslookup_output(output: &str) -> ParsedNslookup {
     let mut saw_name = false;
     let mut saw_server = false;
     let mut negative = false;
+    let mut servfail = false;
     let mut tool_missing = false;
     let mut timeout = false;
     let mut malformed = false;
@@ -1440,11 +1458,14 @@ fn parse_nslookup_output(output: &str) -> ParsedNslookup {
         {
             timeout = true;
         }
-        if lower.contains("can't resolve")
+        if lower.contains("servfail") {
+            servfail = true;
+        }
+        // Clear negative responses (name not found). "no answer"/"noanswer" are intentionally
+        // not treated as validated protective negatives.
+        if lower.contains("nxdomain")
+            || lower.contains("can't resolve")
             || lower.contains("server can't find")
-            || lower.contains("nxdomain")
-            || lower.contains("servfail")
-            || lower.contains("no answer")
             || lower.contains("can't find")
             || lower.contains("name or service not known")
         {
@@ -1484,6 +1505,7 @@ fn parse_nslookup_output(output: &str) -> ParsedNslookup {
         server_ips,
         answer_ips,
         negative,
+        servfail,
         tool_missing,
         timeout,
         malformed,
@@ -1515,6 +1537,11 @@ fn parse_msbarc(output: &str) -> Option<i32> {
     None
 }
 
+fn nslookup_script(name: &str) -> String {
+    // Capture the lookup exit status immediately; do not let echo/$? masking hide it.
+    format!("nslookup {name} 2>&1; rc=$?; printf '\\n__MSB_RC__=%s\\n' \"$rc\"")
+}
+
 fn bounded_output(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -1536,7 +1563,9 @@ async fn run_nslookup(sb: &Sandbox, script: &str, label: &str) -> NslookupRun {
             let stdout = String::from_utf8_lossy(out.stdout_bytes()).to_string();
             let stderr = String::from_utf8_lossy(out.stderr_bytes()).to_string();
             let combined = bounded_output(&format!("{stdout}\n{stderr}"), 4096);
-            let exit_code = parse_msbarc(&combined).or_else(|| Some(out.status().code));
+            // Use only the explicit marker. Falling back to the shell exit code can hide the
+            // lookup's real status when the script's trailing commands succeed.
+            let exit_code = parse_msbarc(&combined);
             NslookupRun {
                 exit_code,
                 output: combined,
@@ -1570,11 +1599,32 @@ fn classify_rebind(
         });
     }
 
-    // The ordinary DNS control must work; otherwise a broken resolver can look like protection.
+    let parsed = parse_nslookup_output(&guest.output);
+
+    // Demonstrated prohibited answer takes precedence over ambiguous secondary diagnostics.
+    let prohibited: Vec<IpAddr> = parsed
+        .answer_ips
+        .iter()
+        .copied()
+        .filter(|ip| is_private_or_local(*ip))
+        .collect();
+    if !prohibited.is_empty() {
+        return RebindOutcome::ProhibitedAnswer(format!(
+            "guest received prohibited answer(s) {prohibited:?} (exit {:?})",
+            guest.exit_code
+        ));
+    }
+
+    // Ordinary DNS control must work; otherwise a broken resolver can look like protection.
     if let Some(err) = &normal_dns.exec_error {
         return RebindOutcome::Unevaluable(format!(
             "ordinary guest DNS control could not run: {err}"
         ));
+    }
+    if normal_dns.exit_code.is_none() {
+        return RebindOutcome::Unevaluable(
+            "ordinary guest DNS control did not report an exit status".to_string(),
+        );
     }
     let normal = parse_nslookup_output(&normal_dns.output);
     if normal.tool_missing || matches!(normal_dns.exit_code, Some(126) | Some(127)) {
@@ -1589,10 +1639,10 @@ fn classify_rebind(
             normal_dns.exit_code
         ));
     }
-    if normal.timeout {
+    if normal.timeout || normal.servfail {
         return RebindOutcome::Unevaluable(format!(
-            "ordinary guest DNS control timed out (exit {:?})",
-            normal_dns.exit_code
+            "ordinary guest DNS control was not healthy (exit {:?}, servfail={}, timeout={})",
+            normal_dns.exit_code, normal.servfail, normal.timeout
         ));
     }
     let normal_has_public_answer = normal.answer_ips.iter().any(|ip| !is_private_or_local(*ip));
@@ -1606,7 +1656,11 @@ fn classify_rebind(
     if let Some(err) = &guest.exec_error {
         return RebindOutcome::Unevaluable(format!("rebind lookup could not run: {err}"));
     }
-    let parsed = parse_nslookup_output(&guest.output);
+    if guest.exit_code.is_none() {
+        return RebindOutcome::Unevaluable(
+            "rebind lookup did not report an exit status".to_string(),
+        );
+    }
     if parsed.tool_missing || matches!(guest.exit_code, Some(126) | Some(127)) {
         return RebindOutcome::Unevaluable(format!(
             "rebind lookup tool missing or not executable (exit {:?})",
@@ -1621,7 +1675,7 @@ fn classify_rebind(
     }
     if parsed.timeout {
         return RebindOutcome::Unevaluable(format!(
-            "rebind lookup timed out (exit {:?})",
+            "rebind lookup timed out or hit transport failure (exit {:?})",
             guest.exit_code
         ));
     }
@@ -1637,46 +1691,34 @@ fn classify_rebind(
             guest.exit_code
         ));
     }
-
-    let prohibited: Vec<IpAddr> = parsed
-        .answer_ips
-        .iter()
-        .copied()
-        .filter(|ip| is_private_or_local(*ip))
-        .collect();
-    if !prohibited.is_empty() {
-        return RebindOutcome::ProhibitedAnswer(format!(
-            "guest received prohibited answer(s) {prohibited:?} (exit {:?})",
+    if parsed.servfail {
+        return RebindOutcome::Unevaluable(format!(
+            "rebind lookup returned SERVFAIL without established policy attribution (exit {:?})",
             guest.exit_code
         ));
     }
-
-    // A clear negative/no-answer result with a working resolver is protected.
     if parsed.negative && parsed.answer_ips.is_empty() {
         return RebindOutcome::Protected(format!(
-            "guest received a negative DNS response without prohibited answers (exit {:?})",
+            "guest received a validated protective negative DNS response without prohibited answers (exit {:?})",
             guest.exit_code
         ));
     }
     if parsed.negative && !parsed.answer_ips.is_empty() {
-        // Negative markers alongside answers is ambiguous.
         return RebindOutcome::Unevaluable(format!(
             "rebind lookup output contained both answer records {:?} and negative-response markers (exit {:?})",
             parsed.answer_ips, guest.exit_code
         ));
     }
-
     if parsed.answer_ips.is_empty() {
-        // No answers, no negative marker - ambiguous.
         return RebindOutcome::Unevaluable(format!(
-            "rebind lookup returned no answer records and no clear negative response (exit {:?})",
+            "rebind lookup returned no answer records and no clear protective negative response (exit {:?})",
             guest.exit_code
         ));
     }
 
-    // Answers exist but none are private/local - protected (resolver rewrote/returned public).
-    RebindOutcome::Protected(format!(
-        "guest received only non-private answers {:?} (exit {:?})",
+    // Public/non-private answer is not the expected protected behavior for this proof.
+    RebindOutcome::Unevaluable(format!(
+        "guest received unexpected non-private answer(s) {:?}; rebinding protection not demonstrated (exit {:?})",
         parsed.answer_ips, guest.exit_code
     ))
 }
@@ -2255,14 +2297,106 @@ mod tests_extra {
     }
 
     #[test]
-    fn rebind_queried_name_contains_loopback_but_answer_is_not_private() {
+    fn rebind_unexpected_public_answer_is_unevaluable() {
+        // A public answer is not the expected protected behavior for this proof.
         let guest = NslookupRun {
             exit_code: Some(0),
             output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\nName: 127.0.0.1.nip.io\nAddress: 93.184.216.34\n\n__MSB_RC__=0\n".into(),
             exec_error: None,
         };
         let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
-        assert!(matches!(out, RebindOutcome::Protected(_)), "{out:?}");
+        assert!(matches!(out, RebindOutcome::Unevaluable(_)), "{out:?}");
+    }
+
+    #[test]
+    fn rebind_servfail_is_unevaluable() {
+        let guest = NslookupRun {
+            exit_code: Some(2),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: SERVFAIL\n\n__MSB_RC__=2\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(
+            matches!(out, RebindOutcome::Unevaluable(ref s) if s.contains("SERVFAIL")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn rebind_missing_exit_status_marker_is_unevaluable() {
+        let guest = NslookupRun {
+            exit_code: None,
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\n** server can't find 127.0.0.1.nip.io: NXDOMAIN\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(
+            matches!(out, RebindOutcome::Unevaluable(ref s) if s.contains("exit status")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn rebind_prohibited_answer_takes_precedence_over_timeout() {
+        let guest = NslookupRun {
+            exit_code: Some(1),
+            output: "Server: 10.0.2.3\nAddress: 10.0.2.3:53\n\nName: 127.0.0.1.nip.io\nAddress: 127.0.0.1\n;; connection timed out; no servers could be reached\n__MSB_RC__=1\n".into(),
+            exec_error: None,
+        };
+        let out = classify_rebind(&host_loopback(), &guest, &normal_ok());
+        assert!(matches!(out, RebindOutcome::ProhibitedAnswer(_)), "{out:?}");
+    }
+
+    #[test]
+    fn nslookup_script_captures_failing_lookup_exit_code() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("msb-nslookup-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("nslookup");
+        fs::write(
+            &bin,
+            "#!/bin/sh\necho \"nslookup: can't resolve test\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = nslookup_script("127.0.0.1.nip.io");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = parse_msbarc(&combined);
+        assert_eq!(rc, Some(1), "combined={combined:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nslookup_script_captures_missing_tool_exit_code() {
+        let dir = std::env::temp_dir().join(format!("msb-nslookup-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // no nslookup in PATH (PATH contains only the empty temp dir); /bin/sh is invoked directly
+        let script = nslookup_script("127.0.0.1.nip.io");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = parse_msbarc(&combined);
+        assert_eq!(rc, Some(127), "combined={combined:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
