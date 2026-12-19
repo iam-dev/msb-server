@@ -668,6 +668,12 @@ mod tests {
     }
 
     #[test]
+    fn valid_controls_and_ambiguous_subject_skip() {
+        let d = decide_denied(&yes(), &err("unrecognised probe output"), &yes(), "the target");
+        assert!(matches!(d, Decision::Skip(_)), "{d:?}");
+    }
+
+    #[test]
     fn classification_to_decision_path_timeout_is_not_a_denial() {
         use crate::guest::{ProbeKind, classify_probe};
 

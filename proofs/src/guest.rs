@@ -188,15 +188,15 @@ fn is_tool_timeout(text: &str) -> bool {
         .any(|p| e.contains(p))
 }
 
-/// What busybox wget and nc print when no byte came back from the peer: refused, reset, closed or
-/// unroutable. Tool-level timeouts are handled separately as unevaluable, not as negative evidence.
+/// What busybox wget and nc print when no byte came back from the peer: explicit, documented
+/// negative outcomes only. Generic connection/tool failures (e.g. "can't connect to remote host"
+/// without a recognized reason, bare "error getting response", permission/resource errors) are not
+/// treated as negative evidence. Tool-level timeouts are handled separately as unevaluable.
 fn no_peer_bytes(stderr: &str) -> bool {
     let e = stderr.to_ascii_lowercase();
     [
-        "can't connect to remote host",
         "connection refused",
         "connection reset",
-        "error getting response",
         "network is unreachable",
         "no route to host",
         "host is unreachable",
@@ -205,11 +205,21 @@ fn no_peer_bytes(stderr: &str) -> bool {
     .any(|p| e.contains(p))
 }
 
+/// Signal-related exit codes (128+signal) mean the command was interrupted; they are not
+/// reachability evidence.
+fn is_signal_exit(code: i32) -> bool {
+    (129..=255).contains(&code)
+}
+
 /// Whether a no-bytes `nc` result is confirmed negative evidence rather than an interrupted or
 /// unknown failure. Only documented outcomes count: a refusal/reset/unreachable message, busybox's
 /// silent exit 1 on a refused connection, and (for `Marker`) the gateway's silent close, which the
-/// always-answering listener distinguishes from a reached peer.
+/// always-answering listener distinguishes from a reached peer. Signal-interrupted commands are
+/// never treated as negative evidence.
 fn nc_without_bytes_is_negative(kind: ProbeKind, tool_code: i32, stderr: &str) -> bool {
+    if is_signal_exit(tool_code) {
+        return false;
+    }
     no_peer_bytes(stderr)
         || (tool_code == 1 && stderr.trim().is_empty())
         || (tool_code == 0 && kind == ProbeKind::Marker)
@@ -374,6 +384,9 @@ pub fn classify_probe(
                 connected: true,
                 evidence: format!("exit {code}; HTTP {status} status line from the peer"),
             }),
+            None if is_signal_exit(code) => {
+                cannot("the probe tool was interrupted; reachability cannot be decided")
+            }
             None if is_tool_timeout(stderr) => {
                 cannot("the probe tool timed out; reachability cannot be decided")
             }
@@ -943,7 +956,6 @@ mod tests {
         // or when the peer actively refused it. These are confirmed negative reachability evidence.
         for err in [
             "wget: error getting response: Connection reset by peer\n",
-            "wget: error getting response\n",
             "wget: can't connect to remote host (10.0.0.1): Connection refused\n",
             "wget: can't connect to remote host (203.0.113.7): Network is unreachable\n",
         ] {
@@ -1179,6 +1191,140 @@ mod tests {
         }
         let r = classify_probe(ProbeKind::Marker, 4000, 0, "\nnc-exit=0 bytes=0\n", "");
         assert_eq!(connected(&r), Some(false), "{r:?}");
+    }
+
+    #[test]
+    fn signal_interrupted_probes_are_not_denials() {
+        // Marker: signal kill + refusal text must not become negative evidence.
+        let r = classify_probe(
+            ProbeKind::Marker,
+            4000,
+            0,
+            "\nnc-exit=137 bytes=0\n",
+            "nc: can't connect to remote host (10.0.0.1): Connection refused\n",
+        );
+        assert!(
+            r.is_err(),
+            "Marker exit 137 with refusal must be unevaluable: {r:?}"
+        );
+
+        // RawTcp: interrupted + reset text must not become negative evidence.
+        let r = classify_probe(
+            ProbeKind::RawTcp,
+            4000,
+            0,
+            "\nnc-exit=130 bytes=0\n",
+            "nc: connection reset by peer\n",
+        );
+        assert!(
+            r.is_err(),
+            "RawTcp exit 130 with reset must be unevaluable: {r:?}"
+        );
+
+        // HTTPS: interrupted without a definitive peer response is unevaluable.
+        let r = classify_probe(ProbeKind::Https, 443, 137, "", "");
+        assert!(
+            r.is_err(),
+            "HTTPS exit 137 without response must be unevaluable: {r:?}"
+        );
+        let r = classify_probe(
+            ProbeKind::Https,
+            443,
+            130,
+            "",
+            "wget: can't connect to remote host (10.0.0.1): Connection refused\n",
+        );
+        assert!(
+            r.is_err(),
+            "HTTPS exit 130 with refusal text must be unevaluable: {r:?}"
+        );
+    }
+
+    #[test]
+    fn generic_connection_errors_are_unevaluable() {
+        // Permission denied is a local/ambient failure, not negative reachability evidence.
+        for kind in [ProbeKind::Marker, ProbeKind::RawTcp] {
+            let r = classify_probe(
+                kind,
+                4000,
+                0,
+                "\nnc-exit=1 bytes=0\n",
+                "nc: can't connect to remote host (10.0.0.1): Permission denied\n",
+            );
+            assert!(
+                r.is_err(),
+                "{kind:?} permission denied must be unevaluable: {r:?}"
+            );
+        }
+        let r = classify_probe(
+            ProbeKind::Https,
+            443,
+            1,
+            "",
+            "wget: can't connect to remote host (10.0.0.1): Permission denied\n",
+        );
+        assert!(
+            r.is_err(),
+            "HTTPS permission denied must be unevaluable: {r:?}"
+        );
+
+        // Resource exhaustion is also not negative reachability evidence.
+        for kind in [ProbeKind::Marker, ProbeKind::RawTcp] {
+            let r = classify_probe(
+                kind,
+                4000,
+                0,
+                "\nnc-exit=1 bytes=0\n",
+                "nc: can't connect to remote host (10.0.0.1): Resource temporarily unavailable\n",
+            );
+            assert!(
+                r.is_err(),
+                "{kind:?} resource exhaustion must be unevaluable: {r:?}"
+            );
+        }
+        let r = classify_probe(
+            ProbeKind::Https,
+            443,
+            1,
+            "",
+            "wget: can't connect to remote host (10.0.0.1): Resource temporarily unavailable\n",
+        );
+        assert!(
+            r.is_err(),
+            "HTTPS resource exhaustion must be unevaluable: {r:?}"
+        );
+
+        // A bare "error getting response" is not a recognized negative outcome.
+        let r = classify_probe(ProbeKind::Https, 443, 1, "", "wget: error getting response\n");
+        assert!(
+            r.is_err(),
+            "bare error getting response must be unevaluable: {r:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_refusal_and_timeout_remain_classified() {
+        // Explicit normal connection refusal -> negative evidence.
+        let r = classify_probe(
+            ProbeKind::Https,
+            443,
+            1,
+            "",
+            "wget: can't connect to remote host (93.184.216.34): Connection refused\n",
+        );
+        assert_eq!(connected(&r), Some(false), "explicit refusal: {r:?}");
+        let r = classify_probe(
+            ProbeKind::Marker,
+            4000,
+            0,
+            "\nnc-exit=1 bytes=0\n",
+            "nc: can't connect to remote host (10.0.0.1): Connection refused\n",
+        );
+        assert_eq!(connected(&r), Some(false), "marker refusal: {r:?}");
+
+        // Explicit timeout -> unevaluable.
+        let r = classify_probe(ProbeKind::Https, 443, 1, "", "wget: download timed out\n");
+        assert!(r.is_err(), "timeout must be unevaluable: {r:?}");
     }
 
     /// Output captured from busybox 1.36.1 running exactly these scripts on a Linux host against a
