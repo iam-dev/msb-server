@@ -26,7 +26,8 @@ pub struct RunSpec {
 }
 
 /// A proof's entry point. Written `|cx| Box::pin(run(cx))` for an `async fn run(&ProofCx)`.
-pub type ProofFn = for<'a> fn(&'a ProofCx) -> Pin<Box<dyn Future<Output = ProofReport> + Send + 'a>>;
+pub type ProofFn =
+    for<'a> fn(&'a ProofCx) -> Pin<Box<dyn Future<Output = ProofReport> + Send + 'a>>;
 
 pub struct ProofDef {
     pub id: &'static str,
@@ -50,15 +51,27 @@ macro_rules! stub {
     ($id:literal) => {
         |cx| {
             Box::pin(async move {
-                let title = registry().into_iter().find(|d| d.id == $id).map(|d| d.title).unwrap_or($id);
+                let title = registry()
+                    .into_iter()
+                    .find(|d| d.id == $id)
+                    .map(|d| d.title)
+                    .unwrap_or($id);
                 ProofReport::new($id, title, &cx.meta)
             })
         }
     };
 }
 
-const LINUX_CONTROLLED: RunSpec = RunSpec { os: "linux", approval: true, fixtures: FixtureNeed::Controlled };
-const LINUX_UNUSED: RunSpec = RunSpec { os: "linux", approval: true, fixtures: FixtureNeed::NotUsed };
+const LINUX_CONTROLLED: RunSpec = RunSpec {
+    os: "linux",
+    approval: true,
+    fixtures: FixtureNeed::Controlled,
+};
+const LINUX_UNUSED: RunSpec = RunSpec {
+    os: "linux",
+    approval: true,
+    fixtures: FixtureNeed::NotUsed,
+};
 
 /// The proof manifest: the single source for what a complete campaign is.
 pub fn registry() -> Vec<ProofDef> {
@@ -70,7 +83,11 @@ pub fn registry() -> Vec<ProofDef> {
             image_family: "alpine",
             runs: &[
                 LINUX_CONTROLLED,
-                RunSpec { os: "macos", approval: false, fixtures: FixtureNeed::AnyDeclared },
+                RunSpec {
+                    os: "macos",
+                    approval: false,
+                    fixtures: FixtureNeed::AnyDeclared,
+                },
             ],
             expected: p0_1_gateway_port::expected,
             run: |cx| Box::pin(p0_1_gateway_port::run(cx)),
@@ -127,7 +144,11 @@ pub fn registry() -> Vec<ProofDef> {
             image_family: "alpine",
             runs: &[
                 LINUX_UNUSED,
-                RunSpec { os: "macos", approval: true, fixtures: FixtureNeed::NotUsed },
+                RunSpec {
+                    os: "macos",
+                    approval: true,
+                    fixtures: FixtureNeed::NotUsed,
+                },
             ],
             expected: no_expected,
             run: stub!("P0-10"),

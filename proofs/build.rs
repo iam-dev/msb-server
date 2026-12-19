@@ -10,12 +10,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn main() {
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let manifest = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    );
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=src");
@@ -32,7 +41,11 @@ fn main() {
     if let Some(git_dir) = git(&manifest, &["rev-parse", "--absolute-git-dir"]) {
         let git_dir = PathBuf::from(git_dir);
         // A path that does not exist would make cargo re-run this script on every build.
-        let mut watch = vec![git_dir.join("HEAD"), git_dir.join("index"), git_dir.join("packed-refs")];
+        let mut watch = vec![
+            git_dir.join("HEAD"),
+            git_dir.join("index"),
+            git_dir.join("packed-refs"),
+        ];
         if let Some(head_ref) = git(&manifest, &["symbolic-ref", "-q", "HEAD"]) {
             watch.push(git_dir.join(head_ref));
         }
@@ -40,6 +53,9 @@ fn main() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
-    println!("cargo:rustc-env=MSB_PROOFS_COMMIT={}", commit.as_deref().unwrap_or("unknown"));
+    println!(
+        "cargo:rustc-env=MSB_PROOFS_COMMIT={}",
+        commit.as_deref().unwrap_or("unknown")
+    );
     println!("cargo:rustc-env=MSB_PROOFS_DIRTY={dirty}");
 }

@@ -19,7 +19,10 @@ use crate::host::{CleanupStatus, FamilyImage, ProofCx};
 use crate::proofs::{FixtureNeed, ProofDef, RunSpec};
 
 #[derive(Parser)]
-#[command(name = "msb-proofs", about = "Technical proofs against microsandbox microVMs")]
+#[command(
+    name = "msb-proofs",
+    about = "Technical proofs against microsandbox microVMs"
+)]
 struct Cli {
     /// Keep sandboxes and stored secrets after the run.
     #[arg(long, global = true)]
@@ -107,7 +110,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::Cleanup => cleanup().await,
         Command::Smoke => smoke(&cli.out).await,
         Command::ProbeSelftest => probe::selftest(&cli.out).await,
-        Command::Receiver { listen, admin_token_file } => receiver(*listen, admin_token_file).await,
+        Command::Receiver {
+            listen,
+            admin_token_file,
+        } => receiver(*listen, admin_token_file).await,
         Command::HostNet { action } => {
             match action {
                 HostNetAction::Up => host_net::host_net_up().await?,
@@ -135,11 +141,17 @@ fn print_preflight() -> i32 {
     println!("runtime_installed: {}", p.runtime_installed);
     println!(
         "msb_runtime_version: {}",
-        p.msb_runtime_version.as_deref().unwrap_or("(none recorded)")
+        p.msb_runtime_version
+            .as_deref()
+            .unwrap_or("(none recorded)")
     );
     println!(
         "msb_path: {}",
-        p.msb_path.as_ref().map(|m| m.display().to_string()).as_deref().unwrap_or("(no runtime resolved)")
+        p.msb_path
+            .as_ref()
+            .map(|m| m.display().to_string())
+            .as_deref()
+            .unwrap_or("(no runtime resolved)")
     );
     for problem in &p.problems {
         println!("problem: {problem}");
@@ -150,11 +162,17 @@ fn print_preflight() -> i32 {
 async fn cleanup() -> Result<i32> {
     match host::cleanup_all().await {
         Ok(cleaned) => {
-            cleaned.removed.iter().for_each(|line| println!("removed {line}"));
+            cleaned
+                .removed
+                .iter()
+                .for_each(|line| println!("removed {line}"));
             if !cleaned.is_complete() {
                 // Foreign entries are left alone on purpose, but the proofs' own state in those
                 // homes (stored secrets included) is still there: that is not a clean host.
-                cleaned.kept.iter().for_each(|line| eprintln!("kept {line}"));
+                cleaned
+                    .kept
+                    .iter()
+                    .for_each(|line| eprintln!("kept {line}"));
                 return Ok(1);
             }
             if cleaned.removed.is_empty() {
@@ -176,7 +194,10 @@ async fn cleanup() -> Result<i32> {
 /// Serve until interrupted. Refuses to start without a usable admin token file.
 async fn receiver(listen: std::net::SocketAddr, token_file: &Path) -> Result<i32> {
     let listener = listener::start_admin_receiver(listen, token_file).await?;
-    println!("receiver listening on http://{}:{} (plain HTTP; put TLS in front)", listener.addr, listener.port);
+    println!(
+        "receiver listening on http://{}:{} (plain HTTP; put TLS in front)",
+        listener.addr, listener.port
+    );
     tokio::signal::ctrl_c().await?;
     listener.stop().await;
     Ok(0)
@@ -207,7 +228,10 @@ fn exit_code(verdicts: &[Verdict]) -> i32 {
     if verdicts.contains(&Verdict::Fail) {
         1
     } else if !verdicts.is_empty()
-        && verdicts.iter().all(|v| matches!(v, Verdict::Pass | Verdict::FallbackVerified)) {
+        && verdicts
+            .iter()
+            .all(|v| matches!(v, Verdict::Pass | Verdict::FallbackVerified))
+    {
         0
     } else {
         3
@@ -216,15 +240,18 @@ fn exit_code(verdicts: &[Verdict]) -> i32 {
 
 /// The run this host does of a proof in this mode, if the manifest has one.
 fn run_spec<'a>(def: &'a ProofDef, os: &str, supplementary: bool) -> Option<&'a RunSpec> {
-    def.runs.iter().find(|r| r.os == os && r.approval != supplementary)
+    def.runs
+        .iter()
+        .find(|r| r.os == os && r.approval != supplementary)
 }
 
 /// Why a run cannot start for lack of fixtures, if it cannot.
 fn fixtures_problem(need: &FixtureNeed, fx: &Fixtures) -> Option<String> {
     match need {
-        FixtureNeed::Controlled if fx.mode != "controlled" => {
-            Some(format!("this run needs controlled fixtures, but the fixtures mode is {:?}", fx.mode))
-        }
+        FixtureNeed::Controlled if fx.mode != "controlled" => Some(format!(
+            "this run needs controlled fixtures, but the fixtures mode is {:?}",
+            fx.mode
+        )),
         FixtureNeed::AnyDeclared if fx.mode == "none" => {
             Some("this run needs declared fixtures, but none are declared".to_string())
         }
@@ -236,7 +263,11 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     let fixtures = fixtures::load(cli.fixtures.as_deref(), cli.public_fixtures)?;
     let os = std::env::consts::OS;
     let registry = proofs::registry();
-    let mode = if cli.supplementary { "supplementary" } else { "approval" };
+    let mode = if cli.supplementary {
+        "supplementary"
+    } else {
+        "approval"
+    };
     let selected: Vec<&ProofDef> = match id {
         Some(id) => {
             let def = registry
@@ -251,7 +282,10 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
             }
             vec![def]
         }
-        None => registry.iter().filter(|d| run_spec(d, os, cli.supplementary).is_some()).collect(),
+        None => registry
+            .iter()
+            .filter(|d| run_spec(d, os, cli.supplementary).is_some())
+            .collect(),
     };
 
     // Preflight first: it pins the runtime every proof context and the run metadata will use.
@@ -262,15 +296,25 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
     };
     let mut cx = host::make_cx(&cli.out, fixtures, cli.keep).await?;
     cx.meta.supplementary = cli.supplementary;
-    println!("run {} ({mode}, {} proofs) -> {}", cx.meta.run_id, selected.len(), cx.out_dir.display());
+    println!(
+        "run {} ({mode}, {} proofs) -> {}",
+        cx.meta.run_id,
+        selected.len(),
+        cx.out_dir.display()
+    );
 
     let blocked = (!pre.problems.is_empty()).then(|| pre.problems.join("; "));
     // Fixtures are validated from this host once, and only when a runnable proof needs them.
     let needs_fixtures = blocked.is_none()
         && selected.iter().any(|d| {
-            run_spec(d, os, cli.supplementary).is_some_and(|r| !matches!(r.fixtures, FixtureNeed::NotUsed))
+            run_spec(d, os, cli.supplementary)
+                .is_some_and(|r| !matches!(r.fixtures, FixtureNeed::NotUsed))
         });
-    let fixture_problems = if needs_fixtures { fixtures::validate(&cx.fixtures).await } else { Vec::new() };
+    let fixture_problems = if needs_fixtures {
+        fixtures::validate(&cx.fixtures).await
+    } else {
+        Vec::new()
+    };
     let mut prepared: HashMap<&str, std::result::Result<FamilyImage, String>> = HashMap::new();
     let mut verdicts = Vec::new();
     let mut write_errors = Vec::new();
@@ -278,14 +322,24 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
 
     for def in selected {
         let spec = run_spec(def, os, cli.supplementary).expect("selected proofs have a run here");
-        let mut why = blocked.clone().or_else(|| fixtures_problem(&spec.fixtures, &cx.fixtures));
-        if why.is_none() && !matches!(spec.fixtures, FixtureNeed::NotUsed) && !fixture_problems.is_empty() {
-            why = Some(format!("the fixtures are not usable from this host: {}", fixture_problems.join("; ")));
+        let mut why = blocked
+            .clone()
+            .or_else(|| fixtures_problem(&spec.fixtures, &cx.fixtures));
+        if why.is_none()
+            && !matches!(spec.fixtures, FixtureNeed::NotUsed)
+            && !fixture_problems.is_empty()
+        {
+            why = Some(format!(
+                "the fixtures are not usable from this host: {}",
+                fixture_problems.join("; ")
+            ));
         }
         let mut proof_cx: Option<ProofCx> = None;
         if why.is_none() {
             if !prepared.contains_key(def.image_family) {
-                let outcome = host::prepare_family(&cx, def.image_family).await.map_err(|e| format!("{e:#}"));
+                let outcome = host::prepare_family(&cx, def.image_family)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
                 prepared.insert(def.image_family, outcome);
             }
             match &prepared[def.image_family] {
@@ -315,7 +369,10 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
         match host::write_report(&cx, &report) {
             Ok(path) => println!("{} {verdict} -> {}", def.id, path.display()),
             Err(e) => {
-                eprintln!("{} {verdict}: the report could not be written: {e:#}", def.id);
+                eprintln!(
+                    "{} {verdict}: the report could not be written: {e:#}",
+                    def.id
+                );
                 write_errors.push(format!("{}: {e:#}", def.id));
             }
         }
@@ -327,7 +384,11 @@ async fn run_selected(cli: &Cli, id: Option<&String>) -> Result<i32> {
         verdicts.push(verdict);
     }
     if !write_errors.is_empty() {
-        eprintln!("{} report(s) could not be written: {}", write_errors.len(), write_errors.join("; "));
+        eprintln!(
+            "{} report(s) could not be written: {}",
+            write_errors.len(),
+            write_errors.join("; ")
+        );
     }
     if !cleanup_errors.is_empty() {
         eprintln!(
@@ -369,7 +430,11 @@ async fn smoke(out_base: &Path) -> Result<i32> {
     .await?;
     let (code, stdout, stderr) = guest::sh(&sb, "echo ok").await?;
     if code != 0 || stdout.trim() != "ok" {
-        bail!("`echo ok` gave exit {code}, stdout {:?}, stderr {:?}", stdout.trim(), stderr.trim());
+        bail!(
+            "`echo ok` gave exit {code}, stdout {:?}, stderr {:?}",
+            stdout.trim(),
+            stderr.trim()
+        );
     }
     let missing = guest::verify_tools(&sb).await?;
     println!("sandbox {name} in {}", home.display());
@@ -410,7 +475,8 @@ mod tests {
         let cli = Cli::try_parse_from(["msb-proofs", "all"]).unwrap();
         assert_eq!(cli.out, PathBuf::from("proofs/out"));
         assert!(cli.out.is_relative());
-        let cli = Cli::try_parse_from(["msb-proofs", "run", "P0-1", "--out", "/srv/reports"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["msb-proofs", "run", "P0-1", "--out", "/srv/reports"]).unwrap();
         assert_eq!(cli.out, PathBuf::from("/srv/reports"));
         let cli = Cli::try_parse_from(["msb-proofs", "--out", "x", "probe-selftest"]).unwrap();
         assert_eq!(cli.out, PathBuf::from("x"));
@@ -420,7 +486,10 @@ mod tests {
     fn a_report_that_could_not_be_written_makes_the_run_exit_non_zero() {
         use Verdict::*;
         assert_eq!(finish(&[Pass, Pass], &[], &[]), 0);
-        assert_eq!(finish(&[Pass, Pass], &["P0-2: disk full".to_string()], &[]), 2);
+        assert_eq!(
+            finish(&[Pass, Pass], &["P0-2: disk full".to_string()], &[]),
+            2
+        );
         assert_eq!(finish(&[Fail], &["x".to_string()], &[]), 2);
         assert_eq!(finish(&[Inconclusive], &[], &[]), 3);
     }
@@ -440,7 +509,12 @@ mod tests {
     #[test]
     fn manifest_has_the_ten_proofs() {
         let ids: Vec<_> = proofs::registry().iter().map(|d| d.id).collect();
-        assert_eq!(ids, ["P0-1", "P0-2", "P0-3", "P0-4", "P0-5", "P0-6", "P0-10", "P1-7", "P1-8", "P2-9"]);
+        assert_eq!(
+            ids,
+            [
+                "P0-1", "P0-2", "P0-3", "P0-4", "P0-5", "P0-6", "P0-10", "P1-7", "P1-8", "P2-9"
+            ]
+        );
         assert_eq!(proofs::registry().iter().filter(|d| d.mandatory).count(), 7);
     }
 }

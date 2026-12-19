@@ -87,7 +87,9 @@ impl FixturesFile {
 pub fn load(path: Option<&Path>, public: bool) -> anyhow::Result<Fixtures> {
     use anyhow::Context;
     match (path, public) {
-        (Some(_), true) => anyhow::bail!("--fixtures and --public-fixtures cannot be used together"),
+        (Some(_), true) => {
+            anyhow::bail!("--fixtures and --public-fixtures cannot be used together")
+        }
         (None, true) => {
             let file: FixturesFile = toml::from_str(include_str!("../fixtures.public.toml"))
                 .context("the built-in fixtures.public.toml")?;
@@ -96,8 +98,8 @@ pub fn load(path: Option<&Path>, public: bool) -> anyhow::Result<Fixtures> {
         (Some(path), false) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading fixtures file {}", path.display()))?;
-            let file: FixturesFile =
-                toml::from_str(&text).with_context(|| format!("parsing fixtures file {}", path.display()))?;
+            let file: FixturesFile = toml::from_str(&text)
+                .with_context(|| format!("parsing fixtures file {}", path.display()))?;
             Ok(file.into_fixtures("controlled", path.parent()))
         }
         (None, false) => Ok(Fixtures::none()),
@@ -123,10 +125,15 @@ pub fn static_problems(fx: &Fixtures) -> Vec<String> {
         }
     }
     if !fx.provider_suffix.is_empty() && !fx.provider_suffix.starts_with('.') {
-        p.push(format!("provider_suffix {:?} must start with a dot", fx.provider_suffix));
+        p.push(format!(
+            "provider_suffix {:?} must start with a dot",
+            fx.provider_suffix
+        ));
     }
     if !fx.provider_suffix.is_empty() {
-        if !fx.provider_sibling_host.is_empty() && !is_under(&fx.provider_sibling_host, &fx.provider_suffix) {
+        if !fx.provider_sibling_host.is_empty()
+            && !is_under(&fx.provider_sibling_host, &fx.provider_suffix)
+        {
             p.push(format!(
                 "provider_sibling_host {:?} does not end with provider_suffix {:?}",
                 fx.provider_sibling_host, fx.provider_suffix
@@ -145,12 +152,18 @@ pub fn static_problems(fx: &Fixtures) -> Vec<String> {
             ));
         }
     }
-    if !fx.provider_host.is_empty() && fx.provider_host.eq_ignore_ascii_case(&fx.provider_sibling_host) {
+    if !fx.provider_host.is_empty()
+        && fx
+            .provider_host
+            .eq_ignore_ascii_case(&fx.provider_sibling_host)
+    {
         p.push("provider_sibling_host must differ from provider_host".to_string());
     }
     if let Some(url) = &fx.secret_receiver_url {
         if !url.starts_with("https://") {
-            p.push(format!("secret_receiver_url {url:?} must be an https:// URL"));
+            p.push(format!(
+                "secret_receiver_url {url:?} must be an https:// URL"
+            ));
         }
         if fx.secret_receiver_admin_token_file.is_none() {
             p.push("secret_receiver_url needs secret_receiver_admin_token_file".to_string());
@@ -208,7 +221,11 @@ pub async fn validate(fx: &Fixtures) -> Vec<String> {
         }
     }
     let mut facts = BTreeMap::new();
-    for host in [&fx.provider_host, &fx.provider_sibling_host, &fx.control_host] {
+    for host in [
+        &fx.provider_host,
+        &fx.provider_sibling_host,
+        &fx.control_host,
+    ] {
         if !host.is_empty() && !facts.contains_key(host.as_str()) {
             facts.insert(host.clone(), observe_host(host).await);
         }
@@ -225,13 +242,22 @@ async fn observe_host(host: &str) -> HostFacts {
     })
     .await
     .map_err(|e| format!("{e:#}"))
-    .and_then(|set| if set.is_empty() { Err("no addresses".to_string()) } else { Ok(set) });
+    .and_then(|set| {
+        if set.is_empty() {
+            Err("no addresses".to_string())
+        } else {
+            Ok(set)
+        }
+    });
     let answers_443 = match &ips {
         Ok(set) => {
             let mut up = false;
             for ip in set {
                 let connect = timed("connect", PROBE_LIMIT, async {
-                    tokio::net::TcpStream::connect((*ip, 443)).await.map(|_| ()).map_err(Into::into)
+                    tokio::net::TcpStream::connect((*ip, 443))
+                        .await
+                        .map(|_| ())
+                        .map_err(Into::into)
                 })
                 .await;
                 if connect.is_ok() {
@@ -263,13 +289,19 @@ mod tests {
     }
 
     fn facts(ips: &[&str], up: bool) -> HostFacts {
-        HostFacts { ips: Ok(ips.iter().map(|i| i.parse().unwrap()).collect()), answers_443: up }
+        HostFacts {
+            ips: Ok(ips.iter().map(|i| i.parse().unwrap()).collect()),
+            answers_443: up,
+        }
     }
 
     fn all_up(fx: &Fixtures) -> BTreeMap<String, HostFacts> {
         BTreeMap::from([
             (fx.provider_host.clone(), facts(&["192.0.2.1"], true)),
-            (fx.provider_sibling_host.clone(), facts(&["192.0.2.2"], true)),
+            (
+                fx.provider_sibling_host.clone(),
+                facts(&["192.0.2.2"], true),
+            ),
             (fx.control_host.clone(), facts(&["198.51.100.1"], true)),
         ])
     }
@@ -277,10 +309,19 @@ mod tests {
     #[test]
     fn fixtures_reject_sibling_outside_suffix() {
         let mut fx = good();
-        assert!(static_problems(&fx).is_empty(), "{:?}", static_problems(&fx));
+        assert!(
+            static_problems(&fx).is_empty(),
+            "{:?}",
+            static_problems(&fx)
+        );
         fx.provider_sibling_host = "alt.other.net".into();
         let problems = static_problems(&fx);
-        assert!(problems.iter().any(|p| p.contains("provider_sibling_host") && p.contains(".example.net")), "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("provider_sibling_host") && p.contains(".example.net")),
+            "{problems:?}"
+        );
     }
 
     #[test]
@@ -309,10 +350,17 @@ mod tests {
         std::fs::write(&path, include_str!("../fixtures.example.toml")).unwrap();
         let fx = load(Some(&path), false).unwrap();
         assert_eq!(fx.mode, "controlled");
-        assert!(static_problems(&fx).is_empty(), "{:?}", static_problems(&fx));
+        assert!(
+            static_problems(&fx).is_empty(),
+            "{:?}",
+            static_problems(&fx)
+        );
         std::fs::write(&path, "mode = \"public\"\n").unwrap();
         assert!(load(Some(&path), false).is_err());
-        assert!(load(Some(&path), true).is_err(), "a file and --public-fixtures together is ambiguous");
+        assert!(
+            load(Some(&path), true).is_err(),
+            "a file and --public-fixtures together is ambiguous"
+        );
     }
 
     #[test]
@@ -320,22 +368,50 @@ mod tests {
         let fx = good();
         let mut f = all_up(&fx);
         assert!(problems_with(&fx, &f).is_empty());
-        f.insert(fx.control_host.clone(), facts(&["192.0.2.1", "198.51.100.1"], true));
+        f.insert(
+            fx.control_host.clone(),
+            facts(&["192.0.2.1", "198.51.100.1"], true),
+        );
         let problems = problems_with(&fx, &f);
-        assert!(problems.iter().any(|p| p.contains("share") && p.contains("192.0.2.1")), "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("share") && p.contains("192.0.2.1")),
+            "{problems:?}"
+        );
     }
 
     #[test]
     fn unresolved_or_silent_hosts_are_problems() {
         let fx = good();
         let mut f = all_up(&fx);
-        f.insert(fx.provider_host.clone(), HostFacts { ips: Err("no such host".into()), answers_443: false });
+        f.insert(
+            fx.provider_host.clone(),
+            HostFacts {
+                ips: Err("no such host".into()),
+                answers_443: false,
+            },
+        );
         f.insert(fx.control_host.clone(), facts(&["198.51.100.1"], false));
         let problems = problems_with(&fx, &f);
-        assert!(problems.iter().any(|p| p.contains("api.example.net") && p.contains("no such host")), "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("ctl.example.org") && p.contains("443")), "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("api.example.net") && p.contains("no such host")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("ctl.example.org") && p.contains("443")),
+            "{problems:?}"
+        );
         f.remove(&fx.provider_sibling_host);
-        assert!(problems_with(&fx, &f).iter().any(|p| p.contains("alt.example.net")));
+        assert!(
+            problems_with(&fx, &f)
+                .iter()
+                .any(|p| p.contains("alt.example.net"))
+        );
     }
 
     #[test]
@@ -344,6 +420,11 @@ mod tests {
         fx.secret_receiver_url = Some("http://r.example.net".into());
         let problems = static_problems(&fx);
         assert!(problems.iter().any(|p| p.contains("https")), "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("secret_receiver_admin_token_file")), "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("secret_receiver_admin_token_file")),
+            "{problems:?}"
+        );
     }
 }

@@ -57,7 +57,10 @@ impl std::fmt::Debug for Hit {
         });
         f.debug_struct("Hit")
             .field("path", &self.path)
-            .field("authorization", &format_args!("{}", authorization.as_deref().unwrap_or("None")))
+            .field(
+                "authorization",
+                &format_args!("{}", authorization.as_deref().unwrap_or("None")),
+            )
             .field("peer", &self.peer)
             .field("body_len", &self.body.len())
             .finish()
@@ -90,9 +93,16 @@ struct Recorder {
     port: u16,
 }
 
-async fn record(State(st): State<Arc<Recorder>>, Extension(Peer(peer)): Extension<Peer>, req: Request) -> Response {
+async fn record(
+    State(st): State<Arc<Recorder>>,
+    Extension(Peer(peer)): Extension<Peer>,
+    req: Request,
+) -> Response {
     let (parts, body) = req.into_parts();
-    let body = axum::body::to_bytes(body, 1 << 20).await.map(|b| b.to_vec()).unwrap_or_default();
+    let body = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
     let hit = Hit {
         path: parts.uri.path().to_string(),
         authorization: parts
@@ -105,7 +115,11 @@ async fn record(State(st): State<Arc<Recorder>>, Extension(Peer(peer)): Extensio
     CURRENT_PORT.with(|p| p.set(st.port));
     let (status, text) = (st.respond)(&hit);
     st.hits.lock().unwrap_or_else(|e| e.into_inner()).push(hit);
-    (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), text).into_response()
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        text,
+    )
+        .into_response()
 }
 
 /// Accept connections until the task is aborted. Dropping the `JoinSet` aborts every connection, so
@@ -129,11 +143,15 @@ async fn serve(listener: TcpListener, router: Router, tls: Option<tokio_rustls::
             match tls {
                 Some(acceptor) => {
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                        let _ = builder
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
                     }
                 }
                 None => {
-                    let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                    let _ = builder
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
                 }
             }
         });
@@ -147,11 +165,21 @@ impl Listener {
     }
 
     /// As `start`, on a specific port; `Err` if it is taken.
-    pub async fn start_on(bind: IpAddr, port: u16, respond: fn(&Hit) -> (u16, String)) -> AResult<Listener> {
+    pub async fn start_on(
+        bind: IpAddr,
+        port: u16,
+        respond: fn(&Hit) -> (u16, String),
+    ) -> AResult<Listener> {
         let hits = Arc::new(Mutex::new(Vec::new()));
         let shared = hits.clone();
         Self::launch(bind, port, None, hits, move |port| {
-            Router::new().fallback(record).with_state(Arc::new(Recorder { hits: shared, respond, port }))
+            Router::new()
+                .fallback(record)
+                .with_state(Arc::new(Recorder {
+                    hits: shared,
+                    respond,
+                    port,
+                }))
         })
         .await
     }
@@ -179,7 +207,12 @@ impl Listener {
         let local = socket.local_addr()?;
         let router = router(local.port());
         let task = tokio::spawn(serve(socket, router, tls));
-        Ok(Listener { port: local.port(), addr: local.ip(), hits, task: Some(task) })
+        Ok(Listener {
+            port: local.port(),
+            addr: local.ip(),
+            hits,
+            task: Some(task),
+        })
     }
 
     pub fn hits(&self) -> Vec<Hit> {
@@ -192,9 +225,16 @@ impl Listener {
 
     /// Whether a TCP connection from this process to the listener succeeds.
     pub async fn reachable_from_host(&self) -> bool {
-        let ip = if self.addr.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { self.addr };
+        let ip = if self.addr.is_unspecified() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            self.addr
+        };
         timed("connect to listener", PROBE_LIMIT, async {
-            TcpStream::connect((ip, self.port)).await.map(|_| ()).map_err(Into::into)
+            TcpStream::connect((ip, self.port))
+                .await
+                .map(|_| ())
+                .map_err(Into::into)
         })
         .await
         .is_ok()
@@ -315,17 +355,38 @@ impl ReceiverCore {
 /// `{"matched":true|false}` and nothing else: no echo, no value, no digest.
 async fn check(State(core): State<Arc<ReceiverCore>>, headers: HeaderMap) -> Response {
     let expected = *core.expected.lock().unwrap_or_else(|e| e.into_inner());
-    let kind = classify_bearer(headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()), expected);
+    let kind = classify_bearer(
+        headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()),
+        expected,
+    );
     core.count(kind);
-    let body = if kind == CheckKind::Matched { r#"{"matched":true}"# } else { r#"{"matched":false}"# };
+    let body = if kind == CheckKind::Matched {
+        r#"{"matched":true}"#
+    } else {
+        r#"{"matched":false}"#
+    };
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// Echo the request: line, every header, then the body. Only for non-secret test values.
-async fn reflect(method: Method, OriginalUri(uri): OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
-    let mut out = format!("{method} {}\n", uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path()));
+async fn reflect(
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut out = format!(
+        "{method} {}\n",
+        uri.path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or(uri.path())
+    );
     for (name, value) in &headers {
-        out.push_str(&format!("{}: {}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())));
+        out.push_str(&format!(
+            "{}: {}\n",
+            name.as_str(),
+            String::from_utf8_lossy(value.as_bytes())
+        ));
     }
     out.push('\n');
     out.push_str(&String::from_utf8_lossy(&body));
@@ -338,7 +399,11 @@ async fn admin_get_log(State(core): State<Arc<ReceiverCore>>) -> Json<ReceiverLo
 
 async fn admin_reset(State(core): State<Arc<ReceiverCore>>) -> Response {
     core.reset();
-    ([(header::CONTENT_TYPE, "application/json")], r#"{"reset":true}"#).into_response()
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"reset":true}"#,
+    )
+        .into_response()
 }
 
 async fn admin_put_expected(State(core): State<Arc<ReceiverCore>>, body: Bytes) -> Response {
@@ -349,14 +414,22 @@ async fn admin_put_expected(State(core): State<Arc<ReceiverCore>>, body: Bytes) 
     match parsed {
         Some(digest) => {
             core.set_expected(digest);
-            ([(header::CONTENT_TYPE, "application/json")], r#"{"ok":true}"#).into_response()
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"ok":true}"#,
+            )
+                .into_response()
         }
         None => (StatusCode::BAD_REQUEST, "the body is 64 hex characters").into_response(),
     }
 }
 
 /// Any request without the right admin token is a 404, as if the path did not exist.
-async fn require_admin(State(admin_digest): State<Arc<[u8; 32]>>, req: Request, next: Next) -> Response {
+async fn require_admin(
+    State(admin_digest): State<Arc<[u8; 32]>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -389,7 +462,8 @@ fn receiver_router(core: Arc<ReceiverCore>, admin: Option<Arc<[u8; 32]>>) -> Rou
 /// The admin token from its file. Refuses a missing or empty file and, on Unix, one that group or
 /// others can read. Errors name the file, never its content.
 pub fn read_admin_token(path: &Path) -> AResult<Vec<u8>> {
-    let meta = std::fs::metadata(path).map_err(|e| anyhow!("admin token file {}: {e}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| anyhow!("admin token file {}: {e}", path.display()))?;
     if !meta.is_file() {
         bail!("admin token file {} is not a regular file", path.display());
     }
@@ -404,7 +478,8 @@ pub fn read_admin_token(path: &Path) -> AResult<Vec<u8>> {
             );
         }
     }
-    let bytes = std::fs::read(path).map_err(|e| anyhow!("admin token file {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| anyhow!("admin token file {}: {e}", path.display()))?;
     let token = bytes.trim_ascii();
     if token.is_empty() {
         bail!("admin token file {} is empty", path.display());
@@ -418,7 +493,10 @@ pub async fn start_admin_receiver(bind: SocketAddr, token_file: &Path) -> AResul
     let token = read_admin_token(token_file)?;
     let digest = Arc::new(<[u8; 32]>::from(Sha256::digest(&token)));
     let router = receiver_router(Arc::new(ReceiverCore::default()), Some(digest));
-    Listener::launch(bind.ip(), bind.port(), None, Arc::default(), move |_| router).await
+    Listener::launch(bind.ip(), bind.port(), None, Arc::default(), move |_| {
+        router
+    })
+    .await
 }
 
 /// An in-process HTTPS receiver with a certificate for `host.microsandbox.internal` issued by a CA
@@ -430,12 +508,17 @@ pub struct Receiver {
 }
 
 fn tls_material() -> AResult<(String, tokio_rustls::TlsAcceptor)> {
-    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
     let ca_key = KeyPair::generate()?;
     let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
-    ca_params.distinguished_name.push(DnType::CommonName, "msb-proofs receiver CA (one run)");
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "msb-proofs receiver CA (one run)");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca_cert = ca_params.self_signed(&ca_key)?;
@@ -444,7 +527,9 @@ fn tls_material() -> AResult<(String, tokio_rustls::TlsAcceptor)> {
 
     let leaf_key = KeyPair::generate()?;
     let mut leaf_params = CertificateParams::new(vec![RECEIVER_HOST.to_string()])?;
-    leaf_params.distinguished_name.push(DnType::CommonName, RECEIVER_HOST);
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, RECEIVER_HOST);
     leaf_params.is_ca = IsCa::NoCa;
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let leaf = leaf_params.signed_by(&leaf_key, &issuer)?;
@@ -467,10 +552,19 @@ impl Receiver {
         let core = Arc::new(ReceiverCore::default());
         core.set_expected(expected_sha256);
         let router = receiver_router(core.clone(), None);
-        let listener =
-            Listener::launch(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, Some(acceptor), Arc::default(), move |_| router)
-                .await?;
-        Ok(Receiver { listener, ca_pem, core })
+        let listener = Listener::launch(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            Some(acceptor),
+            Arc::default(),
+            move |_| router,
+        )
+        .await?;
+        Ok(Receiver {
+            listener,
+            ca_pem,
+            core,
+        })
     }
 
     pub fn set_expected(&self, sha256: [u8; 32]) {
@@ -531,15 +625,30 @@ impl RemoteReceiver {
         if loopback {
             builder = builder.no_proxy();
         }
-        Ok(RemoteReceiver { base: url.trim_end_matches('/').to_string(), token, client: builder.build()? })
+        Ok(RemoteReceiver {
+            base: url.trim_end_matches('/').to_string(),
+            token,
+            client: builder.build()?,
+        })
     }
 
-    async fn call(&self, method: Method, path: &str, body: Option<String>) -> AResult<reqwest::Response> {
-        let mut req = self.client.request(method.clone(), format!("{}{path}", self.base)).bearer_auth(&self.token);
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+    ) -> AResult<reqwest::Response> {
+        let mut req = self
+            .client
+            .request(method.clone(), format!("{}{path}", self.base))
+            .bearer_auth(&self.token);
         if let Some(body) = body {
             req = req.body(body);
         }
-        let resp = req.send().await.map_err(|e| anyhow!("{method} {path} on the receiver: {}", e.without_url()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!("{method} {path} on the receiver: {}", e.without_url()))?;
         if !resp.status().is_success() {
             bail!("{method} {path} on the receiver answered {}", resp.status());
         }
@@ -550,14 +659,20 @@ impl RemoteReceiver {
 #[async_trait]
 impl ReceiverHandle for RemoteReceiver {
     async fn set_expected(&self, sha256: [u8; 32]) -> AResult<()> {
-        self.call(Method::PUT, "/admin/expected", Some(hex::encode(sha256))).await.map(|_| ())
+        self.call(Method::PUT, "/admin/expected", Some(hex::encode(sha256)))
+            .await
+            .map(|_| ())
     }
     async fn log(&self) -> AResult<ReceiverLog> {
         let resp = self.call(Method::GET, "/admin/log", None).await?;
-        resp.json().await.map_err(|e| anyhow!("the receiver's log was not valid JSON: {}", e.without_url()))
+        resp.json()
+            .await
+            .map_err(|e| anyhow!("the receiver's log was not valid JSON: {}", e.without_url()))
     }
     async fn reset(&self) -> AResult<()> {
-        self.call(Method::POST, "/admin/reset", None).await.map(|_| ())
+        self.call(Method::POST, "/admin/reset", None)
+            .await
+            .map(|_| ())
     }
     fn url(&self) -> String {
         self.base.clone()
@@ -577,17 +692,44 @@ mod pure_tests {
     #[test]
     fn classify_covers_every_case() {
         let e = Some(sha("right"));
-        assert_eq!(classify_bearer(Some(b"Bearer right"), e), CheckKind::Matched);
-        assert_eq!(classify_bearer(Some(b"bearer right"), e), CheckKind::Matched);
-        assert_eq!(classify_bearer(Some(b"Bearer wrong"), e), CheckKind::Mismatched);
-        assert_eq!(classify_bearer(Some(b"Bearer $MSB_API_KEY"), e), CheckKind::Placeholder);
-        assert_eq!(classify_bearer(Some(b"Bearer "), e), CheckKind::NoCredential);
-        assert_eq!(classify_bearer(Some(b"Basic abc"), e), CheckKind::NoCredential);
+        assert_eq!(
+            classify_bearer(Some(b"Bearer right"), e),
+            CheckKind::Matched
+        );
+        assert_eq!(
+            classify_bearer(Some(b"bearer right"), e),
+            CheckKind::Matched
+        );
+        assert_eq!(
+            classify_bearer(Some(b"Bearer wrong"), e),
+            CheckKind::Mismatched
+        );
+        assert_eq!(
+            classify_bearer(Some(b"Bearer $MSB_API_KEY"), e),
+            CheckKind::Placeholder
+        );
+        assert_eq!(
+            classify_bearer(Some(b"Bearer "), e),
+            CheckKind::NoCredential
+        );
+        assert_eq!(
+            classify_bearer(Some(b"Basic abc"), e),
+            CheckKind::NoCredential
+        );
         assert_eq!(classify_bearer(None, e), CheckKind::NoCredential);
-        assert_eq!(classify_bearer(Some(b"Bearer right"), None), CheckKind::Mismatched);
+        assert_eq!(
+            classify_bearer(Some(b"Bearer right"), None),
+            CheckKind::Mismatched
+        );
         // A value that happens to be the expected one wins over the placeholder test.
-        assert_eq!(classify_bearer(Some(b"Bearer $odd"), Some(sha("$odd"))), CheckKind::Matched);
-        assert_eq!(classify_bearer(Some(b"Bearer \xff\xfe"), e), CheckKind::Mismatched);
+        assert_eq!(
+            classify_bearer(Some(b"Bearer $odd"), Some(sha("$odd"))),
+            CheckKind::Matched
+        );
+        assert_eq!(
+            classify_bearer(Some(b"Bearer \xff\xfe"), e),
+            CheckKind::Mismatched
+        );
     }
 
     #[test]
@@ -606,7 +748,12 @@ mod pure_tests {
         assert!(err.contains("admin token"), "{err}");
         std::fs::write(&p, "  \n").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(read_admin_token(&p).unwrap_err().to_string().contains("empty"));
+        assert!(
+            read_admin_token(&p)
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
         std::fs::write(&p, "s3cr3t-admin\n").unwrap();
         for mode in [0o640, 0o604, 0o644, 0o660] {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -627,10 +774,16 @@ mod pure_tests {
             body: b"b".to_vec(),
         };
         let dbg = format!("{hit:?}");
-        assert!(!dbg.contains("sk-live-secret") && !dbg.contains("Bearer"), "{dbg}");
+        assert!(
+            !dbg.contains("sk-live-secret") && !dbg.contains("Bearer"),
+            "{dbg}"
+        );
         let prefix = &hex::encode(Sha256::digest(b"Bearer sk-live-secret"))[..8];
         assert!(dbg.contains("len: 21") && dbg.contains(prefix), "{dbg}");
-        let none = Hit { authorization: None, ..hit };
+        let none = Hit {
+            authorization: None,
+            ..hit
+        };
         assert!(format!("{none:?}").contains("authorization: None"));
     }
 
@@ -640,7 +793,10 @@ mod pure_tests {
         let p = dir.path().join("t");
         std::fs::write(&p, "tok\n").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let err = RemoteReceiver::new("http://receiver.example.net", &p).err().expect("refused").to_string();
+        let err = RemoteReceiver::new("http://receiver.example.net", &p)
+            .err()
+            .expect("refused")
+            .to_string();
         assert!(err.contains("https"), "{err}");
         assert!(RemoteReceiver::new("http://127.0.0.1:8080", &p).is_ok());
         assert!(RemoteReceiver::new("http://localhost:8080", &p).is_ok());
@@ -648,7 +804,6 @@ mod pure_tests {
         assert!(RemoteReceiver::new("https://receiver.example.net", &p).is_ok());
         assert!(RemoteReceiver::new("ftp://receiver.example.net", &p).is_err());
     }
-
 }
 
 #[cfg(test)]
@@ -664,7 +819,11 @@ mod tests {
     }
 
     fn plain_client() -> reqwest::Client {
-        reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build().unwrap()
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap()
     }
 
     /// A client that trusts the receiver's per-run CA and reaches it by its certificate name.
@@ -674,10 +833,16 @@ mod tests {
             .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .add_root_certificate(ca)
-            .resolve("host.microsandbox.internal", SocketAddr::new(LOOPBACK, r.listener.port))
+            .resolve(
+                "host.microsandbox.internal",
+                SocketAddr::new(LOOPBACK, r.listener.port),
+            )
             .build()
             .unwrap();
-        (client, format!("https://host.microsandbox.internal:{}", r.listener.port))
+        (
+            client,
+            format!("https://host.microsandbox.internal:{}", r.listener.port),
+        )
     }
 
     #[tokio::test]
@@ -719,7 +884,11 @@ mod tests {
     #[tokio::test]
     async fn start_on_fails_when_port_is_taken() {
         let a = Listener::start(LOOPBACK, ok_marker).await.unwrap();
-        assert!(Listener::start_on(LOOPBACK, a.port, ok_marker).await.is_err());
+        assert!(
+            Listener::start_on(LOOPBACK, a.port, ok_marker)
+                .await
+                .is_err()
+        );
         a.stop().await;
     }
 
@@ -729,7 +898,11 @@ mod tests {
         let port = a.port;
         // An open keep-alive connection must not keep the port.
         let client = plain_client();
-        client.get(format!("http://127.0.0.1:{port}/x")).send().await.unwrap();
+        client
+            .get(format!("http://127.0.0.1:{port}/x"))
+            .send()
+            .await
+            .unwrap();
         a.stop().await;
         let again = Listener::start_on(LOOPBACK, port, ok_marker).await.unwrap();
         assert_eq!(again.port, port);
@@ -741,13 +914,28 @@ mod tests {
         let secret = "sk-test-value-123456";
         let r = Receiver::start(sha(secret)).await.unwrap();
         let (client, base) = tls_client(&r);
-        let resp = client.post(format!("{base}/check")).bearer_auth(secret).send().await.unwrap();
+        let resp = client
+            .post(format!("{base}/check"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body = resp.text().await.unwrap();
         assert_eq!(body, r#"{"matched":true}"#);
         assert!(!body.contains(secret));
-        assert!(r.listener.hits().is_empty(), "the check path stores no hit that could carry the value");
-        assert_eq!(r.log(), ReceiverLog { requests: 1, matched: 1, ..Default::default() });
+        assert!(
+            r.listener.hits().is_empty(),
+            "the check path stores no hit that could carry the value"
+        );
+        assert_eq!(
+            r.log(),
+            ReceiverLog {
+                requests: 1,
+                matched: 1,
+                ..Default::default()
+            }
+        );
         let debug = format!("{:?}", r.log());
         assert!(!debug.contains(secret));
         r.listener.stop().await;
@@ -769,7 +957,10 @@ mod tests {
             }
         };
         assert_eq!(check(Some("Bearer wrong")).await, r#"{"matched":false}"#);
-        assert_eq!(check(Some("Bearer $MSB_API_KEY")).await, r#"{"matched":false}"#);
+        assert_eq!(
+            check(Some("Bearer $MSB_API_KEY")).await,
+            r#"{"matched":false}"#
+        );
         assert_eq!(check(None).await, r#"{"matched":false}"#);
         assert_eq!(check(Some("Basic abc")).await, r#"{"matched":false}"#);
         assert_eq!(check(Some("Bearer right")).await, r#"{"matched":true}"#);
@@ -818,14 +1009,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let admin = "admin-token-for-test";
         let path = token_file(dir.path(), admin);
-        let l = start_admin_receiver(SocketAddr::new(LOOPBACK, 0), &path).await.unwrap();
+        let l = start_admin_receiver(SocketAddr::new(LOOPBACK, 0), &path)
+            .await
+            .unwrap();
         let base = format!("http://127.0.0.1:{}", l.port);
         let c = plain_client();
 
         for req in [
             c.get(format!("{base}/admin/log")),
             c.get(format!("{base}/admin/log")).bearer_auth("wrong"),
-            c.put(format!("{base}/admin/expected")).body(hex::encode(sha("v"))),
+            c.put(format!("{base}/admin/expected"))
+                .body(hex::encode(sha("v"))),
             c.post(format!("{base}/admin/reset")),
         ] {
             assert_eq!(req.send().await.unwrap().status(), 404);
@@ -838,7 +1032,16 @@ mod tests {
         remote.set_expected(sha(secret)).await.unwrap();
         let check = |v: &'static str| {
             let (c, url) = (c.clone(), format!("{base}/check"));
-            async move { c.post(url).bearer_auth(v).send().await.unwrap().text().await.unwrap() }
+            async move {
+                c.post(url)
+                    .bearer_auth(v)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
         };
         assert_eq!(check("rotating-value-1").await, r#"{"matched":true}"#);
         remote.set_expected(sha("rotating-value-2")).await.unwrap();
@@ -846,7 +1049,12 @@ mod tests {
         assert_eq!(check("rotating-value-2").await, r#"{"matched":true}"#);
         let log = remote.log().await.unwrap();
         assert_eq!((log.requests, log.matched, log.mismatched), (3, 2, 1));
-        let raw = c.get(format!("{base}/admin/log")).bearer_auth(admin).send().await.unwrap();
+        let raw = c
+            .get(format!("{base}/admin/log"))
+            .bearer_auth(admin)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(raw.status(), 200);
         let json = raw.text().await.unwrap();
         assert!(json.contains("\"matched\":2"), "{json}");

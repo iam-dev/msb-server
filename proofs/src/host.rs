@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use microsandbox::sandbox::DeploymentProfile;
 use microsandbox::setup::{InstallOptions, resolve_runtime, resolve_runtime_version};
-use microsandbox::{Image, LocalContext, SecretStoreMode, SecretStoreSource, SecretStoreStatus, Volume};
+use microsandbox::{
+    Image, LocalContext, SecretStoreMode, SecretStoreSource, SecretStoreStatus, Volume,
+};
 
 use crate::fixtures::Fixtures;
 use crate::guest;
@@ -66,7 +68,11 @@ pub struct Preflight {
 /// Inspect this host: KVM or Apple Silicon, and the microsandbox runtime. Reads only; creates,
 /// starts and downloads nothing.
 pub fn preflight() -> Preflight {
-    let mut p = preflight_with(Path::new("/dev/kvm"), std::env::consts::OS, std::env::consts::ARCH);
+    let mut p = preflight_with(
+        Path::new("/dev/kvm"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
     match pinned_runtime() {
         Ok(runtime) => {
             p.runtime_installed = true;
@@ -81,7 +87,9 @@ pub fn preflight() -> Preflight {
             }
             p.msb_runtime_version = runtime.version.clone();
         }
-        Err(why) => p.problems.push(format!("microsandbox runtime not usable: {why}")),
+        Err(why) => p
+            .problems
+            .push(format!("microsandbox runtime not usable: {why}")),
     }
     // `preflight_with` judges the host alone; a VM also needs the runtime.
     p.can_run_vms = p.can_run_vms && p.runtime_installed;
@@ -96,7 +104,12 @@ pub fn preflight_with(kvm_path: &Path, os: &str, arch: &str) -> Preflight {
         "linux" => {
             if !kvm_path.exists() {
                 problems.push("no /dev/kvm: this host cannot run microVMs".to_string());
-            } else if std::fs::OpenOptions::new().read(true).write(true).open(kvm_path).is_err() {
+            } else if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(kvm_path)
+                .is_err()
+            {
                 problems.push(format!(
                     "{} exists but this user cannot open it read-write (is the user in the kvm group?)",
                     kvm_path.display()
@@ -137,7 +150,9 @@ impl PinnedRuntime {
         format!(
             "{} (version {})",
             self.msb_path.display(),
-            self.version.as_deref().unwrap_or("not recorded by the runtime")
+            self.version
+                .as_deref()
+                .unwrap_or("not recorded by the runtime")
         )
     }
 }
@@ -183,7 +198,10 @@ fn runtime_mismatch(pinned: &PinnedRuntime, msb: &Path, libkrunfw: &Path) -> Opt
 
 /// The `microsandbox` crate version compiled in.
 fn sdk_version() -> microsandbox::setup::Version {
-    InstallOptions::default().version.parse().expect("the SDK's own version is semver")
+    InstallOptions::default()
+        .version
+        .parse()
+        .expect("the SDK's own version is semver")
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -193,7 +211,9 @@ fn sdk_version() -> microsandbox::setup::Version {
 /// Where the proofs keep their microsandbox homes: `$XDG_STATE_HOME/msb-proofs`, else
 /// `~/.local/state/msb-proofs`.
 pub fn proof_homes_root() -> PathBuf {
-    let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let xdg = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
     let base = xdg.unwrap_or_else(|| {
         std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".local/state"))
@@ -212,9 +232,13 @@ fn parse_proof_name(name: &str) -> Option<(&str, &str)> {
         && !number.is_empty()
         && number.bytes().all(|b| b.is_ascii_digit())
         && run.len() == 8
-        && run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && run
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && !role.is_empty()
-        && role.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        && role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     ok.then_some((run, role))
 }
 
@@ -252,7 +276,10 @@ impl ProofCx {
             self.meta.run_id,
             role.to_ascii_lowercase()
         );
-        assert!(is_proof_name(&name), "{name:?} is not a proof name: the role must be [a-z0-9-]+");
+        assert!(
+            is_proof_name(&name),
+            "{name:?} is not a proof name: the role must be [a-z0-9-]+"
+        );
         name
     }
 
@@ -293,10 +320,13 @@ pub fn local_ctx(home: &Path) -> Result<LocalContext> {
             ("run", cfg.run_dir()),
         ],
     )?;
-    let status = ctx.secret_store_status().map_err(|e| anyhow!("the secret store cannot be resolved: {e}"))?;
+    let status = ctx
+        .secret_store_status()
+        .map_err(|e| anyhow!("the secret store cannot be resolved: {e}"))?;
     check_isolation(&status, cfg.deployment_profile, home)?;
     if let Some(Ok(pinned)) = PINNED_RUNTIME.get() {
-        let runtime = resolve_runtime(cfg).map_err(|e| anyhow!("the proof context has no runtime: {e}"))?;
+        let runtime =
+            resolve_runtime(cfg).map_err(|e| anyhow!("the proof context has no runtime: {e}"))?;
         if let Some(why) = runtime_mismatch(pinned, &runtime.msb_path, &runtime.libkrunfw_path) {
             bail!("{why}: the operator's config or managed policy overrides it");
         }
@@ -308,17 +338,29 @@ pub fn local_ctx(home: &Path) -> Result<LocalContext> {
 /// `managed.json` and `MSB_SECRET_STORE` outrank the builder, and a managed deployment profile
 /// outranks it too. Stored proof secrets must go to the file store inside the home (never the
 /// operator's OS keyring), and sandboxes must be single-tenant.
-pub fn check_isolation(store: &SecretStoreStatus, profile: Option<DeploymentProfile>, home: &Path) -> Result<()> {
+pub fn check_isolation(
+    store: &SecretStoreStatus,
+    profile: Option<DeploymentProfile>,
+    home: &Path,
+) -> Result<()> {
     if store.mode != SecretStoreMode::File {
         let by = match store.source {
             SecretStoreSource::Env => "the MSB_SECRET_STORE environment variable".to_string(),
             SecretStoreSource::ManagedConfig => format!(
                 "the operator's managed policy{}",
-                store.source_path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default()
+                store
+                    .source_path
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default()
             ),
             SecretStoreSource::UserConfig => format!(
                 "the operator's config{}",
-                store.source_path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default()
+                store
+                    .source_path
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default()
             ),
             SecretStoreSource::Default => "the built-in default".to_string(),
         };
@@ -341,7 +383,6 @@ pub fn check_isolation(store: &SecretStoreStatus, profile: Option<DeploymentProf
         None => bail!("no deployment profile is in effect; the proofs need single-tenant"),
     }
 }
-
 
 /// Resolve `p` for comparison: absolute, `.`/`..` removed lexically, and the deepest existing
 /// ancestor canonicalised (so symlinks in it are followed).
@@ -369,7 +410,10 @@ fn resolve_for_compare(p: &Path) -> PathBuf {
         if let Ok(real) = base.canonicalize() {
             return tail.iter().rev().fold(real, |acc, part| acc.join(part));
         }
-        match (base.file_name().map(|n| n.to_owned()), base.parent().map(Path::to_path_buf)) {
+        match (
+            base.file_name().map(|n| n.to_owned()),
+            base.parent().map(Path::to_path_buf),
+        ) {
             (Some(name), Some(parent)) => {
                 tail.push(name);
                 base = parent;
@@ -410,8 +454,13 @@ fn family_tag(family: &str) -> Result<(&'static str, &'static str)> {
 /// stdout of a command, trimmed; `None` if it cannot run or exits non-zero.
 async fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let run = tokio::process::Command::new(program).args(args).output();
-    let out = tokio::time::timeout(Duration::from_secs(10), run).await.ok()?.ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let out = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .ok()?
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// The commit this binary was built from (embedded by `build.rs`), `-dirty` when the tree had
@@ -444,14 +493,20 @@ fn reserve_run_id(homes_root: &Path, run_id: &str, out_dir: &Path) -> Result<boo
     let dir = homes_root.join(RUN_ID_RESERVATIONS);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(run_id);
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
         Ok(mut f) => {
             // For whoever finds a stale reservation; nothing reads it back.
             let _ = writeln!(f, "pid={}\nout={}", std::process::id(), out_dir.display());
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("reserving run id {run_id} at {}", path.display())),
+        Err(e) => {
+            Err(e).with_context(|| format!("reserving run id {run_id} at {}", path.display()))
+        }
     }
 }
 
@@ -460,7 +515,9 @@ fn release_run_id_in(homes_root: &Path, run_id: &str) -> Result<()> {
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("releasing run id {run_id} at {}", path.display())),
+        Err(e) => {
+            Err(e).with_context(|| format!("releasing run id {run_id} at {}", path.display()))
+        }
     }
 }
 
@@ -497,7 +554,11 @@ fn release_unused_run_ids(root: &Path) -> Result<()> {
 fn run_ids_with_homes(root: &Path) -> Result<Vec<String>> {
     Ok(proof_homes_in(root)?
         .iter()
-        .filter_map(|h| h.file_name().and_then(|n| n.to_str()).and_then(parse_proof_name))
+        .filter_map(|h| {
+            h.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_proof_name)
+        })
         .map(|(run, _)| run.to_string())
         .collect())
 }
@@ -511,10 +572,16 @@ fn run_ids_with_homes(root: &Path) -> Result<Vec<String>> {
 /// carries it (this run's cleanup would remove that run's sandboxes), and the directory is created
 /// exclusively, so a run can never write into, or over, another run's evidence.
 fn new_run_dir(out_dir: &Path, homes_root: &Path) -> Result<(String, PathBuf)> {
-    new_run_dir_with(out_dir, homes_root, || format!("{:08x}", rand::random::<u32>()))
+    new_run_dir_with(out_dir, homes_root, || {
+        format!("{:08x}", rand::random::<u32>())
+    })
 }
 
-fn new_run_dir_with(out_dir: &Path, homes_root: &Path, mut next_id: impl FnMut() -> String) -> Result<(String, PathBuf)> {
+fn new_run_dir_with(
+    out_dir: &Path,
+    homes_root: &Path,
+    mut next_id: impl FnMut() -> String,
+) -> Result<(String, PathBuf)> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     for _ in 0..RUN_ID_ATTEMPTS {
         let run_id = next_id();
@@ -564,9 +631,13 @@ pub async fn make_cx(out_dir: &Path, fixtures: Fixtures, keep: bool) -> Result<P
         Some(other) => other.to_string(),
         None => std::env::consts::ARCH.to_string(),
     };
-    let kernel = command_output("uname", &["-sr"]).await.unwrap_or_else(|| "unknown".to_string());
+    let kernel = command_output("uname", &["-sr"])
+        .await
+        .unwrap_or_else(|| "unknown".to_string());
     let msb_runtime_version = match pinned_runtime() {
-        Ok(PinnedRuntime { version: Some(v), .. }) => v.clone(),
+        Ok(PinnedRuntime {
+            version: Some(v), ..
+        }) => v.clone(),
         Ok(_) => "unknown (the installed runtime records no version)".to_string(),
         Err(_) => "not installed".to_string(),
     };
@@ -588,7 +659,13 @@ pub async fn make_cx(out_dir: &Path, fixtures: Fixtures, keep: bool) -> Result<P
         fixtures_mode: fixtures.mode.clone(),
         supplementary: false,
     };
-    Ok(ProofCx { meta, image: format!("{repo}:{tag}"), out_dir: run_dir, fixtures, keep })
+    Ok(ProofCx {
+        meta,
+        image: format!("{repo}:{tag}"),
+        out_dir: run_dir,
+        fixtures,
+        keep,
+    })
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -615,16 +692,28 @@ pub async fn prepare_family(cx: &ProofCx, family: &str) -> Result<FamilyImage> {
     match cleanup {
         Err(e) => bail!("the throwaway sandbox could not be removed: {e:#}"),
         Ok(cleaned) if !cleaned.kept.is_empty() => {
-            bail!("the throwaway sandbox's home could not be removed: {}", cleaned.kept.join("; "))
+            bail!(
+                "the throwaway sandbox's home could not be removed: {}",
+                cleaned.kept.join("; ")
+            )
         }
         Ok(_) => {}
     }
-    Ok(FamilyImage { reference: format!("{repo}@{digest}"), digest })
+    Ok(FamilyImage {
+        reference: format!("{repo}@{digest}"),
+        digest,
+    })
 }
 
 async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> {
     let ctx = local_ctx(home)?;
-    let name = cx.name("P0-0", &format!("tools-{}", &tag_ref.replace([':', '.'], "-").replace('_', "-")));
+    let name = cx.name(
+        "P0-0",
+        &format!(
+            "tools-{}",
+            &tag_ref.replace([':', '.'], "-").replace('_', "-")
+        ),
+    );
     let sb = timed("image pull and sandbox create", PULL_LIMIT, async {
         microsandbox::Sandbox::ctx(&ctx)
             .builder(name.clone())
@@ -642,9 +731,15 @@ async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> 
         .map(str::to_string)
         .ok_or_else(|| anyhow!("the pulled image {tag_ref} has no manifest digest"))?;
     let missing = guest::verify_tools(&sb).await?;
-    let _ = timed("stop sandbox", LIFECYCLE_LIMIT, async { sb.stop().await.map_err(|e| anyhow!("{e}")) }).await;
+    let _ = timed("stop sandbox", LIFECYCLE_LIMIT, async {
+        sb.stop().await.map_err(|e| anyhow!("{e}"))
+    })
+    .await;
     if !missing.is_empty() {
-        bail!("image {tag_ref} lacks what the guest helpers need: {}", missing.join("; "));
+        bail!(
+            "image {tag_ref} lacks what the guest helpers need: {}",
+            missing.join("; ")
+        );
     }
     Ok(digest)
 }
@@ -687,7 +782,11 @@ fn inventory_entry(e: &Expected, why: &str) -> Check {
         path: e.path.map(str::to_string),
         kind: e.kind,
         claim: "not evaluated".to_string(),
-        outcome: if e.kind == Kind::Observation { Outcome::Recorded } else { Outcome::Skipped },
+        outcome: if e.kind == Kind::Observation {
+            Outcome::Recorded
+        } else {
+            Outcome::Skipped
+        },
         detail: why.to_string(),
     }
 }
@@ -696,7 +795,10 @@ fn inventory_entry(e: &Expected, why: &str) -> Check {
 /// already there is evidence, and writing over it is an error.
 pub fn write_report(cx: &ProofCx, report: &ProofReport) -> Result<PathBuf> {
     use std::io::Write;
-    let path = cx.out_dir.join(format!("{}-{}-{}.json", report.proof, cx.meta.os, cx.meta.arch));
+    let path = cx.out_dir.join(format!(
+        "{}-{}-{}.json",
+        report.proof, cx.meta.os, cx.meta.arch
+    ));
     let json = serde_json::to_string_pretty(report)?;
     std::fs::OpenOptions::new()
         .write(true)
@@ -795,15 +897,24 @@ async fn run_proof_with(def: &ProofDef, cx: &ProofCx, deadline: Duration, root: 
                 "the proof task was cancelled".to_string()
             };
             let mut report = inventory_report(def, cx, &why);
-            report.on(None).skip("panicked", "the proof ran to completion", why);
+            report
+                .on(None)
+                .skip("panicked", "the proof ran to completion", why);
             report
         }
         Err(_) => {
             task.abort();
             let _ = task.await;
-            let why = format!("proof exceeded overall deadline of {} s", deadline.as_secs_f32());
+            let why = format!(
+                "proof exceeded overall deadline of {} s",
+                deadline.as_secs_f32()
+            );
             let mut report = inventory_report(def, cx, &why);
-            report.on(None).skip("deadline", "the proof finished within its overall deadline", why);
+            report.on(None).skip(
+                "deadline",
+                "the proof finished within its overall deadline",
+                why,
+            );
             report
         }
     };
@@ -860,16 +971,21 @@ fn proof_homes_in(root: &Path) -> Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("listing the proof root {}", root.display())),
+        Err(e) => {
+            return Err(e).with_context(|| format!("listing the proof root {}", root.display()));
+        }
     };
     let mut homes = Vec::new();
     for entry in entries {
-        let entry = entry.with_context(|| format!("reading an entry of the proof root {}", root.display()))?;
+        let entry = entry
+            .with_context(|| format!("reading an entry of the proof root {}", root.display()))?;
         if !entry.file_name().to_str().is_some_and(is_proof_name) {
             continue;
         }
         let path = entry.path();
-        let meta = path.symlink_metadata().with_context(|| format!("inspecting {}", path.display()))?;
+        let meta = path
+            .symlink_metadata()
+            .with_context(|| format!("inspecting {}", path.display()))?;
         if meta.is_dir() {
             homes.push(path);
         }
@@ -938,7 +1054,10 @@ async fn cleanup_homes(homes: Vec<PathBuf>) -> Result<Cleaned> {
 /// that way is returned in `Cleaned::kept`, never in `removed`: the stored secrets and files of
 /// the run are still inside it.
 async fn cleanup_home(home: &Path) -> Result<Cleaned> {
-    let name = home.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name = home
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     if !is_proof_name(name) {
         bail!("{} is not a proof home", home.display());
     }
@@ -972,9 +1091,15 @@ async fn cleanup_home(home: &Path) -> Result<Cleaned> {
                 continue;
             }
             // A stopped sandbox cannot be killed; that error is expected and does not matter.
-            let _ = timed("kill sandbox", LIFECYCLE_LIMIT, async { sb.kill().await.map_err(|e| anyhow!("{e}")) }).await;
+            let _ = timed("kill sandbox", LIFECYCLE_LIMIT, async {
+                sb.kill().await.map_err(|e| anyhow!("{e}"))
+            })
+            .await;
             let gone = timed("remove sandbox", LIFECYCLE_LIMIT, async {
-                microsandbox::Sandbox::ctx(&ctx).remove(&sb_name).await.map_err(|e| anyhow!("{e}"))
+                microsandbox::Sandbox::ctx(&ctx)
+                    .remove(&sb_name)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))
             })
             .await;
             match gone {
@@ -999,7 +1124,10 @@ async fn cleanup_home(home: &Path) -> Result<Cleaned> {
             continue;
         }
         let gone = timed("remove volume", LIFECYCLE_LIMIT, async {
-            Volume::ctx(&ctx).remove(&v_name).await.map_err(|e| anyhow!("{e}"))
+            Volume::ctx(&ctx)
+                .remove(&v_name)
+                .await
+                .map_err(|e| anyhow!("{e}"))
         })
         .await;
         match gone {
@@ -1018,10 +1146,15 @@ async fn cleanup_home(home: &Path) -> Result<Cleaned> {
 /// The last step of `cleanup_home`, once the proof's own sandboxes and volumes are gone: remove
 /// the home, or keep it (and say so in `kept`) when foreign entries live in it.
 fn finish_home(home: &Path, removed: Vec<String>, foreign: &[String]) -> Result<Cleaned> {
-    let mut cleaned = Cleaned { removed, kept: Vec::new() };
+    let mut cleaned = Cleaned {
+        removed,
+        kept: Vec::new(),
+    };
     match kept_home_line(foreign) {
         // Stored secrets (file store) and run files live inside the home.
-        None => std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?,
+        None => {
+            std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?
+        }
         Some(line) => cleaned.kept.push(format!("{}: {line}", home.display())),
     }
     Ok(cleaned)
@@ -1100,14 +1233,24 @@ mod tests {
     #[test]
     fn preflight_reports_missing_kvm() {
         let p = preflight_with(Path::new("/nonexistent/kvm"), "linux", "x86_64");
-        assert!(p.problems.contains(&"no /dev/kvm: this host cannot run microVMs".to_string()), "{:?}", p.problems);
+        assert!(
+            p.problems
+                .contains(&"no /dev/kvm: this host cannot run microVMs".to_string()),
+            "{:?}",
+            p.problems
+        );
         assert!(!p.can_run_vms);
     }
 
     #[test]
     fn preflight_macos_intel_is_a_problem() {
         let p = preflight_with(Path::new("/nonexistent"), "macos", "x86_64");
-        assert!(p.problems.contains(&"macOS needs Apple Silicon".to_string()), "{:?}", p.problems);
+        assert!(
+            p.problems
+                .contains(&"macOS needs Apple Silicon".to_string()),
+            "{:?}",
+            p.problems
+        );
         assert!(!p.can_run_vms);
     }
 
@@ -1138,7 +1281,10 @@ mod tests {
         .await
         .unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("slow thing") && text.contains("timed out"), "{text}");
+        assert!(
+            text.contains("slow thing") && text.contains("timed out"),
+            "{text}"
+        );
     }
 
     fn panicking_proof() -> ProofDef {
@@ -1158,7 +1304,11 @@ mod tests {
         let run = run_proof(&panicking_proof(), &test_cx()).await;
         assert_eq!(run.cleanup, CleanupStatus::Kept);
         let report = run.report;
-        let check = report.checks.iter().find(|c| c.id == "panicked").expect("a panicked check");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == "panicked")
+            .expect("a panicked check");
         assert_eq!(check.outcome, Outcome::Skipped);
         assert_eq!(check.kind, Kind::Required);
         assert_eq!(check.path, None);
@@ -1174,7 +1324,8 @@ mod tests {
         mk("proof-mine");
         std::fs::write(root.path().join("proof-p0-2-1a2b3c4d-home"), b"a file").unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.path().join("proof-p0-3-1a2b3c4d-home")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("proof-p0-3-1a2b3c4d-home"))
+            .unwrap();
         let homes = proof_homes_in(root.path()).unwrap();
         assert_eq!(homes, vec![root.path().join("proof-p0-1-1a2b3c4d-home")]);
     }
@@ -1187,13 +1338,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("never-created");
         assert_eq!(proof_homes_in(&absent).unwrap(), Vec::<PathBuf>::new());
-        assert_eq!(cleanup_run_in(&absent, "1a2b3c4d").await.unwrap(), Cleaned::default());
+        assert_eq!(
+            cleanup_run_in(&absent, "1a2b3c4d").await.unwrap(),
+            Cleaned::default()
+        );
 
         let not_a_dir = dir.path().join("root-is-a-file");
         std::fs::write(&not_a_dir, b"x").unwrap();
-        let e = proof_homes_in(&not_a_dir).expect_err("a root that cannot be listed must be an error");
+        let e =
+            proof_homes_in(&not_a_dir).expect_err("a root that cannot be listed must be an error");
         assert!(format!("{e:#}").contains("listing the proof root"), "{e:#}");
-        let e = cleanup_run_in(&not_a_dir, "1a2b3c4d").await.expect_err("cleanup must not report success");
+        let e = cleanup_run_in(&not_a_dir, "1a2b3c4d")
+            .await
+            .expect_err("cleanup must not report success");
         assert!(format!("{e:#}").contains("root-is-a-file"), "{e:#}");
     }
 
@@ -1222,11 +1379,23 @@ mod tests {
         }
         assert_eq!(run.report.checks.len(), 1);
         assert_eq!(run.report.checks[0].outcome, Outcome::Pass);
-        assert!(run.report.notes.iter().any(|n| n.contains("cleanup after the proof failed")), "{:?}", run.report.notes);
+        assert!(
+            run.report
+                .notes
+                .iter()
+                .any(|n| n.contains("cleanup after the proof failed")),
+            "{:?}",
+            run.report.notes
+        );
 
         // With `--keep` nothing is attempted, so nothing can fail.
         cx.keep = true;
-        assert_eq!(run_proof_with(&def, &cx, Duration::from_secs(5), &not_a_dir).await.cleanup, CleanupStatus::Kept);
+        assert_eq!(
+            run_proof_with(&def, &cx, Duration::from_secs(5), &not_a_dir)
+                .await
+                .cleanup,
+            CleanupStatus::Kept
+        );
     }
 
     // ---- PR 5 review, finding 1: a kept home is not a clean cleanup ----
@@ -1237,16 +1406,28 @@ mod tests {
         let home = root.path().join("proof-p0-1-1a2b3c4d-home");
         std::fs::create_dir(&home).unwrap();
         std::fs::write(home.join("secret"), b"stored secret").unwrap();
-        let cleaned =
-            finish_home(&home, vec!["sandbox proof-p0-1-1a2b3c4d-a".to_string()], &["sandbox devbox".to_string()])
-                .unwrap();
-        assert_eq!(cleaned.removed, vec!["sandbox proof-p0-1-1a2b3c4d-a".to_string()]);
+        let cleaned = finish_home(
+            &home,
+            vec!["sandbox proof-p0-1-1a2b3c4d-a".to_string()],
+            &["sandbox devbox".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            cleaned.removed,
+            vec!["sandbox proof-p0-1-1a2b3c4d-a".to_string()]
+        );
         assert_eq!(cleaned.kept.len(), 1);
-        assert!(cleaned.kept[0].contains("home kept: foreign entries sandbox devbox"), "{:?}", cleaned.kept);
+        assert!(
+            cleaned.kept[0].contains("home kept: foreign entries sandbox devbox"),
+            "{:?}",
+            cleaned.kept
+        );
         assert!(!cleaned.is_complete());
         assert!(home.join("secret").exists(), "a kept home is not touched");
         match cleaned.status() {
-            CleanupStatus::Incomplete(why) => assert!(why.contains("proof-p0-1-1a2b3c4d-home"), "{why}"),
+            CleanupStatus::Incomplete(why) => {
+                assert!(why.contains("proof-p0-1-1a2b3c4d-home"), "{why}")
+            }
             other => panic!("expected an incomplete cleanup, got {other:?}"),
         }
 
@@ -1260,7 +1441,10 @@ mod tests {
     fn only_incomplete_and_failed_cleanups_are_problems() {
         assert_eq!(CleanupStatus::Kept.problem(), None);
         assert_eq!(CleanupStatus::Clean.problem(), None);
-        assert_eq!(CleanupStatus::Incomplete("home x".into()).problem(), Some("home x"));
+        assert_eq!(
+            CleanupStatus::Incomplete("home x".into()).problem(),
+            Some("home x")
+        );
         assert_eq!(CleanupStatus::Failed("boom".into()).problem(), Some("boom"));
     }
 
@@ -1273,11 +1457,19 @@ mod tests {
         // Both runs draw the same id first; neither has a proof home yet.
         let mut a = ["aaaaaaaa", "bbbbbbbb"].into_iter();
         let mut b = ["aaaaaaaa", "cccccccc"].into_iter();
-        let (id_a, _) = new_run_dir_with(out_a.path(), homes.path(), || a.next().unwrap().to_string()).unwrap();
-        let (id_b, _) = new_run_dir_with(out_b.path(), homes.path(), || b.next().unwrap().to_string()).unwrap();
+        let (id_a, _) =
+            new_run_dir_with(out_a.path(), homes.path(), || a.next().unwrap().to_string()).unwrap();
+        let (id_b, _) =
+            new_run_dir_with(out_b.path(), homes.path(), || b.next().unwrap().to_string()).unwrap();
         assert_eq!((id_a.as_str(), id_b.as_str()), ("aaaaaaaa", "cccccccc"));
         assert!(!out_b.path().join("aaaaaaaa").exists());
-        assert!(homes.path().join(RUN_ID_RESERVATIONS).join("aaaaaaaa").is_file());
+        assert!(
+            homes
+                .path()
+                .join(RUN_ID_RESERVATIONS)
+                .join("aaaaaaaa")
+                .is_file()
+        );
     }
 
     #[test]
@@ -1299,7 +1491,10 @@ mod tests {
             let handles: Vec<_> = (0..16)
                 .map(|_| s.spawn(|| reserve_run_id(&root, "aaaaaaaa", Path::new("out")).unwrap()))
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap() as usize).sum()
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap() as usize)
+                .sum()
         });
         assert_eq!(won, 1);
     }
@@ -1322,9 +1517,14 @@ mod tests {
         release_unused_run_ids(homes.path()).unwrap();
         let dir = homes.path().join(RUN_ID_RESERVATIONS);
         assert!(!dir.join("aaaaaaaa").exists());
-        assert!(dir.join("bbbbbbbb").exists(), "a run whose home remains keeps its id");
+        assert!(
+            dir.join("bbbbbbbb").exists(),
+            "a run whose home remains keeps its id"
+        );
         // No reservations at all is fine too.
-        cleanup_all_in(tempfile::tempdir().unwrap().path()).await.unwrap();
+        cleanup_all_in(tempfile::tempdir().unwrap().path())
+            .await
+            .unwrap();
     }
 
     // ---- review finding 5: run ids and evidence are never reused or overwritten ----
@@ -1337,11 +1537,15 @@ mod tests {
         std::fs::create_dir(&earlier).unwrap();
         std::fs::write(earlier.join("P0-1-linux-x86_64.json"), b"earlier evidence").unwrap();
         let mut ids = ["aaaaaaaa", "aaaaaaaa", "bbbbbbbb"].into_iter();
-        let (id, dir) = new_run_dir_with(out.path(), homes.path(), || ids.next().unwrap().to_string()).unwrap();
+        let (id, dir) =
+            new_run_dir_with(out.path(), homes.path(), || ids.next().unwrap().to_string()).unwrap();
         assert_eq!(id, "bbbbbbbb");
         assert_eq!(dir, out.path().join("bbbbbbbb"));
         assert!(dir.is_dir());
-        assert_eq!(std::fs::read(earlier.join("P0-1-linux-x86_64.json")).unwrap(), b"earlier evidence");
+        assert_eq!(
+            std::fs::read(earlier.join("P0-1-linux-x86_64.json")).unwrap(),
+            b"earlier evidence"
+        );
     }
 
     #[test]
@@ -1350,7 +1554,8 @@ mod tests {
         let homes = tempfile::tempdir().unwrap();
         std::fs::create_dir(homes.path().join("proof-p0-1-aaaaaaaa-home")).unwrap();
         let mut ids = ["aaaaaaaa", "cccccccc"].into_iter();
-        let (id, _) = new_run_dir_with(out.path(), homes.path(), || ids.next().unwrap().to_string()).unwrap();
+        let (id, _) =
+            new_run_dir_with(out.path(), homes.path(), || ids.next().unwrap().to_string()).unwrap();
         assert_eq!(id, "cccccccc");
         assert!(!out.path().join("aaaaaaaa").exists());
     }
@@ -1395,7 +1600,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("proof-p0-1-1a2b3c4d-home")).unwrap();
         std::fs::create_dir(root.path().join("devbox")).unwrap();
-        let removed = cleanup_run_in(root.path(), "00000000").await.unwrap().removed;
+        let removed = cleanup_run_in(root.path(), "00000000")
+            .await
+            .unwrap()
+            .removed;
         assert!(removed.is_empty());
         assert!(root.path().join("proof-p0-1-1a2b3c4d-home").is_dir());
         assert!(root.path().join("devbox").is_dir());
@@ -1425,8 +1633,12 @@ mod tests {
     #[test]
     fn a_kept_home_names_its_foreign_entries() {
         assert_eq!(kept_home_line(&[]), None);
-        let line = kept_home_line(&["sandbox devbox".to_string(), "volume data".to_string()]).unwrap();
-        assert_eq!(line, "home kept: foreign entries sandbox devbox, volume data");
+        let line =
+            kept_home_line(&["sandbox devbox".to_string(), "volume data".to_string()]).unwrap();
+        assert_eq!(
+            line,
+            "home kept: foreign entries sandbox devbox, volume data"
+        );
     }
 
     // ---- I8: titles and image family ----
@@ -1439,7 +1651,10 @@ mod tests {
         cx.meta.image_digest = "sha256:alpine-digest".to_string();
         let report = skipped_inventory(p17, &cx, "no kvm");
         assert_eq!(report.meta.image_family, "node");
-        assert_eq!(report.meta.image_digest, "", "the node digest was never resolved");
+        assert_eq!(
+            report.meta.image_digest, "",
+            "the node digest was never resolved"
+        );
         assert_eq!(report.title, "OpenCode against a gateway");
         for d in &reg {
             assert_ne!(d.title, d.id, "{} needs a real title", d.id);
@@ -1463,10 +1678,12 @@ mod tests {
     #[tokio::test]
     async fn a_proof_past_its_deadline_is_skipped_and_cleanup_still_runs() {
         let mut def = panicking_proof();
-        def.run = |_cx| Box::pin(async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            unreachable!()
-        });
+        def.run = |_cx| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                unreachable!()
+            })
+        };
         // An empty root, so the cleanup that must follow touches nothing real; it reports what it did.
         let root = tempfile::tempdir().unwrap();
         let mut cx = test_cx();
@@ -1476,16 +1693,40 @@ mod tests {
         assert_eq!(run.cleanup, CleanupStatus::Clean);
         let report = run.report;
         assert!(started.elapsed() < Duration::from_secs(5));
-        let check = report.checks.iter().find(|c| c.id == "deadline").expect("a deadline check");
-        assert_eq!((check.kind, check.outcome, check.path.clone()), (Kind::Required, Outcome::Skipped, None));
-        assert!(check.detail.contains("proof exceeded overall deadline"), "{}", check.detail);
-        assert!(report.notes.iter().any(|n| n.contains("cleanup ran")), "{:?}", report.notes);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == "deadline")
+            .expect("a deadline check");
+        assert_eq!(
+            (check.kind, check.outcome, check.path.clone()),
+            (Kind::Required, Outcome::Skipped, None)
+        );
+        assert!(
+            check.detail.contains("proof exceeded overall deadline"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("cleanup ran")),
+            "{:?}",
+            report.notes
+        );
     }
 
     // ---- I1: effective secret store and deployment profile ----
 
-    fn status(mode: SecretStoreMode, source: SecretStoreSource, file_dir: Option<&Path>) -> SecretStoreStatus {
-        SecretStoreStatus { mode, source, source_path: None, file_dir: file_dir.map(Path::to_path_buf) }
+    fn status(
+        mode: SecretStoreMode,
+        source: SecretStoreSource,
+        file_dir: Option<&Path>,
+    ) -> SecretStoreStatus {
+        SecretStoreStatus {
+            mode,
+            source,
+            source_path: None,
+            file_dir: file_dir.map(Path::to_path_buf),
+        }
     }
 
     #[test]
@@ -1494,23 +1735,53 @@ mod tests {
         let home = t.path().join("h");
         std::fs::create_dir(&home).unwrap();
         let secrets = home.join("secrets");
-        let ok = status(SecretStoreMode::File, SecretStoreSource::UserConfig, Some(&secrets));
+        let ok = status(
+            SecretStoreMode::File,
+            SecretStoreSource::UserConfig,
+            Some(&secrets),
+        );
         assert!(check_isolation(&ok, Some(DeploymentProfile::SingleTenant), &home).is_ok());
 
         let env = status(SecretStoreMode::Keyring, SecretStoreSource::Env, None);
-        let e = format!("{:#}", check_isolation(&env, Some(DeploymentProfile::SingleTenant), &home).unwrap_err());
-        assert!(e.contains("keyring") && e.contains("MSB_SECRET_STORE"), "{e}");
+        let e = format!(
+            "{:#}",
+            check_isolation(&env, Some(DeploymentProfile::SingleTenant), &home).unwrap_err()
+        );
+        assert!(
+            e.contains("keyring") && e.contains("MSB_SECRET_STORE"),
+            "{e}"
+        );
 
-        let mut managed = status(SecretStoreMode::Keyring, SecretStoreSource::ManagedConfig, None);
+        let mut managed = status(
+            SecretStoreMode::Keyring,
+            SecretStoreSource::ManagedConfig,
+            None,
+        );
         managed.source_path = Some(PathBuf::from("/etc/microsandbox/managed.json"));
-        let e = format!("{:#}", check_isolation(&managed, Some(DeploymentProfile::SingleTenant), &home).unwrap_err());
-        assert!(e.contains("managed") && e.contains("/etc/microsandbox/managed.json"), "{e}");
+        let e = format!(
+            "{:#}",
+            check_isolation(&managed, Some(DeploymentProfile::SingleTenant), &home).unwrap_err()
+        );
+        assert!(
+            e.contains("managed") && e.contains("/etc/microsandbox/managed.json"),
+            "{e}"
+        );
 
-        let elsewhere = status(SecretStoreMode::File, SecretStoreSource::ManagedConfig, Some(&t.path().join("x")));
+        let elsewhere = status(
+            SecretStoreMode::File,
+            SecretStoreSource::ManagedConfig,
+            Some(&t.path().join("x")),
+        );
         assert!(check_isolation(&elsewhere, Some(DeploymentProfile::SingleTenant), &home).is_err());
 
-        let e = format!("{:#}", check_isolation(&ok, Some(DeploymentProfile::MultiTenant), &home).unwrap_err());
-        assert!(e.contains("deployment profile") && e.contains("multi"), "{e}");
+        let e = format!(
+            "{:#}",
+            check_isolation(&ok, Some(DeploymentProfile::MultiTenant), &home).unwrap_err()
+        );
+        assert!(
+            e.contains("deployment profile") && e.contains("multi"),
+            "{e}"
+        );
         assert!(check_isolation(&ok, None, &home).is_err());
     }
 
@@ -1525,9 +1796,13 @@ mod tests {
         let ctx = local_ctx(&home).expect("a fresh proof home is isolated");
         let status = ctx.secret_store_status().unwrap();
         assert_eq!(status.mode, SecretStoreMode::File);
-        assert_eq!(ctx.config().deployment_profile, Some(DeploymentProfile::SingleTenant));
+        assert_eq!(
+            ctx.config().deployment_profile,
+            Some(DeploymentProfile::SingleTenant)
+        );
         if let Ok(pinned) = pinned_runtime() {
-            let ctx = local_ctx(&home).expect("the pinned runtime is what a proof context resolves");
+            let ctx =
+                local_ctx(&home).expect("the pinned runtime is what a proof context resolves");
             let runtime = resolve_runtime(ctx.config()).unwrap();
             assert_eq!(runtime.msb_path, pinned.msb_path);
             assert_eq!(runtime.libkrunfw_path, pinned.libkrunfw_path);
@@ -1538,10 +1813,17 @@ mod tests {
     fn the_commit_is_embedded_at_build_time() {
         assert_eq!(commit_label("abc123", "false"), "abc123");
         assert_eq!(commit_label("abc123", "true"), "abc123-dirty");
-        assert_eq!(commit_label("abc123", "unknown"), "abc123-dirty", "unproven clean is not clean");
+        assert_eq!(
+            commit_label("abc123", "unknown"),
+            "abc123-dirty",
+            "unproven clean is not clean"
+        );
         assert_eq!(commit_label("unknown", "unknown"), "unknown");
         let c = proofs_commit();
-        assert!(c == "unknown" || c.split('-').next().is_some_and(|h| h.len() == 40), "{c}");
+        assert!(
+            c == "unknown" || c.split('-').next().is_some_and(|h| h.len() == 40),
+            "{c}"
+        );
     }
 
     #[test]
@@ -1551,10 +1833,23 @@ mod tests {
             libkrunfw_path: PathBuf::from("/opt/msb/lib/libkrunfw.so"),
             version: Some("0.8.5".to_string()),
         };
-        assert_eq!(runtime_mismatch(&pinned, &pinned.msb_path, &pinned.libkrunfw_path), None);
-        let m = runtime_mismatch(&pinned, Path::new("/home/x/.microsandbox/bin/msb"), &pinned.libkrunfw_path).unwrap();
-        assert!(m.contains("/opt/msb/bin/msb") && m.contains("/home/x/.microsandbox/bin/msb"), "{m}");
-        assert!(runtime_mismatch(&pinned, &pinned.msb_path, Path::new("/other/libkrunfw.so")).is_some());
+        assert_eq!(
+            runtime_mismatch(&pinned, &pinned.msb_path, &pinned.libkrunfw_path),
+            None
+        );
+        let m = runtime_mismatch(
+            &pinned,
+            Path::new("/home/x/.microsandbox/bin/msb"),
+            &pinned.libkrunfw_path,
+        )
+        .unwrap();
+        assert!(
+            m.contains("/opt/msb/bin/msb") && m.contains("/home/x/.microsandbox/bin/msb"),
+            "{m}"
+        );
+        assert!(
+            runtime_mismatch(&pinned, &pinned.msb_path, Path::new("/other/libkrunfw.so")).is_some()
+        );
         assert_eq!(pinned.describe(), "/opt/msb/bin/msb (version 0.8.5)");
     }
 
@@ -1563,16 +1858,31 @@ mod tests {
         let mut def = panicking_proof();
         def.expected = |_| {
             vec![
-                Expected { id: "r", path: None, kind: Kind::Required },
-                Expected { id: "k", path: Some("p"), kind: Kind::KnownLimit },
-                Expected { id: "o", path: None, kind: Kind::Observation },
+                Expected {
+                    id: "r",
+                    path: None,
+                    kind: Kind::Required,
+                },
+                Expected {
+                    id: "k",
+                    path: Some("p"),
+                    kind: Kind::KnownLimit,
+                },
+                Expected {
+                    id: "o",
+                    path: None,
+                    kind: Kind::Observation,
+                },
             ]
         };
         let cx = test_cx();
         let report = skipped_inventory(&def, &cx, "no kvm");
         assert!(report.missing(&(def.expected)(&cx.fixtures)).is_empty());
         assert!(report.unexpected(&(def.expected)(&cx.fixtures)).is_empty());
-        assert_eq!(report.verdict(&(def.expected)(&cx.fixtures)), crate::harness::Verdict::Inconclusive);
+        assert_eq!(
+            report.verdict(&(def.expected)(&cx.fixtures)),
+            crate::harness::Verdict::Inconclusive
+        );
         assert!(report.notes.iter().any(|n| n.contains("no kvm")));
     }
 
@@ -1583,7 +1893,11 @@ mod tests {
         std::fs::create_dir(&home).unwrap();
         let ok = ensure_within(
             &home,
-            &[("home", home.clone()), ("secrets", home.join("secrets")), ("cache", home.join("a/b/cache"))],
+            &[
+                ("home", home.clone()),
+                ("secrets", home.join("secrets")),
+                ("cache", home.join("a/b/cache")),
+            ],
         );
         assert!(ok.is_ok(), "{ok:?}");
     }
@@ -1597,7 +1911,10 @@ mod tests {
         let err = ensure_within(&home, &[("secrets", other.clone())]).unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains(&other.display().to_string()), "{text}");
-        assert!(text.contains("config or managed policy redirects"), "{text}");
+        assert!(
+            text.contains("config or managed policy redirects"),
+            "{text}"
+        );
     }
 
     #[test]
