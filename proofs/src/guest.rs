@@ -65,7 +65,7 @@ pub enum ProbeKind {
 }
 
 /// A probe that could be evaluated: whether bytes came back from the real peer, and the evidence
-/// (exit code, what came back or a bounded stderr excerpt).
+/// (exit code, byte counts or a sanitized stderr category).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub connected: bool,
@@ -205,6 +205,16 @@ fn no_peer_bytes(stderr: &str) -> bool {
     .any(|p| e.contains(p))
 }
 
+/// Whether a no-bytes `nc` result is confirmed negative evidence rather than an interrupted or
+/// unknown failure. Only documented outcomes count: a refusal/reset/unreachable message, busybox's
+/// silent exit 1 on a refused connection, and (for `Marker`) the gateway's silent close, which the
+/// always-answering listener distinguishes from a reached peer.
+fn nc_without_bytes_is_negative(kind: ProbeKind, tool_code: i32, stderr: &str) -> bool {
+    no_peer_bytes(stderr)
+        || (tool_code == 1 && stderr.trim().is_empty())
+        || (tool_code == 0 && kind == ProbeKind::Marker)
+}
+
 /// One raw HTTP response as a `Marker` probe printed it: status, headers (lowercase names and
 /// values) and body. `None` unless it starts with an HTTP status line and the header block is
 /// complete.
@@ -311,13 +321,20 @@ pub fn classify_probe(
                     return cannot("the probe tool timed out; reachability cannot be decided");
                 }
                 // The listener always answers a request, so nothing back means the peer was not
-                // reached: refused, or accepted by the gateway and closed without a byte.
-                return Ok(Seen {
-                    connected: false,
-                    evidence: format!(
-                        "nc exit {tool_code}; no bytes from the peer; stderr: {err_kind}"
-                    ),
-                });
+                // reached: refused, or accepted by the gateway and closed without a byte. A signal
+                // death or an unknown failure is not that evidence.
+                if nc_without_bytes_is_negative(kind, tool_code, stderr) {
+                    return Ok(Seen {
+                        connected: false,
+                        evidence: format!(
+                            "nc exit {tool_code}; no bytes from the peer; stderr: {err_kind}"
+                        ),
+                    });
+                }
+                return cannot(
+                    "the probe tool ended without peer bytes in an unrecognised way; reachability \
+                     cannot be decided",
+                );
             }
             match parse_raw_http(response) {
                 Some((200, _, body)) if body == want => Ok(Seen {
@@ -381,7 +398,7 @@ pub fn classify_probe(
                 })
             } else if is_tool_timeout(stderr) {
                 cannot("the probe tool timed out; reachability cannot be decided")
-            } else if no_peer_bytes(stderr) || tool_code != 0 {
+            } else if nc_without_bytes_is_negative(kind, tool_code, stderr) {
                 // Some nc builds (Alpine's busybox 1.37) exit 1 on a refused connection and print
                 // nothing; a missing tool, an unresolved name and rejected options were ruled out above.
                 Ok(Seen {
@@ -1130,6 +1147,38 @@ mod tests {
         // A generic 'timeout' message is also treated as unevaluable.
         let r = classify_probe(ProbeKind::Https, 443, 1, "", "wget: timeout\n");
         assert!(r.is_err(), "generic timeout must be unevaluable: {r:?}");
+    }
+
+    /// A signal death (128+n) or an unrecognised `nc` failure with no bytes back says nothing about
+    /// the peer: the command was cut short or failed in an unknown way, it was not refused.
+    #[test]
+    fn interrupted_or_unknown_nc_failures_are_not_denials() {
+        for kind in [ProbeKind::Marker, ProbeKind::RawTcp] {
+            for (rc, err) in [(130, ""), (137, ""), (2, "nc: something nobody expected\n")] {
+                let out = format!("\nnc-exit={rc} bytes=0\n");
+                let r = classify_probe(kind, 4000, 0, &out, err);
+                assert!(
+                    r.is_err(),
+                    "{kind:?} nc exit {rc} {err:?} must be unevaluable, not a denial: {r:?}"
+                );
+            }
+        }
+        // Confirmed refusals stay negative evidence: the documented stderr, the documented silent
+        // busybox exit 1, and (for Marker) the gateway's silent close with exit 0.
+        for kind in [ProbeKind::Marker, ProbeKind::RawTcp] {
+            let r = classify_probe(
+                kind,
+                4000,
+                0,
+                "\nnc-exit=1 bytes=0\n",
+                "nc: can't connect to remote host (10.0.0.1): Connection refused\n",
+            );
+            assert_eq!(connected(&r), Some(false), "{kind:?}: {r:?}");
+            let r = classify_probe(kind, 4000, 0, "\nnc-exit=1 bytes=0\n", "");
+            assert_eq!(connected(&r), Some(false), "{kind:?}: {r:?}");
+        }
+        let r = classify_probe(ProbeKind::Marker, 4000, 0, "\nnc-exit=0 bytes=0\n", "");
+        assert_eq!(connected(&r), Some(false), "{r:?}");
     }
 
     /// Output captured from busybox 1.36.1 running exactly these scripts on a Linux host against a
