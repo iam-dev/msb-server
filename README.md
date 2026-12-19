@@ -7,8 +7,9 @@ OpenShell's gateway and the community OpenShell WebUI.
 > [!IMPORTANT]
 > The server does not exist yet. This repository holds the design, the build roadmap and
 > the first part of milestone 0: `msb-proofs`, a program that tests the microsandbox
-> behaviour the design depends on. Its ten proofs are still stubs, so every run ends
-> `Inconclusive`.
+> behaviour the design depends on. P0-1 is implemented and unit-tested; the other nine
+> proofs are still stubs. No proof has a live verdict yet, so every run still ends
+> `Inconclusive` until P0-1 runs on a KVM host with controlled fixtures.
 
 > [!NOTE]
 > msb-server is an independent project. It is not affiliated with or supported by the
@@ -43,8 +44,8 @@ first because the rest of the design is conditional on its results.
 | Part | State |
 |---|---|
 | Design, revision 2.2 | Approved for build planning |
-| Milestone 0, tasks 1 to 3: workspace, harness, host checks, fixtures, listeners, probes | Built, 155 unit tests. Nothing that needs a microVM has run yet |
-| Milestone 0, tasks 4 to 14: the ten proofs, the report command, the decision record | Not started |
+| Milestone 0, tasks 1 to 4: workspace, harness, host checks, fixtures, listeners, probes, P0-1 | Built and unit-tested (164 tests). Nothing that needs a microVM has run yet: P0-1 has no live verdict |
+| Milestone 0, tasks 5 to 14: the other nine proofs, the report command, the decision record | Not started |
 | Milestones 1 to 9: the server, gateway, secrets, CLI, dashboard | Not started. Milestones 3 to 9 wait for the owner's sign-off on the proof results |
 
 The dependency is pinned to microsandbox `0.8.5`. Raising the pin means running
@@ -72,7 +73,9 @@ On a host that passes preflight:
 cargo run -p msb-proofs -- all --public-fixtures
 ```
 
-Today this exits `3` with every proof `Inconclusive`, because the proofs are stubs.
+Today this exits `3` with every proof `Inconclusive`: nine proofs are stubs, and on Linux
+P0-1's approval run needs controlled fixtures. A KVM host with `proofs/fixtures.toml` is
+what lets P0-1 actually run its checks.
 [Getting started](docs/user-guide/getting-started.md) covers the rest.
 
 ## Development

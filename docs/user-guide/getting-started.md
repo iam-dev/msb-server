@@ -66,9 +66,10 @@ Reports go to `proofs/out/<run id>/`, relative to the directory you ran from. Ch
 with `--out`.
 
 > [!NOTE]
-> All ten proofs are stubs today. They record no checks, so every verdict is `Inconclusive`
-> and the exit code is `3`. That is the expected result until tasks 4 to 13
-> of the milestone 0 plan are built.
+> P0-1 is implemented; the other nine proofs are still stubs. On Linux, P0-1's approval run
+> needs controlled fixtures (`--fixtures proofs/fixtures.toml`): with public stand-ins or no
+> fixtures it records its full inventory as skipped and the verdict is `Inconclusive`. P0-1
+> has not yet been run on a KVM host with controlled fixtures, so it has no live verdict.
 
 ## Clean up
 
