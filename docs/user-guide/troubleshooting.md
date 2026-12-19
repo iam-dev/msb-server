@@ -15,8 +15,43 @@ Common problems with `msb-proofs` and how to fix them.
 
 ## Every proof is `Inconclusive` and the exit code is 3
 
-Expected today. The ten proofs are stubs that record no checks. See the status table in
-the [README](../../README.md).
+The other nine proofs are still stubs that record no checks, and P0-1 has not yet run live on
+a KVM host with controlled fixtures. Without controlled fixtures a run records P0-1's whole
+inventory as skipped. See the status table in the [README](../../README.md).
+
+## P0-1 is `Inconclusive`: `metadata-denied` was skipped
+
+The check needs a positive control: a control sandbox that reaches `169.254.169.254:80`
+before the subject is asked to fail. The harness accepts only the dedicated stand-in as that
+control, because its probe can validate only the stand-in's exact `marker:80` answer.
+
+- Nothing answers there: on a host with no metadata service, run
+  `sudo msb-proofs host-net up` before the run and `sudo msb-proofs host-net down` after it.
+- Something else answers (a cloud metadata service): `host-net up` refuses to replace it,
+  and it does not answer the marker, so the check stays skipped. Use a dedicated test host
+  for the approval run; do not disable or replace the existing metadata service.
+- A skipped Required check makes P0-1 `Inconclusive`. It is not an approval, even when every
+  other check passed.
+
+## A sandbox fails to start: "Unix socket path is too long"
+
+microsandbox puts Unix sockets under the proof home, which the harness derives from
+`XDG_STATE_HOME` (or `~/.local/state`). A long home path can exceed the Unix socket limit:
+paths must be shorter than 108 bytes, and one operator saw "shortest derived path is 111
+bytes".
+
+Use a short, private state directory, and give the same one to the run and to every cleanup
+of it:
+
+```bash
+proof_state=$(mktemp -d /tmp/mp.XXXXXX)
+XDG_STATE_HOME="$proof_state" cargo run -p msb-proofs -- smoke
+XDG_STATE_HOME="$proof_state" cargo run -p msb-proofs -- cleanup
+XDG_STATE_HOME="$proof_state" cargo run -p msb-proofs -- cleanup
+```
+
+Cleanup looks for the proof homes under the state directory it is given, so a different
+`XDG_STATE_HOME` finds nothing. Do not use a shared, world-writable directory for this.
 
 ## A run refuses to start because of the secret store or the profile
 
@@ -33,7 +68,8 @@ duration of the run.
 
 It refuses when `169.254.169.254` is already assigned, when a route to it exists, or when
 something answers there. That is the intended behaviour on a cloud VM with a real
-metadata service: use the real one.
+metadata service: use the real one, or use a dedicated test host for the proof. Never
+disable or replace an existing metadata service to make the stand-in fit.
 
 It also refuses on a host with a zeroconf link route for `169.254.0.0/16`. There is no
 override flag yet.

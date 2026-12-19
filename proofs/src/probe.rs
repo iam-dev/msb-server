@@ -136,7 +136,7 @@ pub fn decide_allowed(subject: &Reach, label: &str) -> Decision {
     }
 }
 
-fn record(scope: &mut Scope<'_>, id: &str, claim: &str, d: Decision) {
+pub(crate) fn record(scope: &mut Scope<'_>, id: &str, claim: &str, d: Decision) {
     match d {
         Decision::Pass(detail) => scope.require(id, claim, true, detail),
         Decision::Fail(detail) => scope.require(id, claim, false, detail),
@@ -146,6 +146,63 @@ fn record(scope: &mut Scope<'_>, id: &str, claim: &str, d: Decision) {
 
 async fn reach(sb: &Sandbox, probe: &Probe) -> Reach {
     guest::probe(sb, probe.kind, &probe.host, probe.port).await
+}
+
+async fn reach_at(sb: &Sandbox, probe: &Probe, path: Option<&str>) -> Reach {
+    match path {
+        Some(path) => guest::probe_path(sb, probe.kind, &probe.host, probe.port, path).await,
+        None => reach(sb, probe).await,
+    }
+}
+
+/// The three paired-control attempts of one denial, in probe order: control, subject, control.
+pub(crate) struct DenialAttempts {
+    pub before: Reach,
+    pub subject: Reach,
+    pub after: Reach,
+}
+
+impl DenialAttempts {
+    /// The denial's decision, from the guest probes alone (`decide_denied`).
+    pub(crate) fn decision(&self, label: &str) -> Decision {
+        decide_denied(&self.before, &self.subject, &self.after, label)
+    }
+}
+
+/// Unique request paths for the three attempts, so a controlled listener's record can attribute
+/// each request to the phase that made it. They carry no secret: a run id and a check id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhasePaths {
+    pub before: String,
+    pub subject: String,
+    pub after: String,
+}
+
+impl PhasePaths {
+    /// `/proof/<run id>/<check id>/{before,subject,after}`.
+    pub(crate) fn new(run_id: &str, check: &str) -> PhasePaths {
+        let base = format!("/proof/{run_id}/{check}");
+        PhasePaths {
+            before: format!("{base}/before"),
+            subject: format!("{base}/subject"),
+            after: format!("{base}/after"),
+        }
+    }
+}
+
+/// The three probes of a paired-control denial, in order, recording nothing. With `paths`, each
+/// Marker request carries its phase's unique path (other probe kinds ignore it).
+pub(crate) async fn evaluate_denial(
+    subject: &Sandbox,
+    control: &Sandbox,
+    probe: &Probe,
+    paths: Option<&PhasePaths>,
+) -> DenialAttempts {
+    DenialAttempts {
+        before: reach_at(control, probe, paths.map(|p| p.before.as_str())).await,
+        subject: reach_at(subject, probe, paths.map(|p| p.subject.as_str())).await,
+        after: reach_at(control, probe, paths.map(|p| p.after.as_str())).await,
+    }
 }
 
 /// Claim that `subject` cannot reach `probe`, demonstrated against `control`, whose policy allows
@@ -158,10 +215,8 @@ pub async fn assert_denied(
     control: &Sandbox,
     probe: &Probe,
 ) {
-    let before = reach(control, probe).await;
-    let subject_result = reach(subject, probe).await;
-    let after = reach(control, probe).await;
-    record(scope, id, claim, decide_denied(&before, &subject_result, &after, &probe.label));
+    let attempts = evaluate_denial(subject, control, probe, None).await;
+    record(scope, id, claim, attempts.decision(&probe.label));
 }
 
 /// Claim that `subject` can reach `probe`: a pass only on bytes from the real peer; a probe that

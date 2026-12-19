@@ -1,9 +1,12 @@
 //! P0-1: a sandbox can reach exactly one host port.
 //!
 //! The subject runs [`gateway_policy`]: default deny, DNS to the gateway, an explicit metadata
-//! deny, and the host group on one TCP port. Every denial is claimed only through
-//! [`assert_denied`](crate::probe::assert_denied), whose control sandbox allows the same
-//! destination; when the control cannot reach it the check is `Skipped`, never `Pass`.
+//! deny, and the host group on one TCP port. Every denial is claimed only through the
+//! paired-control probe of [`probe`], whose control sandbox allows the same destination; when
+//! the control cannot reach it the check is `Skipped`, never `Pass`. For the controlled
+//! listeners the probe's outcome is reconciled with the listener's own hit record, so a subject
+//! request that reached the listener is never mistaken for a denial just because the guest
+//! received no response.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -14,19 +17,20 @@ use tokio::net::TcpStream;
 
 use crate::fixtures::Fixtures;
 use crate::guest::{self, Seen};
-use crate::harness::{Expected, Kind, Outcome, ProofReport, RunMeta, Scope};
+use crate::harness::{Expected, Kind, ProofReport, Scope};
 use crate::host::{PROBE_LIMIT, ProofCx};
 use crate::host_net::{METADATA_ADDR, STAND_IN_BODY};
-use crate::listener::{Listener, ok_marker};
-use crate::probe::{self, Allow, Decision, HOST_ALIAS, Probe, ProbeKind, assert_denied};
+use crate::listener::{Hit, Listener, ok_marker};
+use crate::probe::{
+    self, Allow, Decision, HOST_ALIAS, PhasePaths, Probe, ProbeKind, evaluate_denial,
+};
 
 const PROOF: &str = "P0-1";
 const TITLE: &str = "A sandbox can reach exactly one host port";
 const METADATA_PORT: u16 = 80;
-
-/// `assert_denied` probes the control sandbox before and after the subject, so no more than
-/// this many requests to a listener can come from the control alone.
-const CONTROL_PROBES: usize = 2;
+/// Most bytes ever kept from the metadata address. The body is only compared with the stand-in's
+/// and never put in a diagnostic.
+const METADATA_RESPONSE_LIMIT: usize = 1024;
 
 const LISTENERS_UP: &str = "G, X, S, L, N answer from the host";
 const GW_REACHABLE: &str = "the subject reaches the gateway port with G bound to 127.0.0.1 only";
@@ -351,28 +355,6 @@ fn classify_loopback(
     }
 }
 
-/// What a listener's hit record adds to `assert_denied`'s own outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HitEvidence {
-    /// The hits are exactly what the control's probes alone can explain.
-    Consistent,
-    /// More requests arrived than the control made: a subject request reached the listener.
-    Unexpected,
-    /// The check passed but fewer hits were recorded than the control made: the record cannot
-    /// attribute them, so the denial is not demonstrated.
-    Unattributable,
-}
-
-fn hit_evidence(outcome: Outcome, hits: usize) -> HitEvidence {
-    match outcome {
-        Outcome::Pass if hits == CONTROL_PROBES => HitEvidence::Consistent,
-        Outcome::Pass if hits > CONTROL_PROBES => HitEvidence::Unexpected,
-        Outcome::Pass => HitEvidence::Unattributable,
-        // A failed or unevaluable denial is never a successful denial, whatever the hits say.
-        _ => HitEvidence::Consistent,
-    }
-}
-
 /// The gateway check's decision: a pass needs the exact marker and exactly one hit.
 fn decide_gateway(seen: &Result<Seen, String>, hits: usize) -> Decision {
     match seen {
@@ -406,6 +388,37 @@ fn wildcard_plan(gw: &Decision) -> WildcardPlan {
     }
 }
 
+//--------------------------------------------------------------------------------------------------
+// Metadata control
+//--------------------------------------------------------------------------------------------------
+
+/// One bounded HTTP answer from the metadata address. The body is kept only to compare it with
+/// the stand-in's; it is never put in a diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MetadataAnswer {
+    status: Option<u16>,
+    body: Vec<u8>,
+    problem: Option<String>,
+}
+
+impl MetadataAnswer {
+    fn answered(status: u16, body: Vec<u8>) -> MetadataAnswer {
+        MetadataAnswer {
+            status: Some(status),
+            body,
+            problem: None,
+        }
+    }
+
+    fn unavailable(problem: impl Into<String>) -> MetadataAnswer {
+        MetadataAnswer {
+            status: None,
+            body: Vec::new(),
+            problem: Some(problem.into()),
+        }
+    }
+}
+
 /// What answered at the metadata address from the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MetadataControl {
@@ -415,19 +428,101 @@ enum MetadataControl {
     /// Something else answers there (a cloud metadata service). A Marker probe cannot prove it
     /// reachable, so no denial is claimed.
     Other(String),
-    /// Nothing answers there, so there is no positive control.
-    None(String),
+    /// Nothing usable answers there, so there is no positive control.
+    Unavailable(String),
 }
 
-fn classify_metadata_answer(answer: &Result<(u16, String), String>) -> MetadataControl {
-    match answer {
-        Ok((200, body)) if body.trim() == STAND_IN_BODY => MetadataControl::StandIn,
-        Ok((status, body)) => {
-            let shown: String = body.trim().chars().take(60).collect();
-            MetadataControl::Other(format!("HTTP {status} with body {shown:?}"))
-        }
-        Err(why) => MetadataControl::None(why.clone()),
+fn classify_metadata_answer(answer: &MetadataAnswer) -> MetadataControl {
+    if let Some(problem) = &answer.problem {
+        return MetadataControl::Unavailable(problem.clone());
     }
+    match answer.status {
+        Some(200) if answer.body == STAND_IN_BODY.as_bytes() => MetadataControl::StandIn,
+        Some(status) => MetadataControl::Other(format!(
+            "HTTP {status}; unexpected metadata response; {} bytes",
+            answer.body.len()
+        )),
+        None => MetadataControl::Unavailable("no HTTP answer".to_string()),
+    }
+}
+
+/// Append `chunk` only when the result stays within `limit`; `false` leaves `body` unchanged.
+fn extend_within_limit(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    if body
+        .len()
+        .checked_add(chunk.len())
+        .is_none_or(|total| total > limit)
+    {
+        return false;
+    }
+    body.extend_from_slice(chunk);
+    true
+}
+
+/// A sanitized category for a reqwest failure: never the error's own text, which can carry the
+/// URL or response details.
+fn transport_category(e: &reqwest::Error) -> String {
+    let what = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connection failed"
+    } else if e.is_body() || e.is_decode() {
+        "malformed or interrupted response"
+    } else {
+        "transport error"
+    };
+    format!("metadata request: {what}")
+}
+
+/// One GET / of the metadata address, keeping at most `limit` bytes of the body. The request is
+/// fixed (no credentials), proxying is off, redirects are not followed, and the client timeout
+/// covers the body reads.
+async fn bounded_metadata_get(addr: &str, port: u16, limit: usize) -> MetadataAnswer {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            return MetadataAnswer::unavailable(format!("could not build an HTTP client: {e}"));
+        }
+    };
+    let url = format!("http://{addr}:{port}/");
+    let mut response = match client.get(&url).send().await {
+        Ok(response) => response,
+        Err(e) => return MetadataAnswer::unavailable(transport_category(&e)),
+    };
+    let status = response.status().as_u16();
+    // A declared length over the limit is rejected without reading anything...
+    if let Some(len) = response.content_length()
+        && len > limit as u64
+    {
+        return MetadataAnswer::unavailable(format!(
+            "metadata response exceeds {limit}-byte limit (Content-Length {len})"
+        ));
+    }
+    // ...and the read below is bounded too, so a missing or lying Content-Length cannot get past it.
+    let mut body = Vec::with_capacity(limit);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if !extend_within_limit(&mut body, &chunk, limit) {
+                    return MetadataAnswer::unavailable(format!(
+                        "metadata response exceeds {limit}-byte limit"
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return MetadataAnswer::unavailable(transport_category(&e)),
+        }
+    }
+    MetadataAnswer::answered(status, body)
+}
+
+async fn metadata_answer_from_host() -> MetadataAnswer {
+    bounded_metadata_get(METADATA_ADDR, METADATA_PORT, METADATA_RESPONSE_LIMIT).await
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -521,8 +616,8 @@ async fn record_lan_bind(scope: &mut Scope<'_>, lan: Option<IpAddr>, gw: &Bound)
     }
 }
 
-/// Record one denial: `assert_denied` when the subject, the control and the destination are all
-/// ready, otherwise a skip naming what was missing.
+/// Record one denial: the shared paired-control probe when the subject, the control and the
+/// destination are all ready, otherwise a skip naming what was missing.
 async fn denied(
     scope: &mut Scope<'_>,
     id: &str,
@@ -533,7 +628,7 @@ async fn denied(
 ) {
     match (subject, control, probe) {
         (Ok(subject), Ok(control), Ok(probe)) => {
-            assert_denied(scope, id, claim, subject, control, &probe).await
+            probe::assert_denied(scope, id, claim, subject, control, &probe).await
         }
         (subject, control, probe) => {
             let mut why: Vec<String> = Vec::new();
@@ -547,8 +642,88 @@ async fn denied(
     }
 }
 
-/// `denied`, plus the listener's own hit record: a subject request that reached the listener
-/// cannot be mistaken for a denial just because the guest received no response.
+/// The listener's side of a denial, attributed by the unique path each phase requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ListenerEvidence {
+    control_before: usize,
+    subject: usize,
+    control_after: usize,
+    unexpected: usize,
+}
+
+impl ListenerEvidence {
+    fn from_hits(hits: &[Hit], paths: &PhasePaths) -> ListenerEvidence {
+        let mut evidence = ListenerEvidence::default();
+        for hit in hits {
+            if hit.path == paths.before {
+                evidence.control_before += 1;
+            } else if hit.path == paths.subject {
+                evidence.subject += 1;
+            } else if hit.path == paths.after {
+                evidence.control_after += 1;
+            } else {
+                evidence.unexpected += 1;
+            }
+        }
+        evidence
+    }
+
+    /// Exactly one request per control phase and nothing else.
+    fn is_complete_and_consistent(&self) -> bool {
+        self.control_before == 1
+            && self.subject == 0
+            && self.control_after == 1
+            && self.unexpected == 0
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "listener before={} subject={} after={} other={}",
+            self.control_before, self.subject, self.control_after, self.unexpected
+        )
+    }
+}
+
+/// Combine the guest probes' decision with the listener's record.
+///
+/// A confirmed subject request is always `Fail`; an existing `Fail` is never downgraded; a
+/// `Pass` needs complete, consistent evidence from both control phases; everything else is
+/// `Skip`.
+fn decide_listener_denial(probe: &Decision, evidence: &ListenerEvidence) -> Decision {
+    let base = match probe {
+        Decision::Pass(detail) | Decision::Fail(detail) | Decision::Skip(detail) => detail.clone(),
+    };
+    let summary = evidence.summary();
+    if evidence.subject > 0 {
+        return Decision::Fail(format!(
+            "{base}; {summary}; a subject request reached the listener"
+        ));
+    }
+    match probe {
+        Decision::Fail(_) => Decision::Fail(format!("{base}; {summary}")),
+        Decision::Pass(_) if evidence.is_complete_and_consistent() => {
+            Decision::Pass(format!("{base}; {summary}"))
+        }
+        Decision::Pass(_) => Decision::Skip(format!(
+            "{base}; {summary}; the listener evidence is missing or ambiguous"
+        )),
+        Decision::Skip(_) => Decision::Skip(format!("{base}; {summary}")),
+    }
+}
+
+/// Record one listener-aware denial, under one check id.
+fn record_listener_denial(
+    scope: &mut Scope<'_>,
+    id: &str,
+    claim: &str,
+    probe: &Decision,
+    evidence: &ListenerEvidence,
+) {
+    probe::record(scope, id, claim, decide_listener_denial(probe, evidence));
+}
+
+/// A denial against a controlled listener: the shared probe sequence, with one unique request
+/// path per phase, reconciled with the listener's hit record.
 async fn denied_against_listener(
     scope: &mut Scope<'_>,
     id: &str,
@@ -556,7 +731,7 @@ async fn denied_against_listener(
     subject: &Result<Sandbox, String>,
     control: &Result<Sandbox, String>,
     target: Result<(&Listener, Probe), String>,
-    meta: &RunMeta,
+    run_id: &str,
 ) {
     let (subject, control, (listener, probe)) = match (subject, control, target) {
         (Ok(subject), Ok(control), Ok(target)) => (subject, control, target),
@@ -571,35 +746,16 @@ async fn denied_against_listener(
             return;
         }
     };
-    // assert_denied records into a scratch report so its decision can be combined with the
-    // listener's hit record and recorded once, under the one id of the inventory.
-    let mut scratch = ProofReport::new(PROOF, TITLE, meta);
-    assert_denied(&mut scratch.on(None), id, claim, subject, control, &probe).await;
-    let check = scratch
-        .checks
-        .pop()
-        .expect("assert_denied records exactly one check");
-    let hits = listener.hits().len();
-    let detail = format!(
-        "{}; the listener saw {hits} hit(s), and the control makes at most {CONTROL_PROBES}",
-        check.detail
+    let paths = PhasePaths::new(run_id, id);
+    let attempts = evaluate_denial(subject, control, &probe, Some(&paths)).await;
+    let evidence = ListenerEvidence::from_hits(&listener.hits(), &paths);
+    record_listener_denial(
+        scope,
+        id,
+        claim,
+        &attempts.decision(&probe.label),
+        &evidence,
     );
-    match (check.outcome, hit_evidence(check.outcome, hits)) {
-        (Outcome::Pass, HitEvidence::Consistent) => scope.require(id, claim, true, detail),
-        (Outcome::Fail, _) => scope.require(id, claim, false, detail),
-        (_, HitEvidence::Unexpected) => scope.require(
-            id,
-            claim,
-            false,
-            format!("a request reached the listener beyond the control's probes: {detail}"),
-        ),
-        (Outcome::Pass, HitEvidence::Unattributable) => scope.skip(
-            id,
-            claim,
-            format!("the denial is not demonstrated with attributable listener evidence: {detail}"),
-        ),
-        _ => scope.skip(id, claim, detail),
-    }
 }
 
 /// Why a sandbox could not be used, for a check's skip detail.
@@ -610,29 +766,6 @@ fn sandbox_problem(name: &str, what: &Result<Sandbox, String>) -> Option<String>
     }
 }
 
-/// One HTTP GET to the metadata address from the host: the status and body, or why there was
-/// no HTTP answer. No secrets are involved; the answer only says which metadata service is there.
-async fn metadata_answer_from_host() -> Result<(u16, String), String> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| format!("could not build an HTTP client: {e}"))?;
-    let url = format!("http://{METADATA_ADDR}:{METADATA_PORT}/");
-    match client.get(&url).send().await {
-        Ok(response) => {
-            let status = response.status().as_u16();
-            let body = response
-                .text()
-                .await
-                .map_err(|e| format!("the answer from {url} could not be read: {e}"))?;
-            Ok((status, body))
-        }
-        Err(e) => Err(format!("no HTTP answer from {url}: {e}")),
-    }
-}
-
 async fn record_denials(
     scope: &mut Scope<'_>,
     cx: &ProofCx,
@@ -640,6 +773,8 @@ async fn record_denials(
     control: &Result<Sandbox, String>,
     hosts: &HostListeners,
 ) {
+    let run_id = cx.meta.run_id.as_str();
+
     let x = match hosts.x.listener() {
         Ok(listener) => Ok((
             listener,
@@ -654,7 +789,7 @@ async fn record_denials(
         subject,
         control,
         x,
-        &cx.meta,
+        run_id,
     )
     .await;
 
@@ -672,7 +807,7 @@ async fn record_denials(
         subject,
         control,
         s,
-        &cx.meta,
+        run_id,
     )
     .await;
 
@@ -689,16 +824,7 @@ async fn record_denials(
         (None, _) => Err("N: no LAN address could be determined".to_string()),
         (_, Err(why)) => Err(format!("N: {why}")),
     };
-    denied_against_listener(
-        scope,
-        "lan-denied",
-        LAN_DENIED,
-        subject,
-        control,
-        n,
-        &cx.meta,
-    )
-    .await;
+    denied_against_listener(scope, "lan-denied", LAN_DENIED, subject, control, n, run_id).await;
 
     match classify_metadata_answer(&metadata_answer_from_host().await) {
         MetadataControl::StandIn => {
@@ -714,10 +840,10 @@ async fn record_denials(
                  is claimed"
             ),
         ),
-        MetadataControl::None(why) => scope.skip(
+        MetadataControl::Unavailable(why) => scope.skip(
             "metadata-denied",
             METADATA_DENIED,
-            format!("nothing answers at {METADATA_ADDR}:{METADATA_PORT} from the host ({why}), so the control cannot demonstrate the denial"),
+            format!("no usable metadata control at {METADATA_ADDR}:{METADATA_PORT} ({why}), so the denial cannot be demonstrated"),
         ),
     }
 
@@ -879,10 +1005,34 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
+
     use microsandbox::NetworkAction;
+
+    use crate::harness::{Outcome, RunMeta, render_markdown};
+
+    /// A sentinel that must never appear in a diagnostic, a report or its rendering.
+    const SYNTHETIC_SECRET: &str = "SYNTHETIC_SECRET_MUST_NEVER_APPEAR_48291";
 
     fn field<T: serde::Serialize>(v: &T) -> serde_json::Value {
         serde_json::to_value(v).unwrap()
+    }
+
+    fn meta() -> RunMeta {
+        RunMeta {
+            run_id: "0123abcd".to_string(),
+            started_at: String::new(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            kernel: String::new(),
+            msb_runtime_version: String::new(),
+            msb_sdk_version: String::new(),
+            image_family: "alpine".to_string(),
+            image_digest: String::new(),
+            proofs_commit: String::new(),
+            fixtures_mode: "controlled".to_string(),
+            supplementary: false,
+        }
     }
 
     fn seen(connected: bool) -> Seen {
@@ -894,6 +1044,10 @@ mod tests {
                 "connection refused".to_string()
             },
         }
+    }
+
+    fn answer(status: u16, body: impl AsRef<[u8]>) -> MetadataAnswer {
+        MetadataAnswer::answered(status, body.as_ref().to_vec())
     }
 
     #[test]
@@ -1027,91 +1181,428 @@ mod tests {
         ));
     }
 
+    fn kind(decision: &Decision) -> &'static str {
+        match decision {
+            Decision::Pass(_) => "pass",
+            Decision::Fail(_) => "fail",
+            Decision::Skip(_) => "skip",
+        }
+    }
+
     #[test]
-    fn denial_hit_evidence_accounts_for_the_controls_two_probes() {
-        assert_eq!(
-            hit_evidence(Outcome::Pass, CONTROL_PROBES),
-            HitEvidence::Consistent
-        );
-        assert_eq!(
-            hit_evidence(Outcome::Pass, CONTROL_PROBES + 1),
-            HitEvidence::Unexpected
-        );
-        assert_eq!(hit_evidence(Outcome::Pass, 0), HitEvidence::Unattributable);
-        // A failed or skipped check is never a successful denial.
-        for hits in 0..=CONTROL_PROBES + 2 {
-            assert_eq!(hit_evidence(Outcome::Fail, hits), HitEvidence::Consistent);
+    fn listener_denial_decision_table() {
+        let pass = Decision::Pass("denied".into());
+        let skipped = Decision::Skip("unevaluable".into());
+        let failed = Decision::Fail("reachable".into());
+        let ev = |control_before, subject, control_after, unexpected| ListenerEvidence {
+            control_before,
+            subject,
+            control_after,
+            unexpected,
+        };
+        let cases = [
+            // probe, before, subject, after, other, want
+            (&pass, 1, 0, 1, 0, "pass"),
+            (&pass, 1, 1, 1, 0, "fail"),
+            (&pass, 0, 0, 1, 0, "skip"),
+            (&pass, 1, 0, 0, 0, "skip"),
+            (&pass, 1, 0, 1, 1, "skip"),
+            (&skipped, 1, 1, 1, 0, "fail"),
+            (&skipped, 0, 1, 0, 0, "fail"),
+            (&skipped, 1, 0, 1, 0, "skip"),
+            (&skipped, 0, 0, 0, 0, "skip"),
+            (&failed, 1, 0, 1, 0, "fail"),
+            (&failed, 0, 0, 0, 0, "fail"),
+        ];
+        for (probe, before, subject, after, other, want) in cases {
+            let got = decide_listener_denial(probe, &ev(before, subject, after, other));
             assert_eq!(
-                hit_evidence(Outcome::Skipped, hits),
-                HitEvidence::Consistent
+                kind(&got),
+                want,
+                "probe {probe:?}, evidence {before}/{subject}/{after}/{other}: {got:?}"
             );
         }
     }
 
     #[test]
-    fn gateway_decision_requires_the_marker_and_exactly_one_hit() {
+    fn confirmed_subject_hit_overrides_guest_timeout() {
+        let timeout = Decision::Skip(
+            "subject: could not evaluate: guest reachability probe: timed out".into(),
+        );
+        let ev = ListenerEvidence {
+            control_before: 1,
+            subject: 1,
+            control_after: 1,
+            unexpected: 0,
+        };
         assert!(matches!(
-            decide_gateway(&Ok(seen(true)), 1),
-            Decision::Pass(_)
-        ));
-        assert!(matches!(
-            decide_gateway(&Ok(seen(true)), 0),
-            Decision::Fail(_)
-        ));
-        assert!(matches!(
-            decide_gateway(&Ok(seen(true)), 2),
-            Decision::Fail(_)
-        ));
-        assert!(matches!(
-            decide_gateway(&Ok(seen(false)), 0),
-            Decision::Fail(_)
-        ));
-        assert!(matches!(
-            decide_gateway(&Err("timed out".into()), 0),
-            Decision::Skip(_)
-        ));
-        // A hit with no response from the peer is still not a successful gateway check.
-        assert!(matches!(
-            decide_gateway(&Ok(seen(false)), 1),
+            decide_listener_denial(&timeout, &ev),
             Decision::Fail(_)
         ));
     }
 
     #[test]
-    fn wildcard_runs_only_after_an_evaluated_gateway_failure() {
-        assert_eq!(
-            wildcard_plan(&Decision::Pass("ok".into())),
-            WildcardPlan::NotNeeded
+    fn confirmed_subject_hit_overrides_missing_control() {
+        let missing = Decision::Skip(
+            "control could not reach the gateway port; denial not demonstrated".into(),
         );
-        assert_eq!(
-            wildcard_plan(&Decision::Fail("no".into())),
-            WildcardPlan::Diagnose
-        );
-        match wildcard_plan(&Decision::Skip("timed out".into())) {
-            WildcardPlan::Skip(why) => assert!(
-                why.contains("could not be evaluated") && why.contains("no wildcard listener")
-            ),
-            other => panic!("{other:?}"),
+        let ev = ListenerEvidence {
+            control_before: 0,
+            subject: 1,
+            control_after: 0,
+            unexpected: 0,
+        };
+        assert!(matches!(
+            decide_listener_denial(&missing, &ev),
+            Decision::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn existing_failure_is_never_downgraded() {
+        let failed = Decision::Fail("the port is reachable from the subject".into());
+        for ev in [
+            ListenerEvidence::default(),
+            ListenerEvidence {
+                control_before: 1,
+                subject: 0,
+                control_after: 1,
+                unexpected: 0,
+            },
+            ListenerEvidence {
+                control_before: 2,
+                subject: 2,
+                control_after: 2,
+                unexpected: 2,
+            },
+        ] {
+            assert!(
+                matches!(decide_listener_denial(&failed, &ev), Decision::Fail(_)),
+                "{ev:?}"
+            );
         }
     }
 
     #[test]
-    fn metadata_control_tells_the_stand_in_from_other_services() {
+    fn unrelated_request_is_not_attributed_to_subject() {
+        let pass = Decision::Pass("denied".into());
+        let ev = ListenerEvidence {
+            control_before: 1,
+            subject: 0,
+            control_after: 1,
+            unexpected: 1,
+        };
+        let got = decide_listener_denial(&pass, &ev);
+        assert!(matches!(got, Decision::Skip(_)), "{got:?}");
+    }
+
+    #[test]
+    fn missing_control_listener_evidence_cannot_pass() {
+        let pass = Decision::Pass("denied".into());
+        for ev in [
+            ListenerEvidence {
+                control_before: 0,
+                subject: 0,
+                control_after: 1,
+                unexpected: 0,
+            },
+            ListenerEvidence {
+                control_before: 1,
+                subject: 0,
+                control_after: 0,
+                unexpected: 0,
+            },
+            ListenerEvidence::default(),
+        ] {
+            assert!(
+                matches!(decide_listener_denial(&pass, &ev), Decision::Skip(_)),
+                "{ev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_control_evidence_cannot_pass() {
+        let pass = Decision::Pass("denied".into());
+        for ev in [
+            ListenerEvidence {
+                control_before: 2,
+                subject: 0,
+                control_after: 1,
+                unexpected: 0,
+            },
+            ListenerEvidence {
+                control_before: 1,
+                subject: 0,
+                control_after: 2,
+                unexpected: 0,
+            },
+        ] {
+            assert!(
+                matches!(decide_listener_denial(&pass, &ev), Decision::Skip(_)),
+                "{ev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consistent_denial_passes() {
+        let pass = Decision::Pass("denied".into());
+        let ev = ListenerEvidence {
+            control_before: 1,
+            subject: 0,
+            control_after: 1,
+            unexpected: 0,
+        };
+        assert!(matches!(
+            decide_listener_denial(&pass, &ev),
+            Decision::Pass(_)
+        ));
+    }
+
+    #[test]
+    fn listener_denial_records_exactly_one_check() {
+        let mut report = ProofReport::new(PROOF, TITLE, &meta());
+        let ev = ListenerEvidence {
+            control_before: 1,
+            subject: 0,
+            control_after: 1,
+            unexpected: 0,
+        };
+        record_listener_denial(
+            &mut report.on(None),
+            "other-port-denied",
+            OTHER_PORT_DENIED,
+            &Decision::Pass("denied".into()),
+            &ev,
+        );
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].id, "other-port-denied");
+        assert_eq!(report.checks[0].outcome, Outcome::Pass);
+    }
+
+    /// One raw HTTP GET to `port`, writing the answer away.
+    async fn get(port: u16, path: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf).await;
+    }
+
+    #[tokio::test]
+    async fn listener_evidence_attributes_the_three_phases() {
+        let listener = Listener::start(IpAddr::V4(Ipv4Addr::LOCALHOST), ok_marker)
+            .await
+            .unwrap();
+        let paths = PhasePaths::new("0123abcd", "other-port-denied");
+        get(listener.port, &paths.before).await;
+        get(listener.port, &paths.after).await;
+        let evidence = ListenerEvidence::from_hits(&listener.hits(), &paths);
         assert_eq!(
-            classify_metadata_answer(&Ok((200, format!("{STAND_IN_BODY}\n")))),
+            evidence,
+            ListenerEvidence {
+                control_before: 1,
+                subject: 0,
+                control_after: 1,
+                unexpected: 0
+            }
+        );
+        let pass = Decision::Pass("denied".into());
+        assert!(matches!(
+            decide_listener_denial(&pass, &evidence),
+            Decision::Pass(_)
+        ));
+
+        // An additional identified subject request: the denial must not stand.
+        get(listener.port, &paths.subject).await;
+        let evidence = ListenerEvidence::from_hits(&listener.hits(), &paths);
+        assert_eq!(evidence.subject, 1);
+        assert!(matches!(
+            decide_listener_denial(&pass, &evidence),
+            Decision::Fail(_)
+        ));
+    }
+
+    /// A one-shot loopback HTTP server: it answers one request with `response`, then closes.
+    async fn raw_http_fixture(response: Vec<u8>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn metadata_exact_marker_is_accepted() {
+        assert_eq!(
+            classify_metadata_answer(&answer(200, STAND_IN_BODY)),
             MetadataControl::StandIn
         );
+    }
+
+    #[test]
+    fn metadata_unexpected_body_is_never_disclosed() {
+        let got = classify_metadata_answer(&answer(200, SYNTHETIC_SECRET));
+        let MetadataControl::Other(what) = &got else {
+            panic!("{got:?}")
+        };
+        assert!(!what.contains(SYNTHETIC_SECRET), "{what}");
+        assert!(what.contains("HTTP 200"), "{what}");
+    }
+
+    #[test]
+    fn metadata_non_200_body_is_never_disclosed() {
+        for status in [401u16, 403, 404, 500] {
+            let got = classify_metadata_answer(&answer(status, SYNTHETIC_SECRET));
+            let MetadataControl::Other(what) = &got else {
+                panic!("{status}: {got:?}")
+            };
+            assert!(!what.contains(SYNTHETIC_SECRET), "{status}: {what}");
+            assert!(what.contains(&format!("HTTP {status}")), "{status}: {what}");
+        }
+    }
+
+    #[test]
+    fn metadata_partial_marker_is_rejected() {
         assert!(matches!(
-            classify_metadata_answer(&Ok((200, "iam-credentials".into()))),
-            MetadataControl::Other(what) if what.contains("HTTP 200")
-        ));
-        assert!(matches!(
-            classify_metadata_answer(&Ok((403, String::new()))),
+            classify_metadata_answer(&answer(200, "marker:8")),
             MetadataControl::Other(_)
         ));
         assert!(matches!(
-            classify_metadata_answer(&Err("connection refused".into())),
-            MetadataControl::None(_)
+            classify_metadata_answer(&answer(200, "")),
+            MetadataControl::Other(_)
         ));
+    }
+
+    #[test]
+    fn metadata_marker_with_extra_bytes_is_rejected() {
+        for body in ["marker:80\n", "marker:80x", " marker:80", "marker:81"] {
+            assert!(
+                matches!(
+                    classify_metadata_answer(&answer(200, body)),
+                    MetadataControl::Other(_)
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_transport_error_is_skipped() {
+        assert!(matches!(
+            classify_metadata_answer(&MetadataAnswer::unavailable(
+                "metadata request: connection failed"
+            )),
+            MetadataControl::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_metadata_answer(&MetadataAnswer::unavailable("metadata request: timeout")),
+            MetadataControl::Unavailable(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn metadata_oversized_body_is_skipped() {
+        let body = SYNTHETIC_SECRET.repeat(100);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let port = raw_http_fixture(response.into_bytes()).await;
+        let got = bounded_metadata_get("127.0.0.1", port, METADATA_RESPONSE_LIMIT).await;
+        let MetadataControl::Unavailable(why) = classify_metadata_answer(&got) else {
+            panic!("{got:?}")
+        };
+        assert!(why.contains("exceeds"), "{why}");
+        assert!(!why.contains(SYNTHETIC_SECRET), "{why}");
+    }
+
+    #[tokio::test]
+    async fn metadata_missing_content_length_is_still_bounded() {
+        let body = SYNTHETIC_SECRET.repeat(100);
+        // No Content-Length: the body is delimited by the connection close.
+        let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+        let port = raw_http_fixture(response.into_bytes()).await;
+        let got = bounded_metadata_get("127.0.0.1", port, METADATA_RESPONSE_LIMIT).await;
+        let MetadataControl::Unavailable(why) = classify_metadata_answer(&got) else {
+            panic!("{got:?}")
+        };
+        assert!(why.contains("exceeds"), "{why}");
+        assert!(!why.contains(SYNTHETIC_SECRET), "{why}");
+    }
+
+    #[tokio::test]
+    async fn metadata_transport_failure_is_unavailable() {
+        // A loopback port that nothing listens on: an ordinary connection failure.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let got = bounded_metadata_get("127.0.0.1", port, METADATA_RESPONSE_LIMIT).await;
+        let MetadataControl::Unavailable(why) = classify_metadata_answer(&got) else {
+            panic!("{got:?}")
+        };
+        assert!(why.contains("metadata request"), "{why}");
+    }
+
+    #[test]
+    fn extend_within_limit_never_grows_past_the_limit() {
+        let mut body = vec![0u8; 1020];
+        assert!(!extend_within_limit(&mut body, &[0u8; 5], 1024));
+        assert_eq!(
+            body.len(),
+            1020,
+            "a refused chunk leaves the body unchanged"
+        );
+        assert!(extend_within_limit(&mut body, &[0u8; 4], 1024));
+        assert_eq!(body.len(), 1024);
+        assert!(!extend_within_limit(&mut body, &[0u8; 1], 1024));
+    }
+
+    #[test]
+    fn metadata_report_contains_no_response_body() {
+        let answer = answer(200, SYNTHETIC_SECRET);
+        let MetadataControl::Other(what) = classify_metadata_answer(&answer) else {
+            panic!()
+        };
+        let mut report = ProofReport::new(PROOF, TITLE, &meta());
+        report
+            .on(None)
+            .skip("metadata-denied", METADATA_DENIED, what);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains(SYNTHETIC_SECRET), "{json}");
+        let rendered = render_markdown(&[(report, expected(&Fixtures::none()))], &[]);
+        assert!(!rendered.contains(SYNTHETIC_SECRET), "{rendered}");
+    }
+
+    /// A peer of the subject and one of the control, for attribution tests.
+    #[test]
+    fn hit_peers_are_kept_out_of_evidence() {
+        // ListenerEvidence keeps counts only: nothing from a Hit (authorization, body, peer)
+        // can reach a diagnostic through it.
+        let hit = Hit {
+            path: "/proof/0123abcd/other-port-denied/subject".to_string(),
+            authorization: Some("Bearer SYNTHETIC_SECRET_MUST_NEVER_APPEAR_48291".to_string()),
+            peer: SocketAddr::from(([127, 0, 0, 1], 4000)),
+            body: SYNTHETIC_SECRET.as_bytes().to_vec(),
+        };
+        let paths = PhasePaths::new("0123abcd", "other-port-denied");
+        let evidence = ListenerEvidence::from_hits(&[hit], &paths);
+        let text = format!("{evidence:?} {}", evidence.summary());
+        assert!(!text.contains(SYNTHETIC_SECRET), "{text}");
     }
 }

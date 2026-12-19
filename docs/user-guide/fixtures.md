@@ -40,6 +40,25 @@ All hosts must be reachable from the proof machine over HTTPS on port 443.
 > tell a 403 sent by your host from the 403 the microsandbox gateway sends when it denies a
 > connection, so the harness treats any 403 on an HTTPS probe as "could not evaluate".
 
+## Metadata and P0-1
+
+P0-1 checks that a sandbox cannot reach the cloud metadata address (`169.254.169.254:80`)
+when its policy does not allow it. A denial is only claimed when a control sandbox, whose
+policy allows the address, reaches it first.
+
+The harness recognises only the dedicated stand-in as that control, because its `Marker`
+probe can validate only the stand-in's exact `marker:80` answer. `sudo msb-proofs host-net
+up` adds `169.254.169.254/32` on `lo` and serves that answer; `sudo msb-proofs host-net
+down` removes it again.
+
+- On a host that already has a metadata service, `host-net up` refuses; it does not replace
+  it. That is intended. Use a dedicated test host for the proof instead of disabling or
+  replacing a cloud metadata service.
+- If something answers but not with the marker, `metadata-denied` is `Skipped`, and a
+  skipped Required check makes P0-1 `Inconclusive`.
+- P0-1's Linux approval run also needs controlled fixtures; with public stand-ins it is
+  skipped.
+
 ## The secret receiver
 
 Some proofs check that a secret placed in a sandbox reaches only the destination it was

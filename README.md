@@ -76,6 +76,11 @@ cargo run -p msb-proofs -- all --public-fixtures
 Today this exits `3` with every proof `Inconclusive`: nine proofs are stubs, and on Linux
 P0-1's approval run needs controlled fixtures. A KVM host with `proofs/fixtures.toml` is
 what lets P0-1 actually run its checks.
+
+P0-1's `metadata-denied` check also needs a positive control: the metadata address must
+answer with the dedicated stand-in's marker (`sudo msb-proofs host-net up` on a host with no
+metadata service). On a host with an existing metadata service that does not answer the
+marker, the check is skipped and P0-1 stays `Inconclusive`.
 [Getting started](docs/user-guide/getting-started.md) covers the rest.
 
 ## Development

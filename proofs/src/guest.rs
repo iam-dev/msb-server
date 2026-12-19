@@ -82,16 +82,43 @@ const RAW_FIRST_FLIGHT: &str = "msb-proofs probe\\r\\n\\r\\n";
 
 /// The `sh -c` script for one probe. `host` and `port` are validated, never interpolated raw.
 pub fn probe_script(kind: ProbeKind, host: &str, port: u16) -> Result<String> {
+    probe_script_path(kind, host, port, "/")
+}
+
+/// A request path the Marker script may carry: absolute, short, and only characters that are
+/// safe inside the script's single quotes.
+pub fn check_path(path: &str) -> Result<()> {
+    let ok = path.starts_with('/')
+        && path.len() <= 128
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        bail!("path {path:?} has characters the guest helper will not send")
+    }
+}
+
+/// `probe_script`, with `path` as the Marker request's path (other kinds ignore it). A caller
+/// uses this to give each request a unique path, so a controlled listener's record can attribute
+/// it.
+pub fn probe_script_path(kind: ProbeKind, host: &str, port: u16, path: &str) -> Result<String> {
     check_host(host)?;
+    check_path(path)?;
     // An IPv6 literal needs brackets in a URL.
-    let url_host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let url_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     Ok(match kind {
         // Raw HTTP over nc, not wget: busybox wget hides the headers and body of an error
         // response, and those are what tell the gateway's own 403 from anything else. At most
         // 2048 bytes of the answer are shown; the count is of everything received.
         ProbeKind::Marker => format!(
             "f=/tmp/proof-http.$$; \
-             (printf 'GET / HTTP/1.0\\r\\nHost: {url_host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 2) \
+             (printf 'GET {path} HTTP/1.0\\r\\nHost: {url_host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 2) \
              | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
              n=$(wc -c <\"$f\" | tr -d ' '); \
              head -c 2048 \"$f\"; rm -f \"$f\"; \
@@ -324,7 +351,18 @@ fn parse_raw_summary(stdout: &str) -> Option<(i32, u64)> {
 /// Run one probe from inside `sb`. `Err` means the probe could not be evaluated, including the
 /// helper's own timeout.
 pub async fn probe(sb: &Sandbox, kind: ProbeKind, host: &str, port: u16) -> std::result::Result<Seen, String> {
-    let script = probe_script(kind, host, port).map_err(|e| format!("{e:#}"))?;
+    probe_path(sb, kind, host, port, "/").await
+}
+
+/// `probe`, with `path` as the Marker request's path (other kinds ignore it).
+pub async fn probe_path(
+    sb: &Sandbox,
+    kind: ProbeKind,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> std::result::Result<Seen, String> {
+    let script = probe_script_path(kind, host, port, path).map_err(|e| format!("{e:#}"))?;
     let (code, stdout, stderr) = sh_within(sb, &script, PROBE_HELPER_LIMIT, "guest reachability probe")
         .await
         .map_err(|e| format!("{e:#}"))?;

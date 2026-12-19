@@ -54,7 +54,8 @@ one.
 `Inconclusive` means the run did not establish the guarantee and did not refute it. Common
 causes:
 
-- The proof is still a stub and recorded no checks. This is every proof today.
+- The proof is still a stub and recorded no checks. Nine of the ten proofs are stubs; P0-1
+  is implemented.
 - A probe could not be evaluated, for example because a tool was missing in the image or a
   host answered in a way the harness could not classify.
 - A control probe did not connect, so a denial could not be told from an outage.
