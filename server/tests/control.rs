@@ -246,8 +246,12 @@ async fn opencode_is_seeded_once_and_requires_a_model() {
     assert_eq!(b["state"], "running");
     assert!(!b.to_string().contains("test-provider-key"));
 
+    let Demo { _tmp, state, router } = d;
+    drop(router);
+    drop(state);
+    let state = AppState::open(_tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
     let extra = control::routes(
-        d.state.clone(),
+        state.clone(),
         Arc::new(FakeRuntime::default()),
         true,
         true,
@@ -256,8 +260,9 @@ async fn opencode_is_seeded_once_and_requires_a_model() {
     .await
     .unwrap();
     let reopened = Demo {
-        router: app(d.state.clone(), extra),
-        ..d
+        router: app(state.clone(), extra),
+        state,
+        _tmp,
     };
     let templates = reopened.get("/templates").await;
     assert_eq!(templates.as_array().unwrap().len(), 1);
