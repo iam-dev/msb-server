@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["sdk"]
-sdk = ["dep:microsandbox", "dep:microsandbox-image"]
+sdk = ["dep:microsandbox", "dep:microsandbox-image", "dep:oci-client"]
 
 [dependencies]
 async-stream = "0.3"
@@ -15,6 +15,7 @@ futures-core = "0.3"
 futures-util = "0.3"
 microsandbox = { version = "=0.8.5", optional = true }
 microsandbox-image = { version = "=0.8.5", optional = true }
+oci-client = { version = "0.18", default-features = false, optional = true }
 oci-spec = { version = "0.10", default-features = false, features = ["distribution"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

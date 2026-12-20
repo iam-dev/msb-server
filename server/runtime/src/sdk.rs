@@ -17,7 +17,10 @@ use microsandbox::{
     Context, ExecControl, ExecEvent, Image, ImageHandle, LocalContext, MicrosandboxError,
     NetworkPolicy, Sandbox, SandboxConfig, SandboxListBuilder,
 };
-use microsandbox_image::{GlobalCache, Platform, PullOptions, PullPolicy, Reference, Registry};
+use microsandbox_image::{
+    GlobalCache, ImageError, Platform, PullOptions, PullPolicy, Reference, Registry,
+};
+use oci_client::errors::{OciDistributionError, OciErrorCode};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::validate::{
@@ -642,7 +645,7 @@ impl Runtime for MicrosandboxRuntime {
         let (_, metadata) = registry
             .pull_with_metadata(&reference, &options, None)
             .await
-            .map_err(|_| RuntimeError::Backend("registry image pull failed".into()))?;
+            .map_err(image_pull_error)?;
         let reference = reference.whole();
         Image::persist(&self.local, &reference, metadata)
             .await
@@ -1128,6 +1131,22 @@ fn encode(value: &impl serde::Serialize) -> Result<String> {
         .map_err(|_| RuntimeError::Backend("runtime settings could not be encoded".into()))
 }
 
+fn image_pull_error(error: ImageError) -> RuntimeError {
+    // Require a definitive absence code in every entry before reporting a missing image.
+    if let ImageError::Registry(OciDistributionError::RegistryError { envelope, .. }) = error
+        && !envelope.errors.is_empty()
+        && envelope.errors.iter().all(|entry| {
+            matches!(
+                entry.code,
+                OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown
+            )
+        })
+    {
+        return RuntimeError::NotFound("registry image not found".into());
+    }
+    RuntimeError::Backend("registry image pull failed".into())
+}
+
 fn sdk_error(operation: &str, error: MicrosandboxError) -> RuntimeError {
     // The SDK can include guest output, configuration, or registry details in
     // diagnostics. Only operation names and stable classifications cross this boundary.
@@ -1218,6 +1237,80 @@ mod tests {
     use super::*;
     use microsandbox::SecretSource;
     use microsandbox::sandbox::{HostPattern, SecretViolationAction};
+    use oci_client::errors::{OciEnvelope, OciError};
+
+    #[test]
+    fn pull_errors_report_missing_images_from_oci_codes() {
+        use OciErrorCode::{BlobUnknown, Denied, ManifestUnknown, NameUnknown, Unauthorized};
+
+        let cases = [
+            (vec![ManifestUnknown], true),
+            (vec![NameUnknown], true),
+            (vec![NameUnknown, ManifestUnknown], true),
+            (vec![], false),
+            (vec![Denied], false),
+            (vec![ManifestUnknown, Denied], false),
+            (vec![Unauthorized, NameUnknown], false),
+            (vec![ManifestUnknown, BlobUnknown], false),
+            (vec![OciErrorCode::Other("VENDOR_FAILURE".into())], false),
+        ];
+        for (codes, not_found) in cases {
+            let case = format!("{codes:?}");
+            let envelope = OciEnvelope {
+                errors: codes
+                    .into_iter()
+                    .map(|code| OciError {
+                        code,
+                        message: "MANIFEST_UNKNOWN synthetic registry message".into(),
+                        detail: serde_json::json!({"value": "synthetic registry detail"}),
+                    })
+                    .collect(),
+            };
+            let error =
+                image_pull_error(ImageError::Registry(OciDistributionError::RegistryError {
+                    envelope,
+                    url: "https://registry.example.invalid/v2/private/image/manifests/missing"
+                        .into(),
+                }));
+
+            if not_found {
+                assert!(
+                    matches!(error, RuntimeError::NotFound(ref message) if message == "registry image not found"),
+                    "{case}: {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, RuntimeError::Backend(ref message) if message == "registry image pull failed"),
+                    "{case}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pull_errors_without_authoritative_oci_codes_remain_backend_errors() {
+        let detail = "MANIFEST_UNKNOWN synthetic registry diagnostic";
+        let cases = [
+            ImageError::Registry(OciDistributionError::ServerError {
+                code: 404,
+                url: "https://registry.example.invalid/v2/private/image/manifests/missing".into(),
+                message: detail.into(),
+            }),
+            ImageError::Registry(OciDistributionError::AuthenticationFailure(detail.into())),
+            ImageError::Registry(OciDistributionError::ImageManifestNotFoundError(
+                detail.into(),
+            )),
+            ImageError::ManifestParse(detail.into()),
+        ];
+        for error in cases {
+            let case = format!("{error:?}");
+            let result = image_pull_error(error);
+            assert!(
+                matches!(result, RuntimeError::Backend(ref message) if message == "registry image pull failed"),
+                "{case}: {result:?}"
+            );
+        }
+    }
 
     fn launch() -> LaunchConfig {
         LaunchConfig {
