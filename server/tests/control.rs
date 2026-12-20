@@ -154,10 +154,7 @@ async fn one_slot_then_stop_restart_and_delete() {
     assert_eq!(d.get("/sandboxes").await, json!([]));
 }
 
-#[tokio::test]
-async fn restart_completes_after_client_disconnect() {
-    let runtime = Arc::new(FakeRuntime::default());
-    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+async fn stopped_workspace_with_file(d: &Demo) -> (Value, String) {
     let template = d.template().await;
     let original = d
         .post(
@@ -169,7 +166,28 @@ async fn restart_completes_after_client_disconnect() {
     d.ok("PUT", &format!("{path}/files?path=/tmp/a"), json!("hello"))
         .await;
     d.post(&format!("{path}/stop"), Value::Null).await;
+    (original, path)
+}
 
+async fn wait_for_sandbox_state(d: &Demo, path: &str, state: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let sandbox = d.get(path).await;
+            if sandbox["state"] == state {
+                break sandbox;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{path} did not reach {state}"))
+}
+
+#[tokio::test]
+async fn restart_completes_after_client_disconnect() {
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let (original, path) = stopped_workspace_with_file(&d).await;
     let (entered, resume) = runtime.pause_next_start().await;
     let start = format!("{path}/start");
     let mut request = Box::pin(d.call("POST", &start, Value::Null));
@@ -185,17 +203,57 @@ async fn restart_completes_after_client_disconnect() {
         .send(())
         .expect("disconnect dropped the runtime start");
 
-    let running = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let sandbox = d.get(&path).await;
-            if sandbox["state"] == "running" {
-                break sandbox;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let running = wait_for_sandbox_state(&d, &path, "running").await;
+    assert_eq!(running["id"], original["id"]);
+    assert_eq!(running["runtime_id"], original["runtime_id"]);
+    assert_eq!(
+        d.get(&format!("{path}/files?path=/tmp/a&download=true"))
+            .await,
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_restart_stops_after_client_disconnect() {
+    use msb_runtime::{Runtime, SandboxState};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let (original, path) = stopped_workspace_with_file(&d).await;
+    let (entered, resume) = runtime.pause_next_start().await;
+    let start = format!("{path}/start");
+    let mut request = Box::pin(d.call("POST", &start, Value::Null));
+    tokio::select! {
+        reply = &mut request => panic!("start completed before the runtime pause: {reply:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), entered) => {
+            result.expect("restart did not reach runtime start").unwrap();
         }
-    })
+    }
+    let pending = d.get(&path).await;
+    assert_eq!(pending["state"], "starting");
+    let ack = tokio::time::timeout(
+        Duration::from_secs(5),
+        d.post(
+            &format!("{path}/cancel"),
+            json!({"launch_id":pending["launch_id"]}),
+        ),
+    )
     .await
-    .expect("restart did not finish after the client disconnected");
+    .expect("cancellation waited for runtime start");
+    assert_eq!(ack["cancel_requested"], true);
+    assert_eq!(d.get(&path).await["state"], "stopping");
+    drop(request);
+    resume
+        .send(())
+        .expect("disconnect dropped the cancelled runtime start");
+
+    let stopped = wait_for_sandbox_state(&d, &path, "stopped").await;
+    assert_eq!(stopped["confirmed_stopped"], true);
+    assert_eq!(stopped["runtime_id"], original["runtime_id"]);
+    let guests = runtime.inventory().await.unwrap();
+    assert_eq!(guests.len(), 1);
+    assert_eq!(guests[0].state, SandboxState::Stopped);
+    let running = d.post(&start, Value::Null).await;
     assert_eq!(running["id"], original["id"]);
     assert_eq!(running["runtime_id"], original["runtime_id"]);
     assert_eq!(
