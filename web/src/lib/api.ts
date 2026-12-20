@@ -48,8 +48,8 @@ export type Secret = Versioned & { hosts: string[]; env: string }
 export type Provider = Versioned & { url: string; enabled: boolean }
 export type Model = Versioned & {
   provider_id: string; upstream: string; users: string[]; groups: string[]
-  public: boolean; used: number; daily_limit: number; enforceable?: boolean
-  request_limit?: number; minimum_output?: number
+  public: boolean; used: number; daily_limit?: number; enforceable?: boolean
+  requests_used?: number; request_limit?: number; minimum_output?: number
 }
 export type Sandbox = {
   id: string; name: string; owner: string; username: string; state: SandboxState
@@ -78,6 +78,7 @@ export type Gateway = {
   healthy: boolean
   models_with_drift?: string[]
   requests: number
+  requests_last_minute?: number
   errors: number
   sessions: { id: string; sandbox: string; model: string; used: number }[]
 }

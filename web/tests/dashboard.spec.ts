@@ -344,6 +344,80 @@ test('local session consumes its launch token and can start and attach to a sand
   expect(teamRequests).toEqual([])
 })
 
+test('granted models show personal rolling allowances on a narrow screen', async ({ context, page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await isolateApi(context)
+  await context.route('**/api/v1/models', (route) => route.fulfill({ json: [
+    { id: 'capped', name: 'Capped', version: 1, used: 1200, daily_limit: 2000, requests_used: 3, request_limit: 8 },
+    { id: 'unlimited', name: 'Uncapped', version: 1, used: 0, daily_limit: 0, requests_used: 0, request_limit: 0 },
+    { id: 'legacy', name: 'Preserved', version: 1, used: 500, daily_limit: 1000 },
+    { id: 'private', name: 'Other account model', version: 1, used: 712, daily_limit: 1500,
+      requests_used: 4, request_limit: 5, public: false, users: ['bob'], groups: [], provider_id: 'private-provider' },
+  ] }))
+
+  await page.goto('/models')
+  await page.getByLabel('Username').fill('alice')
+  await page.getByLabel('Password').fill('test-password')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const table = page.getByRole('table', { name: 'Granted models' })
+  await expect(table.getByRole('columnheader', { name: 'Tokens used / limit' })).toBeVisible()
+  await expect(table.getByRole('columnheader', { name: 'Requests used / limit' })).toBeVisible()
+  await expect(page.getByText(/last 24 hours.*pending token reservations/)).toBeVisible()
+  const capped = table.getByRole('row', { name: /Capped/ })
+  await expect(capped.getByRole('cell', { name: '1,200 / 2,000', exact: true })).toBeVisible()
+  await expect(capped.getByRole('cell', { name: '3 / 8', exact: true })).toBeVisible()
+  await expect(table.getByRole('row', { name: /Uncapped/ }).getByRole('cell', { name: '0 / Unlimited' })).toHaveCount(2)
+  await expect(table.getByRole('row', { name: /Preserved/ }).getByRole('cell', { name: 'Unavailable' })).toBeVisible()
+  await expect(table.getByRole('row', { name: /Other account/ })).toHaveCount(0)
+  await expect(table.getByRole('columnheader', { name: 'Provider' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Add model' })).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+  await page.goto('/gateway')
+  await expect(page.getByText('Page unavailable')).toBeVisible()
+})
+
+for (const mode of ['server', 'local'] as const) {
+  test(`the ${mode} dashboard shows gateway activity and the administrator's personal model usage`, async ({ context, page }) => {
+    await isolateApi(context, administrator, mode)
+    let minuteRequests: number | undefined = 4
+    await context.route('**/api/v1/gateway', (route) => route.fulfill({ json: {
+      healthy: true, requests_last_minute: minuteRequests, requests: 27, errors: 2,
+      sessions: [{ id: 'workspace.1', sandbox: 'my-workspace', model: 'Capped', used: 800 }],
+    } }))
+    await context.route('**/api/v1/models', (route) => route.fulfill({ json: [
+      { id: 'capped', name: 'Capped', version: 1, provider_id: 'provider', upstream: 'upstream-model',
+        used: 700, daily_limit: 1000, requests_used: 5, request_limit: 9, enforceable: true, public: true, users: [], groups: [] },
+    ] }))
+
+    await page.clock.install()
+    await page.goto(mode === 'local' ? '/#token=local-test-token' : '/')
+    await page.getByRole('link', { name: 'Gateway', exact: true }).click()
+    const metric = (label: string) => page.getByText(label, { exact: true }).locator('..').getByRole('definition')
+    const rate = metric('Requests (last 60 seconds)')
+    await expect(rate).toHaveText('4')
+    await expect(metric('Requests (last 24 hours)')).toHaveText('27')
+    await expect(metric('Errors (last 24 hours)')).toHaveText('2')
+    await expect(metric('Active sessions')).toHaveText('1')
+    await expect(page.getByRole('table', { name: 'Gateway sessions' }).getByRole('columnheader', { name: 'Tokens used (last 24 hours)' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Providers', exact: true })).toBeVisible()
+    if (mode === 'server') {
+      minuteRequests = 0
+      await page.clock.fastForward(6100)
+      await expect(rate).toHaveText('0')
+      minuteRequests = undefined
+      await page.clock.fastForward(6100)
+      await expect(rate).toHaveText('Unavailable')
+    }
+
+    await page.getByRole('link', { name: 'Models', exact: true }).click()
+    const model = page.getByRole('table', { name: 'Model catalog' }).getByRole('row', { name: /Capped/ })
+    await expect(model.getByRole('cell', { name: '700 / 1,000', exact: true })).toBeVisible()
+    await expect(model.getByRole('cell', { name: '5 / 9', exact: true })).toBeVisible()
+    await expect(model.getByRole('button', { name: 'Probe' })).toBeVisible()
+  })
+}
+
 for (const mode of ['server', 'local'] as const) {
   test(`the ${mode} dashboard persists its theme and passes accessibility scans`, async ({ context, page }) => {
     test.setTimeout(180000)

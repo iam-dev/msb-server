@@ -16,6 +16,15 @@ const name: FormField = { key: 'name', label: 'Name', required: true }
 const options = (records: { id: string; name: string }[] = []): Option[] =>
   records.map((record) => ({ value: record.id, label: record.name }))
 
+function count(value?: number) {
+  return value == null ? 'Unavailable' : number.format(value)
+}
+
+function allowance(used?: number, limit?: number) {
+  if (used == null && limit == null) return 'Unavailable'
+  return count(used) + ' / ' + (limit === 0 ? 'Unlimited' : count(limit))
+}
+
 function useGrantFields() {
   const { mode, user } = useDashboard()
   const enabled = mode === 'server' && user.admin
@@ -98,12 +107,13 @@ export function Models() {
   const providerName = (id: string) => providers.data?.find((provider) => provider.id === id)?.name ?? id
   const baseColumns: ColumnDef<Model>[] = [
     { accessorKey: 'name', header: 'Model', cell: ({ row }) => <strong>{row.original.name}</strong> },
-    { accessorKey: 'used', header: 'Tokens used today', cell: ({ row }) => number.format(row.original.used ?? 0) },
-    { accessorKey: 'daily_limit', header: 'Daily limit', cell: ({ row }) => row.original.daily_limit ? number.format(row.original.daily_limit) : 'Unlimited' },
+    { accessorKey: 'used', header: 'Tokens used / limit', cell: ({ row }) => allowance(row.original.used, row.original.daily_limit) },
+    { accessorKey: 'requests_used', header: 'Requests used / limit', cell: ({ row }) => allowance(row.original.requests_used, row.original.request_limit) },
   ]
 
   return <div className="page-stack">
-    <PageHeading title="Models" description={user.admin ? 'Manage model grants, usage, and forwarding limits.' : 'Review your granted models and daily token usage.'} />
+    <PageHeading title="Models" description={(user.admin ? 'Manage model grants and limits. ' : '') +
+      'Your usage covers the last 24 hours, including pending token reservations.'} />
     <ErrorMessage error={probe.error} />
     {probe.isSuccess && <p className="callout" role="status">Probe completed. Model enforcement status refreshed.</p>}
     {user.admin ? <>
@@ -114,9 +124,9 @@ export function Models() {
         { key: 'provider_id', label: 'Provider', kind: 'select', required: true, options: options(providers.data),
           hint: demo ? 'In demo mode, probing is manual.' : 'On the live runtime, saving automatically probes enabled providers with sample requests that may incur charges.' },
         { key: 'upstream', label: 'Upstream model name', required: true },
-        { key: 'daily_limit', label: 'Daily token limit', kind: 'number', min: 0, default: 0,
+        { key: 'daily_limit', label: '24-hour token limit', kind: 'number', min: 0, default: 0,
           hint: demo && !editing?.enforceable ? 'Save with zero before manually probing a new model.' : 'Zero means unlimited.' },
-        { key: 'request_limit', label: 'Daily request limit', kind: 'number', min: 0 },
+        { key: 'request_limit', label: '24-hour request limit', kind: 'number', min: 0, hint: 'Zero means unlimited.' },
         { key: 'minimum_output', label: 'Minimum output tokens', kind: 'number', min: 1, max: 4096 },
         ...grants,
       ]} columns={[
@@ -151,9 +161,10 @@ export function Gateway() {
       <span className="status-dot" />{data.healthy ? 'Online' : 'Offline'}
     </Badge>}>
       <ErrorMessage error={query.error} retry={() => void query.refetch()} />
-      {query.isPending ? <Loading /> : data && <dl className="details-grid">
-        <div><dt>Requests</dt><dd>{number.format(data.requests)}</dd></div>
-        <div><dt>Errors</dt><dd>{number.format(data.errors)}</dd></div>
+      {query.isPending ? <Loading /> : data && <dl className="details-grid gateway-metrics">
+        <div><dt>Requests (last 60 seconds)</dt><dd>{count(data.requests_last_minute)}</dd></div>
+        <div><dt>Requests (last 24 hours)</dt><dd>{number.format(data.requests)}</dd></div>
+        <div><dt>Errors (last 24 hours)</dt><dd>{number.format(data.errors)}</dd></div>
         <div><dt>Active sessions</dt><dd>{number.format(data.sessions.length)}</dd></div>
       </dl>}
     </Panel>
@@ -162,7 +173,7 @@ export function Gateway() {
       {data?.sessions.length ? <DataTable data={data.sessions} label="Gateway sessions" empty="No active gateway sessions" columns={[
         { accessorKey: 'sandbox', header: 'Sandbox' },
         { accessorKey: 'model', header: 'Model' },
-        { accessorKey: 'used', header: 'Tokens used' },
+        { accessorKey: 'used', header: 'Tokens used (last 24 hours)', cell: ({ row }) => number.format(row.original.used) },
         { id: 'actions', header: 'Actions', cell: ({ row }) => <Button size="sm" variant="secondary"
           onClick={() => { mutation.reset(); setRevoke(row.original.id) }}><ShieldOff size={15} /> Revoke</Button> },
       ]} /> : <Empty title="No active gateway sessions" />}

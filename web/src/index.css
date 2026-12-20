@@ -350,6 +350,7 @@ a.table-link:hover { color: var(--accent); text-decoration: underline; }
 .search-field > input { padding-left: 34px; }
 .filter-select { width: auto; min-width: 135px; }
 .details-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; padding: 12px; margin: 0; }
+.details-grid.gateway-metrics { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
 .details-grid > div { background: var(--input); border: 1px solid var(--border); border-radius: 7px; padding: 9px 10px; }
 .details-grid dt { color: var(--muted); font-size: 11px; }
 .details-grid dd { color: var(--foreground); font-family: var(--font-mono); font-size: 12px; margin: 4px 0 0; overflow-wrap: anywhere; }
