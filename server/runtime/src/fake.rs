@@ -54,6 +54,7 @@ pub struct FakeRuntime {
     start_pause: PausePoint,
     stop_pause: PausePoint,
     list_images_pause: PausePoint,
+    pull_image_pause: PausePoint,
 }
 
 struct Pause {
@@ -115,6 +116,16 @@ impl FakeRuntime {
         self.list_images_pause.arm().await
     }
 
+    /// Pause the next image pull before it changes the catalog.
+    pub async fn pause_next_pull_image(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.pull_image_pause.arm().await
+    }
+
+    /// Return the supplied error from the next image pull without changing the catalog.
+    pub async fn fail_next_pull_image(&self, error: RuntimeError) {
+        self.state.lock().await.pull_image_error = Some(error);
+    }
+
     /// Simulate an unavailable credential store across stop and reconciliation.
     pub async fn set_cleanup_unavailable(&self, unavailable: bool) {
         self.state.lock().await.cleanup_unavailable = unavailable;
@@ -134,6 +145,7 @@ struct State {
     cleanup_unavailable: bool,
     create_error: Option<RuntimeError>,
     create_stopped: bool,
+    pull_image_error: Option<RuntimeError>,
     next_id: u64,
     sandboxes: BTreeMap<String, FakeSandbox>,
     images: BTreeMap<String, ImageInfo>,
@@ -335,7 +347,11 @@ impl Runtime for FakeRuntime {
     }
 
     async fn pull_image(&self, reference: &str) -> Result<ImageInfo> {
+        self.pull_image_pause.wait().await;
         let mut state = self.state.lock().await;
+        if let Some(error) = state.pull_image_error.take() {
+            return Err(error);
+        }
         let mut image = state.image(reference)?;
         image.used_by = state.uses(&image);
         Ok(image)

@@ -13,6 +13,8 @@ use tower::ServiceExt;
 
 #[path = "control/cancellation.rs"]
 mod cancellation;
+#[path = "control/images.rs"]
+mod images;
 
 struct Demo {
     _tmp: tempfile::TempDir,
@@ -2008,6 +2010,22 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
         assert_eq!(row["templates"], json!(["granted-template"]));
         assert_eq!(row["sandboxes"], json!(["owned-guest"]));
     }
+    for (method, path, body) in [
+        (
+            "POST",
+            "/images",
+            json!({"reference":"registry.example/ungranted"}),
+        ),
+        ("DELETE", "/images?reference=alpine", Value::Null),
+        ("POST", "/images/prune", Value::Null),
+    ] {
+        assert_eq!(
+            send(&router, method, path, body, Some(&operator_session))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
 
     let (entered, resume) = runtime.pause_next_list_images().await;
     let listing = send(&router, "GET", "/images", Value::Null, Some(&admin));
@@ -2022,6 +2040,28 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
     })
     .await
     .expect("image listing and logout did not complete");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let admin = login(&router, "admin").await;
+    let (entered, resume) = runtime.pause_next_list_images().await;
+    let removal = send(
+        &router,
+        "DELETE",
+        "/images?reference=alpine",
+        Value::Null,
+        Some(&admin),
+    );
+    let revoke = async {
+        entered.await.unwrap();
+        let logout = send(&router, "POST", "/logout", Value::Null, Some(&admin)).await;
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+        resume.send(()).unwrap();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(removal, revoke)
+    })
+    .await
+    .expect("image removal and logout did not complete");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 

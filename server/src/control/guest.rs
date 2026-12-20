@@ -5,9 +5,12 @@ use axum::{
     http::HeaderMap,
 };
 use futures_util::StreamExt;
-use msb_runtime::{ImageInfo, image_reference_digest, image_reference_key};
+use msb_runtime::{ImageInfo, RuntimeError, image_reference_digest, image_reference_key};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+};
 
 fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Result<Value> {
     ready(c)?;
@@ -354,14 +357,57 @@ fn cached_digests(images: &[ImageInfo]) -> BTreeMap<String, Vec<String>> {
 pub(super) struct Image {
     reference: String,
 }
-fn audit_image_change(c: &C, credential: &Credential, action: &'static str) -> Result<()> {
+
+const INVALID_IMAGE_REFERENCE: &str = "invalid OCI image reference";
+const IMAGE_REFERENCED: &str = "image referenced";
+
+fn image_runtime_error(error: RuntimeError) -> Fault {
+    match error {
+        RuntimeError::NotFound(_) => Fault::new(StatusCode::NOT_FOUND, "image not found"),
+        RuntimeError::Conflict(_) => Fault::conflict(IMAGE_REFERENCED),
+        error => runtime_error(error),
+    }
+}
+
+fn record_image_change(
+    c: &C,
+    credential: &Credential,
+    action: &'static str,
+    outcome: &'static str,
+    reason: &'static str,
+) -> Result<(String, String)> {
+    let operation = crate::uuid();
     c.app.store.write(|tx| {
         let p = recheck(c, tx, credential)?;
         admin(&p)?;
-        record(tx, &event(&p, action, "cache"))?;
-        Ok(())
+        record(
+            tx,
+            &AuditEvent::new(&p.username, action, "cache", outcome, reason)
+                .with_version("operation", &operation),
+        )?;
+        Ok((p.username, operation))
     })
 }
+
+async fn change_image<T>(
+    c: &C,
+    credential: &Credential,
+    action: &'static str,
+    change: impl Future<Output = msb_runtime::Result<T>>,
+) -> Result<T> {
+    let (actor, operation) = record_image_change(c, credential, action, "started", "")?;
+    let result = change.await.map_err(image_runtime_error);
+    let (outcome, reason) = match &result {
+        Ok(_) => ("success", ""),
+        Err(fault) => ("error", fault.1),
+    };
+    c.app.store.audit_safety(
+        &AuditEvent::new(&actor, action, "cache", outcome, reason)
+            .with_version("operation", &operation),
+    );
+    result
+}
+
 pub(super) async fn pull(
     Extension(c): Extension<C>,
     Extension(credential): Extension<Credential>,
@@ -371,8 +417,11 @@ pub(super) async fn pull(
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
     ready(&c)?;
-    audit_image_change(&c, &credential, "image.pull")?;
-    let image = c.rt.pull_image(&q.reference).await.map_err(runtime_error)?;
+    image_reference_key(&q.reference).map_err(|_| Fault::bad(INVALID_IMAGE_REFERENCE))?;
+    let image = change_image(&c, &credential, "image.pull", c.rt.pull_image(&q.reference)).await?;
+    c.app
+        .store
+        .read(|db| admin(&recheck(&c, db, &credential)?))?;
     Ok(Json(json!(image)))
 }
 pub(super) async fn remove_image(
@@ -390,7 +439,7 @@ pub(super) async fn remove_image(
     let cached = cached_digests(&images);
     let selected = ImageIdentity::reference(&q.reference, &cached);
     if selected.reference.is_none() {
-        return Err(Fault::bad("invalid OCI image reference"));
+        return Err(Fault::bad(INVALID_IMAGE_REFERENCE));
     }
     let keep = protected_images(&c, &cached)?;
     if keep.iter().any(|image| image.matches(&selected))
@@ -398,12 +447,16 @@ pub(super) async fn remove_image(
             !image.used_by.is_empty() && ImageIdentity::cached(image).matches(&selected)
         })
     {
-        return Err(Fault::conflict("image referenced"));
+        record_image_change(&c, &credential, "image.remove", "denied", IMAGE_REFERENCED)?;
+        return Err(Fault::conflict(IMAGE_REFERENCED));
     }
-    audit_image_change(&c, &credential, "image.remove")?;
-    c.rt.remove_image(&q.reference)
-        .await
-        .map_err(runtime_error)?;
+    change_image(
+        &c,
+        &credential,
+        "image.remove",
+        c.rt.remove_image(&q.reference),
+    )
+    .await?;
     Ok(Json(json!({})))
 }
 fn protected_images(c: &C, cached: &BTreeMap<String, Vec<String>>) -> Result<Vec<ImageIdentity>> {
@@ -440,10 +493,7 @@ pub(super) async fn prune(
         keep.into_iter()
             .flat_map(|image| image.digests.into_iter().chain(image.reference)),
     );
-    audit_image_change(&c, &credential, "image.prune")?;
-    let removed =
-        c.rt.prune_images(&references.into_iter().collect::<Vec<_>>())
-            .await
-            .map_err(runtime_error)?;
+    let keep: Vec<_> = references.into_iter().collect();
+    let removed = change_image(&c, &credential, "image.prune", c.rt.prune_images(&keep)).await?;
     Ok(Json(json!(removed)))
 }
