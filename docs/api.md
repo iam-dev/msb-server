@@ -27,7 +27,9 @@ GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,h
 
 `GET /sandboxes/{id}/gateway-refusals` returns up to 50 retained gateway denials for the sandbox and its current owner, ordered by descending time and insertion order. Each object contains only `time` in Unix seconds and a server-defined `reason`. Unknown reasons use a generic refusal message. An empty array indicates that no matching events were retained.
 
-The current owner and administrators can read refusal history, including for stopped sandboxes. The server returns HTTP 404 for deleted sandboxes and for authenticated users outside that sandbox's access scope. Refusal history follows audit retention.
+The current owner and administrators can read refusal history, including for stopped sandboxes. The server returns HTTP 404 for deleted sandboxes and for authenticated users outside that sandbox's access scope. Refusal history follows the general audit retention setting. The separate gateway call retention setting applies to completed or interrupted calls.
+
+`GET /overview` returns the ten most recent retained launch and gateway refusals visible to the caller. The server matches accounts by ID and resolves current display names. An account reusing an archived username cannot see the previous account's refusals.
 
 ## Bulk sandbox operations
 

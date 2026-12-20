@@ -46,7 +46,13 @@ Open the **Logs** tab in a sandbox's details to see runtime output and the
 server's recent **Gateway refusals** separately. The refresh toggle controls
 both views. Owners and administrators can still see retained refusals after a
 sandbox stops. When an administrator reads another owner's runtime logs, the
-owner can see that access in the sandbox details.
+owner can see that access in the sandbox details. Reading logs leaves the
+guest idle timer unchanged.
+
+The gateway panel shows up to 50 retained decisions. Guest output is
+untrusted, even when it resembles a server message. An empty refusal list
+does not establish that the guest made no blocked network requests or
+triggered no secret policy violations.
 
 ## Team mode
 
