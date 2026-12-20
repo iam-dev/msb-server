@@ -26,7 +26,14 @@ jobs:
       - run: cargo test --locked --workspace
       - run: MSB_REQUIRE_DASHBOARD=1 cargo build --locked -p msb-server -p msbctl
       - run: python3 scripts/smoke.py target/debug
-      - run: npx playwright install --with-deps chromium && npx playwright test --workers=1 && node smoke.mjs
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: web
+      - name: Test dashboard in Chromium
+        run: npx playwright test --workers=1 --reporter=list,github
+        working-directory: web
+      - name: Exercise embedded dashboard and terminal
+        run: node smoke.mjs
         working-directory: web
   build:
     needs: verify
