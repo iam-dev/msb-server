@@ -74,6 +74,7 @@ fn a_slow_browser_opener_does_not_block_the_local_api() {
 
     let data = tempfile::tempdir().unwrap();
     let output_path = data.path().join("opener-output");
+    let release_path = data.path().join("opener-release");
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -82,7 +83,14 @@ fn a_slow_browser_opener_does_not_block_the_local_api() {
     let opener = data.path().join(opener);
     fs::write(
         &opener,
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$MSB_TEST_OPENER_OUTPUT\"\n/bin/sleep 8\n",
+        r#"#!/bin/sh
+set -e
+printf '%s' "$1" > "$MSB_TEST_OPENER_OUTPUT.tmp"
+/bin/mv "$MSB_TEST_OPENER_OUTPUT.tmp" "$MSB_TEST_OPENER_OUTPUT"
+while [ ! -f "$MSB_TEST_OPENER_RELEASE" ] && [ -d "${MSB_TEST_OPENER_RELEASE%/*}" ]; do
+    /bin/sleep 0.05
+done
+"#,
     )
     .unwrap();
     fs::set_permissions(opener, fs::Permissions::from_mode(0o700)).unwrap();
@@ -91,12 +99,16 @@ fn a_slow_browser_opener_does_not_block_the_local_api() {
         .arg(data.path())
         .env("PATH", data.path())
         .env("MSB_TEST_OPENER_OUTPUT", &output_path)
+        .env("MSB_TEST_OPENER_RELEASE", &release_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let launch = Instant::now();
-    while !output_path.is_file() && launch.elapsed() < Duration::from_secs(8) {
+    while !output_path.is_file()
+        && launch.elapsed() < Duration::from_secs(60)
+        && child.try_wait().unwrap().is_none()
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
     let result = (|| {
@@ -108,8 +120,8 @@ fn a_slow_browser_opener_does_not_block_the_local_api() {
             .unwrap()
             .parse()
             .unwrap();
-        let mut connection = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
-        connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut connection = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+        connection.set_read_timeout(Some(Duration::from_secs(10)))?;
         connection.write_all(
             format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
@@ -118,7 +130,15 @@ fn a_slow_browser_opener_does_not_block_the_local_api() {
         BufReader::new(connection).read_line(&mut response)?;
         std::io::Result::Ok(response)
     })();
+    let released = fs::write(&release_path, []);
     let _ = child.kill();
-    let _ = child.wait();
-    assert!(result.unwrap().contains("200 OK"));
+    let output = child.wait_with_output().unwrap();
+    released.unwrap();
+    assert!(
+        result
+            .as_ref()
+            .is_ok_and(|response| response.contains("200 OK")),
+        "local API did not respond while the browser opener was blocked: {result:?}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
