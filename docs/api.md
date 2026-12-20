@@ -1,9 +1,9 @@
 Prefix /api/v1. JSON bare arrays, ids strings, errors {error:string}. Auth API contract: /status (public {mode:"local"|"server"}), /login POST {username,password} -> {user:{id,username,admin},csrf}, /logout POST, /me GET -> {id,username,admin,csrf,groups:[string]}, /users GET/POST {username,password,admin?:bool}, PATCH /users/{id} {admin?,active?}, /groups GET/POST {name}, PUT/DELETE /groups/{id}/members/{user_id}, /tokens GET/POST {name,expires_in_seconds?} -> {id,name,token,...}, DELETE /tokens/{id}, /audit GET array. Bearer via Authorization, browser CSRF X-CSRF-Token. POST /local/session {token} -> {user,csrf} from #token=… then clear fragment.
 GET /overview {runtime:"demo"|"microsandbox",gateway:bool,running:number,reserved_cpu:number,reserved_memory_mb:number,cpu_percent:number,memory_used_mb:number,memory_total_mb:number,cpu_total:number,refusals:[{username,reason,time}]}
 GET /settings PUT /settings {max_sandboxes,max_cpu,max_memory_mb,max_per_user} (numbers)
-GET /sandboxes, GET /sandboxes/{id} {id,name,owner,username,state:"running"|"stopped"|"starting"|"stopping"|"quarantined"|"external"|"error",template,template_id,image,model,policy_version,cpu,memory_mb,outdated:boolean,external:boolean,rules,...}
+GET /sandboxes, GET /sandboxes/{id} {id,name,owner,username,state:"running"|"stopped"|"starting"|"stopping"|"quarantined"|"external"|"error",template,template_id,image,image_digest,model,policy_version,cpu,memory_mb,outdated:boolean,external:boolean,rules,...}
 POST /sandboxes {name,template_id,model?:string,mounts?:[{host,guest}]} creates and starts. POST /sandboxes/{id}/start or /stop, DELETE /sandboxes/{id}. GET /sandboxes/{id}/logs -> text. WS /sandboxes/{id}/terminal binary raw, text JSON {cols,rows} for resize, csrf in Sec-WebSocket-Protocol as csrf.<csrf>, Bearer for CLI. GET /sandboxes/{id}/files?path=/ -> [{name,size,directory:boolean}], add &download=true for raw; PUT path raw upload, DELETE path.
-GET /images [{reference,digest,size,architecture,sandboxes:string[]}], POST /images {reference}, DELETE /images?reference=, POST /images/prune.
+GET /images [{reference,digest,size,architecture,templates:string[],sandboxes:string[]}], POST /images {reference}, DELETE /images?reference=, POST /images/prune.
 CRUD /templates /policies /secrets /providers /models: GET list, POST create, PUT /{id} replace, DELETE /{id}. all have {id,name,version:number}. GET /policies/{id}/history array.
 templates {image,cpu,memory_mb,policy_id,secret_ids:string[],models:string[],users:string[],groups:string[],public:boolean,env:Record<string,string>} grants by id. models array contains model IDs.
 The built-in template has ID `opencode` and initially uses policy `opencode-egress`. To configure it, put the updated template with granted model IDs in `models`. Keep its pinned `image` and `command`, empty `env` and `secret_ids`, and a default-deny policy with exact-domain allow rules.
@@ -12,6 +12,14 @@ secrets {hosts:string[],value:write-only string,env:string}
 providers {url,key:write-only string,enabled:boolean}
 models {provider_id,upstream,users:string[],groups:string[],public:boolean,used:number,daily_limit:number} 0=unlimited.
 GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}.
+
+## Session and resource behavior
+
+- Cookie clients send the current `X-CSRF-Token` on authenticated reads as well as writes. A supplied token from a different login fails even for GET. An initial session lookup can omit it. The dashboard clears stale views and closes terminals when another tab changes the session.
+- The configured image and the digest reported by the runtime are separate fields. A platform manifest digest may differ from a pinned multi-platform index. A missing runtime digest means it is unknown. The image list includes names of authorized templates and sandboxes. Removing or pruning images checks references and all known matching digests regardless of visibility.
+- Keep environment names beginning with `MSB_`, plus `SANDBOX_GATEWAY_URL`, `SANDBOX_GATEWAY_TOKEN` and `OPENCODE_GATEWAY_TOKEN`, out of template and secret configuration. Each secret needs a permitted HTTPS destination.
+- Outside demo mode, creating a model on an enabled provider triggers an authenticated conformance check that can incur charges. A failed check still returns the created model with `enforceable: false` and a safe `probe_reason`. Use `POST /models/{id}/probe` for a manual check. Create the model without a hard cap, verify conformance and then set its limit. An upstream usage overrun invalidates previous conformance.
+- To disable a provider without the master key, keep its name and URL unchanged, omit the key and set `enabled` to false. The encrypted credential is preserved. Re-enabling requires a working key.
 
 ## Bulk sandbox operations
 

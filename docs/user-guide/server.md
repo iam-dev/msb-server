@@ -54,7 +54,10 @@ msb-server --data-dir "$data" serve --demo --listen 127.0.0.1:8080
 Sign in as the initial admin. Create a group and add users under Users. Grant the
 group access to a template and, where needed, a model. Users see only their
 workloads. Disabling an account revokes access. Use Audit to investigate actions.
-Use Settings to set host and per-user limits before granting access.
+Use Settings to set host and per-user limits before granting access. To stop
+a user's active sandboxes while keeping the account active, use **Stop all sandboxes**
+under Users. Check partial failures before retrying. In demo mode you can also
+restart just the outdated sandboxes for a template, policy, secret or provider.
 
 To store provider keys or secrets, supply `--master-key-file PATH` on startup.
 Create a 32-byte random file outside the data directory under a private account
@@ -67,9 +70,18 @@ restart-outdated in demo mode to apply changes to running workloads.
 
 Providers require an HTTPS OpenAI-compatible endpoint. Enable a provider only
 after conflicting active policies have been addressed. Configure its upstream
-model and grants. Probe the model before setting a hard token cap. A probe
-may incur provider charges. Live gateway and secret launches remain gated.
+model and grants. **Creating a model outside demo mode automatically probes
+its enabled provider and may incur charges.** Demo mode requires a manual
+probe. Set a hard token cap only after the provider passes. If usage exceeds
+the verified bound, the server suspends capped access until a fresh check
+passes. Live gateway and secret launches remain gated.
 Do not use a public echo service to test a secret.
+
+The server records pending credential cleanup before launching a managed
+workload. Failed cleanup keeps reservations in place for reconciliation.
+The SDK can remove configuration entries, but erasure of stored credential
+material still requires verification on supported hosts. The demo runtime
+tracks only the presence of bindings.
 
 ## Built-in OpenCode template
 
