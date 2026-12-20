@@ -590,7 +590,7 @@ struct Sample {
     workspace: Option<bool>,
     volume_present: Option<bool>,
     survived: Option<bool>,
-    missing_live_entry: bool,
+    live_vm_catalog_problem: Option<String>,
     catalog_active: bool,
 }
 
@@ -607,9 +607,17 @@ impl Sample {
             .find(|(candidate, _)| candidate == name)
             .map(|(_, state)| state.as_str());
         self.survived = processes.map(|ps| ps.iter().any(|(_, candidate)| candidate == name));
-        self.missing_live_entry = self.survived == Some(true) && state.is_none();
+        self.live_vm_catalog_problem = match (self.survived, state) {
+            (Some(true), None) => {
+                Some("the process scan found a live VM missing from the SDK catalog".into())
+            }
+            (Some(true), Some(state)) if terminal(state) => Some(format!(
+                "the process scan found a live VM listed as {state} in the SDK catalog"
+            )),
+            _ => None,
+        };
         self.catalog_active = matches!(state, Some("Starting" | "Running" | "Draining" | "Paused"));
-        self.trusted = if !inventory.trusted || self.missing_live_entry {
+        self.trusted = if !inventory.trusted || self.live_vm_catalog_problem.is_some() {
             Some(false)
         } else {
             processes.map(|_| true)
@@ -645,6 +653,34 @@ mod inventory_evidence_tests {
         assert_eq!(sample.survived, Some(true));
         assert_eq!(sample.trusted, Some(false));
         assert!(!sample.supports_mode_recommendation());
+    }
+
+    #[test]
+    fn live_vm_in_terminal_catalog_state_fails_inventory_even_after_cleanup() {
+        let live = [(42, "subject".to_owned())];
+        let stopped = classify(Ok(vec![("subject".into(), "Stopped".into())]));
+        for state in ["Created", "Stopped", "Crashed"] {
+            let inventory = classify(Ok(vec![("subject".into(), state.into())]));
+            let mut sample = Sample::default();
+            sample.record_inventory(&inventory, Some(&live), "subject");
+            sample.absent = Some(confirmed(&stopped, &[], "subject"));
+
+            assert_eq!(sample.survived, Some(true));
+            assert_eq!(sample.absent, Some(true));
+            assert_eq!(sample.trusted, Some(false), "catalog state: {state}");
+            assert!(!sample.supports_mode_recommendation());
+        }
+    }
+
+    #[test]
+    fn terminal_catalog_state_with_no_matching_live_vm_is_trusted() {
+        let stopped = classify(Ok(vec![("subject".into(), "Stopped".into())]));
+        let live = [(42, "other".to_owned())];
+        let mut sample = Sample::default();
+        sample.record_inventory(&stopped, Some(&live), "subject");
+
+        assert_eq!(sample.survived, Some(false));
+        assert_eq!(sample.trusted, Some(true));
     }
 
     #[test]
@@ -973,12 +1009,8 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
                 trials.push(Sample::default());
                 continue;
             };
-            if evidence.missing_live_entry {
-                report.note(format!(
-                    "{} trial {}: process inventory found a live VM missing from the SDK catalog",
-                    group.name,
-                    n + 1
-                ));
+            if let Some(problem) = &evidence.live_vm_catalog_problem {
+                report.note(format!("In {} trial {}, {problem}", group.name, n + 1));
             }
             if group.workspace.is_some() || group.workspace_state.is_some() {
                 (evidence.volume_present, evidence.workspace) =
