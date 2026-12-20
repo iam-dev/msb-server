@@ -2,3 +2,7 @@ target/
 proofs/out/
 proofs/fixtures.toml
 .superpowers/
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/

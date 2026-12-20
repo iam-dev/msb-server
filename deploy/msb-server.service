@@ -1,0 +1,27 @@
+[Unit]
+Description=Microsandbox control service
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/msb-server
+
+[Service]
+Type=simple
+User=msb-server
+Group=msb-server
+SupplementaryGroups=kvm
+StateDirectory=msb-server
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/msb-server
+Environment=HOME=/var/lib/msb-server
+LoadCredential=master:/etc/msb-server/master
+ExecStart=/usr/local/bin/msb-server --data-dir /var/lib/msb-server/control serve --listen 127.0.0.1:8080 --public-url https://msb.example.org --master-key-file %d/master
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

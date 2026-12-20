@@ -29,11 +29,9 @@ async fn list(
         values.retain(|v| grant(&p, v));
         for v in &mut values {
             if k == "models" {
-                v["enforceable"] = json!(
-                    get(db, "providers", text(v, "provider_id")).is_ok_and(|provider| {
-                        gateway::enforceable(db, v, &provider).unwrap_or(false)
-                    })
-                );
+                v["enforceable"] = json!(get(db, "providers", text(v, "provider_id")).is_ok_and(
+                    |provider| { gateway::enforceable(db, v, &provider).unwrap_or(false) }
+                ));
                 v["used"] = json!(gateway::usage(db, &p.id, text(v, "id"))?);
             }
             if !p.admin {
@@ -133,6 +131,11 @@ fn change(
                     }
                     None => return Err(Fault::bad("credential required")),
                 };
+                if k == "providers"
+                    && (value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()))
+                {
+                    return Err(Fault::bad("invalid provider key"));
+                }
                 sealed = Some(c.vault.seal(&id, &value)?);
             }
             v["id"] = json!(id);
@@ -348,7 +351,12 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
             {
                 return Err(Fault::bad("hard token limits require a verified provider"));
             }
-            "provider_id upstream users groups public daily_limit request_limit"
+            if v.get("minimum_output")
+                .is_some_and(|val| !matches!(val.as_u64(), Some(1..=4096)))
+            {
+                return Err(Fault::bad("invalid minimum output"));
+            }
+            "provider_id upstream users groups public daily_limit request_limit minimum_output"
         }
         "providers" => {
             provider_host(v)?;

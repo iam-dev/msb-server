@@ -1,0 +1,164 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use msb_runtime::FakeRuntime;
+use msb_server::{AppState, Mode, app, control};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+struct Demo {
+    _tmp: tempfile::TempDir,
+    state: AppState,
+    router: Router,
+}
+impl Demo {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::open(tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
+        let extra = control::routes(
+            state.clone(),
+            Arc::new(FakeRuntime::default()),
+            true,
+            true,
+            Some(&[1; 32]),
+        )
+        .await
+        .unwrap();
+        let router = app(state.clone(), extra);
+        let demo = Demo {
+            _tmp: tmp,
+            state,
+            router,
+        };
+        for _ in 0..100 {
+            if demo.get("/overview").await["inventory_trusted"] == true {
+                return demo;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("demo inventory never ready")
+    }
+    async fn call(&self, method: &str, path: &str, data: Value) -> (StatusCode, Value) {
+        let r = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"))
+            .header("host", "localhost")
+            .header(
+                "authorization",
+                format!("Bearer {}", self.state.local_token().unwrap()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(data.to_string()))
+            .unwrap();
+        let reply = self.router.clone().oneshot(r).await.unwrap();
+        let code = reply.status();
+        let body = to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+        (
+            code,
+            serde_json::from_slice(&body).unwrap_or_else(|_| json!(String::from_utf8_lossy(&body))),
+        )
+    }
+    async fn ok(&self, method: &str, path: &str, data: Value) -> Value {
+        let (status, res) = self.call(method, path, data).await;
+        assert!(status.is_success(), "{method} {path}: {status} {res}");
+        res
+    }
+    async fn get(&self, path: &str) -> Value {
+        self.ok("GET", path, Value::Null).await
+    }
+    async fn post(&self, path: &str, v: Value) -> Value {
+        self.ok("POST", path, v).await
+    }
+    async fn template(&self) -> Value {
+        let policy = self
+            .post(
+                "/policies",
+                json!({"name":"internal","rules":[],"default":"deny"}),
+            )
+            .await;
+        self.post("/templates",json!({"name":"alpine","image":"docker.io/library/alpine:latest","cpu":1,"memory_mb":256,"policy_id":policy["id"]})).await
+    }
+}
+#[tokio::test]
+async fn one_slot_then_stop_restart_and_delete() {
+    let d = Demo::new().await;
+    let template = d.template().await;
+    d.ok("PUT", "/settings", json!({"max_sandboxes":1})).await;
+    let start = |name: &str| {
+        d.call(
+            "POST",
+            "/sandboxes",
+            json!({"name":name,"template_id":template["id"]}),
+        )
+    };
+    let (a, b) = tokio::join!(start("one"), start("two"));
+    let (ok, bad) = if a.0.is_success() { (a, b) } else { (b, a) };
+    assert_eq!(bad.0, 409, "{bad:?}");
+    assert_eq!(ok.1["state"], "running");
+    let path = format!("/sandboxes/{}", ok.1["id"].as_str().unwrap());
+    assert_eq!(d.get("/overview").await["reserved_cpu"], 1);
+    d.ok("PUT", &format!("{path}/files?path=/tmp/a"), json!("hello"))
+        .await;
+    assert_eq!(
+        d.get(&format!("{path}/files?path=/tmp/a&download=true"))
+            .await,
+        "hello"
+    );
+    d.post(&format!("{path}/stop"), Value::Null).await;
+    let stats = d.get("/overview").await;
+    assert_eq!(stats["reserved_cpu"], 0);
+    assert_eq!(stats["reserved_disk_mb"], 4096);
+    let policy = format!("/policies/{}", template["policy_id"].as_str().unwrap());
+    d.ok("PUT",&policy,json!({"name":"internal","rules":[{"action":"deny","host":"example.org"}],"default":"deny"})).await;
+    assert_eq!(d.get(&path).await["outdated"], true);
+    assert_eq!(
+        d.post(&format!("{path}/start"), Value::Null).await["policy_version"],
+        2
+    );
+    d.post(&format!("{path}/stop"), Value::Null).await;
+    d.ok("DELETE", &path, Value::Null).await;
+    assert_eq!(d.get("/sandboxes").await, json!([]));
+}
+#[tokio::test]
+async fn write_only_and_destination_validation() {
+    let d = Demo::new().await;
+    let secret=d.post("/secrets",json!({"name":"private","env":"ACCESS","hosts":["private.example.org"],"value":"example-credential"})).await;
+    assert!(secret.get("value").is_none());
+    for route in ["/secrets", "/audit"] {
+        assert!(
+            !d.get(route)
+                .await
+                .to_string()
+                .contains("example-credential")
+        )
+    }
+    let mut tpl = d.template().await;
+    tpl["secret_ids"] = json!([secret["id"]]);
+    let path = format!("/templates/{}", tpl["id"].as_str().unwrap());
+    assert_eq!(d.call("PUT", &path, tpl.clone()).await.0, 400);
+    let policy = format!("/policies/{}", tpl["policy_id"].as_str().unwrap());
+    d.ok("PUT",&policy,json!({"name":"internal","rules":[{"action":"allow","host":"private.example.org","port":443}],"default":"deny"})).await;
+    d.ok("PUT", &path, tpl.clone()).await;
+    let b = d
+        .post("/sandboxes", json!({"template_id":tpl["id"],"name":"test"}))
+        .await;
+    let provider = json!({"name":"demo","url":"https://private.example.org","key":"provider-credential","enabled":true});
+    assert_eq!(d.call("POST", "/providers", provider).await.0, 409);
+    assert!(d.get("/providers").await.as_array().unwrap().is_empty());
+    let secret_path = format!("/secrets/{}", secret["id"].as_str().unwrap());
+    d.ok(
+        "PUT",
+        &secret_path,
+        json!({"name":"private","env":"ACCESS","hosts":["private.example.org"],"value":"rotated"}),
+    )
+    .await;
+    assert_eq!(d.get("/sandboxes").await[0]["outdated"], true);
+    assert_eq!(
+        d.post("/sandboxes/restart-outdated", Value::Null).await,
+        json!([b["id"]])
+    );
+    assert_eq!(d.get("/sandboxes").await[0]["outdated"], false);
+}

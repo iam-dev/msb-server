@@ -1,14 +1,8 @@
 # msb-server documentation
 
-msb-server is a planned control server and dashboard for
-[microsandbox](https://github.com/superradcompany/microsandbox). What exists today is
-`msb-proofs`, the program that tests the microsandbox behaviour the design depends on.
-These docs explain how to run it and how to work on it.
-
-> [!NOTE]
-> The server, the gateway, the CLI and the dashboard are not built yet, so there is no
-> guide for them. The [design](superpowers/specs/2026-12-17-msb-server-design.md) describes
-> what they will do.
+Start with [the dashboard and CLI guide](user-guide/server.md) or
+the [control API reference](api.md). The guides below also cover the
+separate live proof campaign required before deploying workloads.
 
 ## Pick your guide
 

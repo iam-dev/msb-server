@@ -1,0 +1,110 @@
+# Running the control service
+
+This is a development build. Start with a separate demo data directory. The explicit
+`--demo` runtime simulates guest operations in memory. Guest disks and image data
+disappear when this process exits. It never executes a submitted command on the host.
+The normal adapter uses microsandbox 0.8.5. Deployment of managed server workloads
+still needs the hardware campaign and owner review in the [roadmap](../superpowers/plans/2026-12-17-msb-server-roadmap.md).
+
+## Build and start
+
+Install rustup, a C toolchain, Node.js 24 and npm. From the repository root run
+
+```sh
+(cd web && npm ci && npm run build)
+MSB_REQUIRE_DASHBOARD=1 cargo build --locked --workspace
+export PATH="$PWD/target/debug:$PATH"
+msb-server --data-dir "$HOME/.local/state/msb-demo-local" local --demo --no-open
+```
+
+Open the printed address privately. Its fragment contains the per-start token.
+Anyone holding that token can manage this instance. Avoid sharing the URL or
+recording it in logs. The dashboard exchanges it for a browser session. Local mode
+binds to IPv4 loopback and has no account administration.
+
+1. Open Policies and save a policy named **Isolated** with default deny and no rules.
+2. Under Templates create **Alpine** using `docker.io/library/alpine:latest`, one
+   vCPU, 256 MiB and Isolated. Leave credentials and models empty.
+3. Create a sandbox from that template. Open its details to inspect the effective
+   policy and launch version. Use Files to upload a small file under `/tmp`. In demo
+   mode the terminal is a simulation.
+4. Save a new version of Isolated. The existing workload retains the original
+   policy until it stops. Stop and start it in demo mode to apply the new version.
+   Deletion requires stopping first and removes the workspace.
+
+## Team mode
+
+Use a different directory and a fresh admin password. Run the server as an
+unprivileged service account. For loopback development run
+
+```sh
+data="$HOME/.local/state/msb-demo-team"
+msb-server --data-dir "$data" init-admin admin
+msb-server --data-dir "$data" serve --demo --listen 127.0.0.1:8080
+```
+
+Sign in as the initial admin. Create a group and add users under Users. Grant the
+group access to a template and, where needed, a model. Users see only their
+workloads. Disabling an account revokes access. Use Audit to investigate actions.
+Use Settings to set host and per-user limits before granting access.
+
+To store provider keys or secrets, supply `--master-key-file PATH` on startup.
+Create a 32-byte random file outside the data directory under a private account
+with restrictive permissions. Save a separate encrypted recovery copy. Losing
+this file makes existing encrypted values unrecoverable. Do not put keys in
+template environment variables. A secret destination must be trusted because
+it can return the credential in its response. Restrict its hosts to exact
+names allowed by policy. Rotating a secret changes subsequent starts. Use
+restart-outdated in demo mode to apply changes to running workloads.
+
+Providers require an HTTPS OpenAI-compatible endpoint. Enable a provider only
+after conflicting active policies have been addressed. Configure its upstream
+model and grants. Probe the model before setting a hard token cap. A probe
+may incur provider charges. Live gateway and secret launches remain gated.
+Do not use a public echo service to test a secret.
+
+## CLI
+
+```sh
+msbctl instance team http://127.0.0.1:8080
+msbctl login admin
+msbctl overview
+msbctl templates
+msbctl sandbox create example TEMPLATE_ID
+msbctl sandbox list
+msbctl cp README.md SANDBOX_ID:/tmp/README.md
+msbctl term SANDBOX_ID
+msbctl sandbox stop SANDBOX_ID
+msbctl api GET audit
+msbctl logout
+```
+
+Use `msbctl login` without a username to enter a local token or existing API
+token. `msbctl instance NAME` selects a configured instance. `--instance NAME`
+applies to one command. The private config file defaults to
+`~/.config/msbctl/instances.json` and stores bearer credentials. Protect it
+like a password. For [API operations](../api.md) use paths relative to
+`/api/v1` and pass sensitive JSON on standard input with `--json -`.
+In the terminal Ctrl+] detaches.
+
+## Deployment and recovery
+
+The [systemd example](../../deploy/msb-server.service) assumes a dedicated
+Linux account and group named msb-server with access to KVM. Install the release
+binary under `/usr/local/bin`. Place `/var/lib/msb-server` on encrypted
+storage, owned by that account and mode 0700. Install the pinned CLI and
+firmware for that account and run `msb doctor` and `msb-proofs preflight` as
+that user. Keep the master file root-only at `/etc/msb-server/master`.
+Initialize the admin as the service account with the unit's data directory
+before starting it. Set the public URL to the exact HTTPS origin. A TLS proxy
+must preserve the public Host and Origin headers, relay WebSocket upgrades,
+disable response buffering for streams and protect the private listener from
+direct access. Do not expose the guest gateway through that proxy.
+
+Use `msb-server --data-dir DIR backup SNAPSHOT` with a fresh output path.
+Back up the matching runtime volume separately while workloads are stopped.
+A SQLite snapshot alone excludes sandbox disks and the master key. Stop the
+service before `msb-server --data-dir DIR restore SNAPSHOT`. Restore the
+corresponding volume and master file, start the service, inspect quarantined
+workloads and confirm old sessions and tokens fail. Issue new credentials.
+Keep the pre-restore snapshot until reconciliation is complete.
