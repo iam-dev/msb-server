@@ -59,6 +59,39 @@ a user's active sandboxes while keeping the account active, use **Stop all sandb
 under Users. Check partial failures before retrying. In demo mode you can also
 restart just the outdated sandboxes for a template, policy, secret or provider.
 
+### Capacity and account access
+
+Set host ceilings and per-user defaults in **Settings**. Use **Users** to edit
+limits for individual accounts or groups. Each group member gets a separate
+allowance. For example, a member of groups allowing two and four active
+sandboxes gets four. An individual override of one reduces that member's
+limit to one. Clear the override to inherit the group allowance again.
+
+The server resolves CPU, memory, disk and active sandbox count independently.
+A blank field inherits the next applicable limit. Changes apply on the next
+start, including an administrator restarting a member's sandbox. Stopped
+workspaces still use disk. Host ceilings apply even with an override. Check
+the resulting limits when removing a member from a group. The default may
+be higher than the allowance that just stopped applying.
+
+Local mode has only host limits. Restarts requested through the dashboard
+or CLI count external sandboxes toward the active sandbox ceiling. The
+runtime inventory does not provide external CPU, memory or disk reservations,
+so capacity totals only include known reservations. Workloads started
+outside the service bypass its admission checks.
+
+In **Users**, inspect an account's API tokens to see when each was issued,
+last used and due to expire. Revoke a lost or unused token there. Only the
+account owner can create a token, and the dashboard shows its value once.
+
+Use **Audit** to search the retained history, including events outside the
+latest page. Search by an action, actor, target or version reference. If
+retention removes a page boundary, return to the newest events and repeat
+the search. The CLI accepts the same filters, for example
+`msbctl api GET 'audit?q=sandbox.start&limit=25'`.
+
+### Providers and secrets
+
 To store provider keys or secrets, supply `--master-key-file PATH` on startup.
 Create a 32-byte random file outside the data directory under a private account
 with restrictive permissions. Save a separate encrypted recovery copy. Losing

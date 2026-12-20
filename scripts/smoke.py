@@ -109,6 +109,12 @@ def run(directory, mode, binaries):
         if mode == 'serve':
             user = post('users', dict(username='guest', password=password))
             stop_user = 'users/' + user['id'] + '/stop-sandboxes'
+            team = post('groups', dict(name='engineering'))
+            cli('api', 'PUT', f"groups/{team['id']}/members/{user['id']}")
+            group_limit = 'quotas/groups/' + team['id']
+            user_limit = 'quotas/users/' + user['id']
+            cli('api', 'PUT', group_limit, '--json', '{"count":1}')
+            assert json.loads(cli('api', 'GET', 'quotas'))['groups'][team['id']] == {'count': 1}
             cli('instance', 'guest', url)
             cli('login', 'guest', '--stdin', stdin=password)
             assert json.loads(cli('sandbox', 'list')) == []
@@ -126,6 +132,14 @@ def run(directory, mode, binaries):
                                            default='allow', rules=[dict(action='allow', host='example.org')]))
             assert guest['default'] == 'deny' and guest['rules'] == []
             guest_id = guest['id']
+            cli('sandbox', 'create', 'guestother', template['id'], fail=409)
+            cli('api', 'PUT', user_limit, '--json', '{"count":2}', fail=403)
+            cli('api', 'GET', 'audit?q=sandbox', fail=403)
+            cli('instance', mode)
+            cli('api', 'PUT', user_limit, '--json', '{"count":2}')
+            tokens = json.loads(cli('api', 'GET', 'tokens?user_id=' + user['id']))
+            assert len(tokens) == 1 and tokens[0]['last_used_at'] and 'token' not in tokens[0]
+            cli('instance', 'guest')
             guest_other = json.loads(cli('sandbox', 'create', 'guestother', template['id']))['id']
             cli('api', 'POST', stop_user, fail=403)
             cli('api', 'POST', scope, fail=403)
@@ -138,8 +152,12 @@ def run(directory, mode, binaries):
             assert sorted(post(stop_user, None)) == sorted([guest_id, guest_other])
             assert post(stop_user, None) == []
             assert json.loads(cli('sandbox', 'show', box))['state'] == 'running'
-            assert any(event['action'] == 'user.stop_sandboxes' and event['target'] == user['id']
-                       for event in json.loads(cli('api', 'GET', 'audit')))
+            recent = json.loads(cli('api', 'GET', 'audit?q=user.stop_sandboxes&limit=1'))
+            assert len(recent) == 1 and recent[0]['target'] == user['id']
+            older = json.loads(cli('api', 'GET', 'audit?q=user.stop_sandboxes&limit=1&before='
+                                   + recent[0]['id']))
+            assert len(older) == 1 and older[0]['action'] == 'user.stop_sandboxes'
+            assert older[0]['id'] != recent[0]['id']
             cli('instance', 'guest')
             assert json.loads(cli('sandbox', 'show', guest_id))['state'] == 'stopped'
             cli('sandbox', 'start', guest_id)
@@ -162,6 +180,7 @@ def run(directory, mode, binaries):
             assert json.loads(cli('sandbox', 'show', guest_id))['state'] == 'stopped'
         else:
             cli('api', 'POST', 'users/local/stop-sandboxes', fail=404)
+            cli('api', 'GET', 'quotas', fail=404)
         cli('sandbox', 'stop', box)
         cli('sandbox', 'start', box)
         cli('sandbox', 'stop', box)

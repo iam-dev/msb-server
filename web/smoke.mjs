@@ -26,7 +26,7 @@ try {
   await page.goto(address, {timeout:60000})
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 60000 })
   expect(new URL(page.url()).hash).toBe('')
-  const id = await page.evaluate(async () => {
+  const { id, policyId, templateId } = await page.evaluate(async () => {
     const { csrf } = await (await fetch('/api/v1/me')).json()
     async function create(path, body) {
       const response = await fetch('/api/v1/' + path, { method: 'POST',
@@ -38,11 +38,17 @@ try {
     const policy = await create('policies', { name: 'offline', default: 'deny', rules: [] })
     const template = await create('templates', { name: 'Alpine', image: 'alpine:latest',
       policy_id: policy.id, cpu: 1, memory_mb: 256 })
-    return (await create('sandboxes', { name: 'demo-browser', template_id: template.id })).id
+    const sandbox = await create('sandboxes', { name: 'demo-browser', template_id: template.id })
+    return { id: sandbox.id, policyId: policy.id, templateId: template.id }
   })
   await page.goto(new URL('/sandboxes', address).href)
   await expect(page.getByText('demo-browser').first()).toBeVisible()
   await page.getByText('demo-browser').first().click()
+  const value = (label) => page.locator('dt').filter({ hasText: new RegExp('^' + label + '$') }).locator('..').locator('dd')
+  await expect(value('Template ID')).toHaveText(templateId)
+  await expect(value('Policy ID')).toHaveText(policyId)
+  await expect(value('Admission time')).toHaveText(/\d/)
+  await expect(value('Secret versions')).toHaveText('None')
   await page.getByText('Terminal', { exact: true }).first().click()
   await expect(page.getByText('Connected', { exact: true })).toBeVisible({ timeout: 60000 })
   await page.setViewportSize({ width: 820, height: 900 })

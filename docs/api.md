@@ -26,3 +26,25 @@ GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,h
 - `POST /users/{id}/stop-sandboxes` is available to administrators in server mode. It requests stops for the user's active or unconfirmed managed sandboxes and cancels their gateway sessions. The account stays active if it was active before the request. Stopped sandboxes and their data are retained, and subsequent starts follow the usual admission checks. If a stop cannot be confirmed, the service keeps the stop intent and reconciles it with runtime inventory.
 - `POST /sandboxes/restart-outdated` is available to administrators in demo mode with trusted runtime inventory. Omit the query to restart all running outdated managed sandboxes. To limit the action, supply both `kind` and `id`, for example `?kind=policies&id=<id>`. Supported kinds are `policies`, `templates`, `secrets` and `providers`. The selected resource must exist. Matching uses the policy, template, bound secrets or model provider recorded at launch. For older sandboxes without a recorded provider, matching uses the model's current provider. An eligible sandbox is stopped before admission runs again against current grants and configuration for its owner. A failed admission leaves the sandbox stopped.
 - Both routes return an array of sandbox IDs completed, including an empty array when no sandbox needed the action. Each route continues past individual failures while it can safely do so. An error after some attempts includes `error`, `completed` for successful IDs and `affected` for failed attempts. Refresh sandbox state after a partial failure.
+
+## Team capacity
+
+Only administrators of a team instance can use these endpoints. Local mode has no quota routes.
+
+- `GET /quotas` returns `{"users":{},"groups":{}}` with explicit limits keyed by user or group ID in the corresponding object.
+- `PUT /quotas/users/{id}` and `PUT /quotas/groups/{id}` replace all explicit limits for one subject. For example, `{"count":3,"memory_mb":4096}` sets two limits and clears any prior CPU and disk overrides. An empty object clears all overrides. The response is the saved limits object.
+- The allowed keys are `count`, `cpu`, `memory_mb` and `disk_mb`. Values are integers from 1 to 1,000,000,000. For each resource the server uses the owner's explicit limit, then the largest applicable group limit, then the per-user default. Host ceilings still apply. Group limits apply to each member separately.
+
+## Audit history and token management
+
+`GET /audit` returns the latest 1,000 events by default. Administrators may pass the following query parameters.
+
+| Parameter | Meaning |
+| --- | --- |
+| `q` | Case-insensitive literal search of retained event data, including version references. Up to 256 characters after trimming. |
+| `limit` | Maximum number of events to return, from 1 to 1,000. |
+| `before` | Return only events older than this event ID. Use the last returned ID to continue with the same search. |
+
+Results use descending time and insertion order. If a cursor has expired under the retention policy, the server returns HTTP 400. Restart without `before` to see current results. If concurrent text searches exhaust the available workers, the server returns HTTP 429. Retry later or omit `q` to page through recent events.
+
+`GET /tokens` lists the caller's tokens. Administrators can use `GET /tokens?user_id={id}` to inspect another account. The fields `created_at`, `expires_at`, `last_used_at` and `revoked_at` use Unix seconds. A null last use means the token has never been used. Only issuance returns the bearer value. Owners and administrators can revoke a token using `DELETE /tokens/{id}`.
