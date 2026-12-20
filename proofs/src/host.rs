@@ -247,7 +247,7 @@ pub fn is_proof_name(name: &str) -> bool {
     parse_proof_name(name).is_some()
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProofCx {
     pub meta: RunMeta,
     /// This proof's image family, by digest once resolved (the family's tag before that).
@@ -762,6 +762,9 @@ fn meta_for(def: &ProofDef, cx: &ProofCx) -> RunMeta {
 /// A report for `def` with its title and image family, and its full inventory unevaluated.
 fn inventory_report(def: &ProofDef, cx: &ProofCx, why: &str) -> ProofReport {
     let mut report = ProofReport::new(def.id, def.title, &meta_for(def, cx));
+    for (name, role) in crate::proofs::declared_paths(def.id) {
+        report.declare_path(name, *role);
+    }
     for e in (def.expected)(&cx.fixtures) {
         report.checks.push(inventory_entry(&e, why));
     }

@@ -76,6 +76,32 @@ enum Command {
     /// Run `assert_denied` three ways against one host listener (needs a KVM host).
     #[command(hide = true)]
     ProbeSelftest,
+    #[command(name = "p0-5-worker", hide = true)]
+    P05Worker,
+    #[command(name = "p0-6-child", hide = true)]
+    P06Child {
+        #[arg(long)]
+        home: PathBuf,
+        #[arg(long)]
+        intent: PathBuf,
+        #[arg(long)]
+        mode: proofs::p0_6_orphan_recovery::Mode,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        image: String,
+    },
+    #[command(name = "p0-5-child", hide = true)]
+    P05Child {
+        #[arg(long)]
+        home: PathBuf,
+        #[arg(long)]
+        image: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        allow_host: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -109,6 +135,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::All => run_selected(&cli, None).await,
         Command::Cleanup => cleanup().await,
         Command::Smoke => smoke(&cli.out).await,
+        Command::P06Child {
+            home,
+            intent,
+            mode,
+            name,
+            image,
+        } => proofs::p0_6_orphan_recovery::child(home, intent, *mode, name, image).await,
+        Command::P05Worker => proofs::p0_5_secrets::worker().await,
+        Command::P05Child {
+            home,
+            image,
+            name,
+            allow_host,
+        } => proofs::p0_5_secrets::child(home, image, name, allow_host).await,
         Command::ProbeSelftest => probe::selftest(&cli.out).await,
         Command::Receiver {
             listen,
