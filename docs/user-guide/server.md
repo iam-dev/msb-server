@@ -127,6 +127,12 @@ like a password. For [API operations](../api.md) use paths relative to
 `/api/v1` and pass sensitive JSON on standard input with `--json -`.
 In the terminal Ctrl+] detaches.
 
+`msbctl logout` clears the selected instance's local credential before it
+tries to revoke a CLI-issued token on the server. If revocation fails, the
+command reports an error and exits nonzero. The local credential stays
+cleared. Check the server's token list and revoke any remaining token when
+the server is reachable. Manually supplied tokens require separate revocation.
+
 ## Deployment and recovery
 
 The [systemd example](../../deploy/msb-server.service) assumes a dedicated
@@ -150,6 +156,17 @@ at the restored copy of the same catalog. Older live databases with sandbox
 records and no catalog binding require catalog verification before startup.
 A SQLite snapshot alone excludes sandbox disks and the master key. Stop the
 service before `msb-server --data-dir DIR restore SNAPSHOT`. Restore the
-corresponding volume and master file, start the service, inspect quarantined
-workloads and confirm old sessions and tokens fail. Issue new credentials.
+corresponding volume and master file. Restore invalidates sessions and API
+tokens. Issue new credentials after checking access.
+
+On a team server with existing users, restore keeps the destination passwords,
+account status and administrator roles. Accounts found only in the snapshot
+are disabled. Group memberships must exist in both databases to survive.
+A new destination or a server with no users recovers the snapshot's accounts
+and passwords. Recheck account access and rotate those passwords before
+allowing traffic.
+
+Start the service privately and review the restored template and model grants,
+which come from the snapshot. Reapply any later grant changes, inspect
+quarantined workloads and confirm old sessions and tokens fail.
 Keep the pre-restore snapshot until reconciliation is complete.
