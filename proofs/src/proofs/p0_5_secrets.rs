@@ -1,6 +1,7 @@
 //! Exercise destination-bound substitution without handing the credential to the guest.
 
 use std::{
+    future::Future,
     path::Path,
     process::Stdio,
     time::{Duration, Instant},
@@ -1108,39 +1109,118 @@ pub(crate) async fn child(home: &Path, image: &str, name: &str, allow_host: &str
     Ok(0)
 }
 
-async fn reconcile_secret(home: &Path, name: &str) -> Result<()> {
-    let ctx = host::local_ctx(home)?;
-    timed("reconcile child secret", LIFECYCLE_LIMIT, async {
-        let sb = match Sandbox::ctx(&ctx).get(name).await {
-            Ok(sb) => sb,
-            Err(MicrosandboxError::SandboxNotFound(_)) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        if matches!(
-            sb.status().await?,
-            SandboxStatus::Running
-                | SandboxStatus::Starting
-                | SandboxStatus::Draining
-                | SandboxStatus::Paused
-        ) {
-            sb.kill().await?;
+async fn reconcile_secret(sb: &Sandbox) -> Result<()> {
+    if matches!(
+        sb.status().await?,
+        SandboxStatus::Running
+            | SandboxStatus::Starting
+            | SandboxStatus::Draining
+            | SandboxStatus::Paused
+    ) {
+        sb.kill().await?;
+    }
+    let cfg = sb.config().await?;
+    if cfg
+        .local_spec()
+        .and_then(|s| s.network.secrets.as_ref())
+        .is_some_and(|s| s.secrets.iter().any(|e| e.env_var == "API_KEY"))
+    {
+        sb.modify()
+            .remove_secret("API_KEY")
+            .next_start()
+            .apply()
+            .await?;
+    }
+    Ok(())
+}
+
+async fn value_present(home: &Path, value: &str) -> Option<bool> {
+    search_home(home, value).await.ok().map(|p| !p.is_empty())
+}
+
+struct RecoveryScan {
+    repaired: bool,
+    after: Option<bool>,
+}
+
+async fn scan_recovery(
+    home: &Path,
+    value: &str,
+    reconcile: impl Future<Output = Result<()>>,
+    cleanup: impl Future<Output = Result<()>>,
+) -> RecoveryScan {
+    let reconciled = reconcile.await.is_ok();
+    // Scan while the workspace still exists so deleting it cannot hide incomplete unbinding.
+    let after = value_present(home, value).await;
+    let cleaned = cleanup.await.is_ok();
+    let repaired = reconciled && cleaned;
+    RecoveryScan { repaired, after }
+}
+
+async fn recover_and_scan(
+    home: &Path,
+    name: &str,
+    value: &str,
+    before: Option<bool>,
+) -> RecoveryScan {
+    let sandbox = timed("find child sandbox", LIFECYCLE_LIMIT, async {
+        let ctx = host::local_ctx(home)?;
+        match Sandbox::ctx(&ctx).get(name).await {
+            Ok(sb) => Ok(Some(sb)),
+            Err(MicrosandboxError::SandboxNotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
         }
-        let cfg = sb.config().await?;
-        if cfg
-            .local_spec()
-            .and_then(|s| s.network.secrets.as_ref())
-            .is_some_and(|s| s.secrets.iter().any(|e| e.env_var == "API_KEY"))
-        {
-            sb.modify()
-                .remove_secret("API_KEY")
-                .next_start()
-                .apply()
-                .await?;
-        }
-        sb.remove_persisted().await?;
-        Ok(())
     })
-    .await
+    .await;
+    match sandbox {
+        Ok(Some(sb)) => {
+            scan_recovery(
+                home,
+                value,
+                timed(
+                    "reconcile child secret",
+                    LIFECYCLE_LIMIT,
+                    reconcile_secret(&sb),
+                ),
+                timed("remove child sandbox", LIFECYCLE_LIMIT, async {
+                    sb.remove_persisted().await?;
+                    Ok(())
+                }),
+            )
+            .await
+        }
+        result => RecoveryScan {
+            // A missing sandbox cannot demonstrate unbinding a persisted value.
+            repaired: result.is_ok() && before == Some(false),
+            after: value_present(home, value).await,
+        },
+    }
+}
+
+struct InterruptedTrial {
+    early: bool,
+    before: Option<bool>,
+    recovery: RecoveryScan,
+}
+
+fn interrupted_outcome(trials: &[InterruptedTrial]) -> Option<bool> {
+    if trials
+        .iter()
+        .any(|trial| trial.recovery.after == Some(true))
+    {
+        Some(false)
+    } else if trials.iter().any(|trial| trial.before == Some(true))
+        && trials.iter().all(|trial| {
+            !trial.early
+                && trial.before.is_some()
+                && trial.recovery.repaired
+                && trial.recovery.after == Some(false)
+        })
+    {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 async fn crash_checks(input: &WorkerInput, report: &mut ProofReport) -> Result<()> {
@@ -1157,27 +1237,33 @@ async fn crash_checks(input: &WorkerInput, report: &mut ProofReport) -> Result<(
     launcher.phase("created").await?;
     let elapsed = started.elapsed();
     launcher.phase("started").await?;
-    let positive = search_home(&home, first).await.is_ok_and(|p| !p.is_empty());
     launcher.kill().await?;
-    let repaired = reconcile_secret(&home, &name).await;
+    let before = value_present(&home, first).await;
+    let recovery = recover_and_scan(&home, &name, first, before).await;
     let claim = "a new process removes the stored value after the launcher's SIGKILL";
-    let after = search_home(&home, first).await?;
-    if !after.is_empty() || (positive && repaired.is_ok()) {
-        report.on(None).require(
+    let mut scope = report.on(None);
+    match recovery.after {
+        Some(true) => scope.require(
             "remove-after-crash",
             claim,
-            after.is_empty() && repaired.is_ok(),
-            if after.is_empty() {
-                "positive scan before SIGKILL and clean scan after SDK recovery"
-            } else {
-                "value remained after SDK recovery"
-            },
-        );
+            false,
+            "value remained after SDK recovery",
+        ),
+        Some(false) if before == Some(true) && recovery.repaired => scope.require(
+            "remove-after-crash",
+            claim,
+            true,
+            "positive scan after SIGKILL and clean scan after SDK recovery",
+        ),
+        _ => scope.skip(
+            "remove-after-crash",
+            claim,
+            "missing positive pre-recovery evidence or a completed recovery and scan",
+        ),
     }
 
     let mut detail = Vec::new();
-    let mut failed = false;
-    let mut skipped = false;
+    let mut trials = Vec::new();
     for (n, value) in rest.iter().enumerate() {
         let name = cx.name(PROOF, &format!("interrupt-{n}"));
         let mut child = Launcher::start(cx, &name, value).await?;
@@ -1187,31 +1273,116 @@ async fn crash_checks(input: &WorkerInput, report: &mut ProofReport) -> Result<(
             .await
             .is_ok();
         child.kill().await?;
-        let before = search_home(&home, value).await;
-        let repaired = reconcile_secret(&home, &name).await;
-        let after = search_home(&home, value).await;
-        if after.as_ref().is_ok_and(|p| !p.is_empty()) {
-            failed = true;
-        }
-        skipped |= early || before.is_err() || repaired.is_err() || after.is_err();
+        let before = value_present(&home, value).await;
+        let recovery = recover_and_scan(&home, &name, value, before).await;
         detail.push(format!(
-            "{} ms: pre-recovery stored={:?}, post-recovery stored={:?}, completed early={early}",
+            "{} ms: pre-recovery stored={before:?}, post-recovery stored={:?}, completed early={early}, recovery and cleanup completed={}",
             delay.as_millis(),
-            before.as_ref().ok().map(|p| !p.is_empty()),
-            after.as_ref().ok().map(|p| !p.is_empty())
+            recovery.after,
+            recovery.repaired,
         ));
+        let leaked = recovery.after == Some(true);
+        trials.push(InterruptedTrial {
+            early,
+            before,
+            recovery,
+        });
+        // A later launcher error must not turn a confirmed leak into a skip.
+        if leaked {
+            break;
+        }
     }
     let mut scope = report.on(None);
     let claim = "stored values can be found and removed after interrupted launch";
-    if failed || !skipped {
+    if let Some(ok) = interrupted_outcome(&trials) {
         scope.require(
             "remove-after-interrupted-launch",
             claim,
-            !failed,
+            ok,
             detail.join("; "),
         );
     } else {
         scope.skip("remove-after-interrupted-launch", claim, detail.join("; "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secret_recovery_scans_before_workspace_deletion() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("sandbox");
+        let value = "synthetic-crash-value";
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        tokio::fs::write(workspace.join("persisted"), value)
+            .await
+            .unwrap();
+
+        let recovery = scan_recovery(home.path(), value, async { Ok(()) }, async {
+            tokio::fs::remove_dir_all(&workspace).await?;
+            Ok(())
+        })
+        .await;
+
+        assert!(!workspace.exists());
+        assert_eq!(recovery.after, Some(true));
+    }
+
+    #[tokio::test]
+    async fn secret_recovery_cleans_up_after_failed_unbinding() {
+        let home = tempfile::tempdir().unwrap();
+        let persisted = home.path().join("persisted");
+        let value = "synthetic-crash-value";
+        tokio::fs::write(&persisted, value).await.unwrap();
+
+        let recovery = scan_recovery(
+            home.path(),
+            value,
+            async { Err(anyhow!("unbinding failed")) },
+            async {
+                tokio::fs::remove_file(&persisted).await?;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!recovery.repaired);
+        assert_eq!(recovery.after, Some(true));
+        assert!(!persisted.exists());
+    }
+
+    #[test]
+    fn secret_recovery_needs_a_positive_interrupted_launch_trial() {
+        let clean = |before| InterruptedTrial {
+            early: false,
+            before: Some(before),
+            recovery: RecoveryScan {
+                repaired: true,
+                after: Some(false),
+            },
+        };
+
+        assert_eq!(interrupted_outcome(&[clean(false), clean(false)]), None);
+        assert_eq!(
+            interrupted_outcome(&[clean(false), clean(true)]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn secret_recovery_reports_a_leak_without_complete_interrupted_launch_evidence() {
+        let leaky = InterruptedTrial {
+            early: true,
+            before: None,
+            recovery: RecoveryScan {
+                repaired: false,
+                after: Some(true),
+            },
+        };
+
+        assert_eq!(interrupted_outcome(&[leaky]), Some(false));
+    }
 }
