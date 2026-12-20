@@ -100,6 +100,39 @@ pub(super) fn rolling_day_start(as_of: u64) -> u64 {
     as_of.saturating_sub(86400)
 }
 
+pub(super) fn request_counts(
+    db: &Connection,
+    as_of: u64,
+    user: Option<&str>,
+) -> rusqlite::Result<(u64, u64, u64)> {
+    db.query_row(
+        "SELECT count(*),
+                count(*) FILTER (WHERE outcome NOT IN ('success','pending')),
+                count(*) FILTER (WHERE started>?1 AND started<=?2)
+         FROM gateway_calls WHERE started>=?3 AND (?4 IS NULL OR user=?4)",
+        params![
+            as_of.saturating_sub(60),
+            as_of,
+            rolling_day_start(as_of),
+            user
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+}
+
+pub(super) fn session_usage(
+    db: &Connection,
+    sandbox: &str,
+    cutoff: u64,
+    user: Option<&str>,
+) -> rusqlite::Result<u64> {
+    let mut query = db.prepare(
+        "SELECT charged FROM gateway_calls WHERE sandbox=?1 AND started>=?2 AND (?3 IS NULL OR user=?3)",
+    )?;
+    let charges = query.query_map(params![sandbox, cutoff, user], |r| r.get(0))?;
+    summarize_charges(charges).map(|(_, tokens)| tokens)
+}
+
 pub(in super::super) fn model_usage(
     db: &Connection,
     user: &str,
@@ -108,13 +141,17 @@ pub(in super::super) fn model_usage(
 ) -> rusqlite::Result<(u64, u64)> {
     let mut query =
         db.prepare("SELECT charged FROM gateway_calls WHERE user=? AND model=? AND started>=?")?;
-    query
-        .query_map(params![user, model, rolling_day_start(as_of)], |r| {
-            r.get::<_, u64>(0)
-        })?
-        .try_fold((0, 0_u64), |(requests, tokens), charged| {
-            Ok((requests + 1, tokens.saturating_add(charged?)))
-        })
+    let charges = query.query_map(params![user, model, rolling_day_start(as_of)], |r| r.get(0))?;
+    summarize_charges(charges)
+}
+
+fn summarize_charges(
+    mut charges: impl Iterator<Item = rusqlite::Result<u64>>,
+) -> rusqlite::Result<(u64, u64)> {
+    // SQLite's integer SUM can overflow even when the total fits in a u64.
+    charges.try_fold((0, 0_u64), |(requests, tokens), charged| {
+        Ok((requests + 1, tokens.saturating_add(charged?)))
+    })
 }
 
 pub(super) fn usage(db: &Connection, user: &str, model: &str) -> rusqlite::Result<u64> {

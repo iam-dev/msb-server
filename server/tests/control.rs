@@ -1406,6 +1406,24 @@ async fn gateway_usage_reports_recent_calls_and_scoped_sessions() {
 }
 
 #[tokio::test]
+async fn gateway_usage_saturates_active_session_totals() {
+    let d = GatewayUsage::new().await;
+    d.state
+        .store
+        .write(|tx| {
+            tx.execute_batch(
+        "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
+         SELECT user,sandbox,model,unixepoch(),9223372036854775807,0,0,'drift'
+         FROM gateway_calls CROSS JOIN (VALUES (1), (2), (3))
+         WHERE user='member-id' AND outcome='pending';",
+    )
+        })
+        .unwrap();
+    let member = d.get("/gateway", &d.member).await;
+    assert_eq!(member["sessions"][0]["used"], u64::MAX);
+}
+
+#[tokio::test]
 async fn model_usage_is_per_caller_and_includes_pending_reservations() {
     let d = GatewayUsage::new().await;
     let member = d.get("/models", &d.member).await;
@@ -1423,6 +1441,8 @@ async fn model_usage_is_per_caller_and_includes_pending_reservations() {
     assert_eq!(capped["used"], 11);
     assert_eq!(capped["users"], json!(["member-id"]));
     assert_eq!(admin[1]["request_limit"], 0);
+    assert_eq!(admin[1]["requests_used"], 1);
+    assert_eq!(admin[1]["used"], 8);
     assert_eq!(admin[2]["id"], "hidden");
     assert_eq!(admin[2]["requests_used"], 1);
     assert_eq!(admin[2]["used"], 19);

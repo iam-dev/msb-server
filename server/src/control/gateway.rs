@@ -22,7 +22,8 @@ mod upstream;
 #[cfg(test)]
 use accounting::usage;
 use accounting::{
-    Binding, Meter, Reservation, invalidate_probe, reserve, rolling_day_start, save_probe, settle,
+    Binding, Meter, Reservation, invalidate_probe, request_counts, reserve, rolling_day_start,
+    save_probe, session_usage, settle,
 };
 pub(super) use accounting::{migrate, model_usage};
 #[cfg(test)]
@@ -172,28 +173,16 @@ pub(super) async fn status(
     c.app.store.read(|db| {
         let as_of = now();
         let day_start = rolling_day_start(as_of);
-        let minute_start = as_of.saturating_sub(60);
+        let user = (!p.admin).then_some(p.id.as_str());
         let mut sessions = Vec::new();
         for row in boxes(db)? {
             let id = text(&row, "id");
             if row["state"] == "running" && (p.admin || row["owner"] == p.id) && active(&c, id) {
-                let used: u64 = db.query_row(
-                    "SELECT coalesce(sum(charged),0) FROM gateway_calls
-                     WHERE sandbox=? AND started>=? AND (? OR user=?)",
-                    params![id, day_start, p.admin, p.id],
-                    |r| r.get(0),
-                )?;
+                let used = session_usage(db, id, day_start, user)?;
                 sessions.push(json!({"id":format!("{id}.{}",num(&row,"generation")),"sandbox":row["name"],"model":row["model"],"used":used}));
             }
         }
-        let (requests, errors, requests_last_minute): (u64, u64, u64) = db.query_row(
-            "SELECT count(*),
-                    count(*) FILTER (WHERE outcome NOT IN ('success','pending')),
-                    count(*) FILTER (WHERE started BETWEEN ? AND ?)
-             FROM gateway_calls WHERE started>=? AND (? OR user=?)",
-            params![minute_start, as_of, day_start, p.admin, p.id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let (requests, errors, requests_last_minute) = request_counts(db, as_of, user)?;
         let healthy = c.demo && c.gateway.client.is_some()
             && records(db, "providers")?.iter().any(|provider| provider["enabled"] == true);
         let mut result = json!({

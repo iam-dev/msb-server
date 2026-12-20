@@ -68,6 +68,28 @@ fn charged_usage_is_scoped_to_user_model_and_rolling_day() {
 }
 
 #[test]
+fn gateway_usage_counts_only_the_last_sixty_seconds() {
+    let db = Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    for (started, outcome) in [
+        (939, "success"),
+        (940, "success"),
+        (941, "success"),
+        (999, "interrupted"),
+        (1000, "pending"),
+        (1001, "success"),
+    ] {
+        db.execute(
+            "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
+             VALUES ('a','box','m',?,1,1,0,?)",
+            params![started, outcome],
+        )
+        .unwrap();
+    }
+    assert_eq!(request_counts(&db, 1000, None).unwrap(), (6, 1, 3));
+}
+
+#[test]
 fn usage_drift_invalidates_matching_probe_without_discarding_the_overage() {
     let db = Connection::open_in_memory().unwrap();
     migrate(&db).unwrap();
