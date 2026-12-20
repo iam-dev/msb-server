@@ -19,13 +19,27 @@ fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Resu
             return Err(Fault::conflict("guest is not running"));
         }
         b["last_activity"] = json!(now());
-        if b["owner"] != p.id {
-            b["last_admin_access"] = json!({"by":p.username,"time":now(),"action":action});
-        }
         save(tx, &b)?;
-        record(tx, &event(p, action, id))?;
+        record_access(tx, p, &b, id, action)?;
         Ok(b)
     })
+}
+fn record_access(
+    tx: &Transaction,
+    p: &Principal,
+    b: &Value,
+    id: &str,
+    action: &'static str,
+) -> Result<()> {
+    if b["owner"] != p.id {
+        let notice = json!({"by":p.username,"time":now(),"action":action});
+        tx.execute(
+            "UPDATE instances SET body=json_set(body, '$.last_admin_access', json(?)) WHERE id=?",
+            params![notice.to_string(), id],
+        )?;
+    }
+    record(tx, &event(p, action, id))?;
+    Ok(())
 }
 fn authorize_read(c: &C, cred: &Credential, original: &Value) -> Result<()> {
     c.app.store.read(|db| {
@@ -49,7 +63,7 @@ pub(super) async fn logs(
         let p = recheck(&c, tx, &credential)?;
         let b = sandbox(tx, &id)?;
         authorize(&p, &b)?;
-        record(tx, &event(&p, "sandbox.logs", &id))?;
+        record_access(tx, &p, &b, &id, "sandbox.logs")?;
         Ok(b)
     })?;
     let mut stream =
@@ -68,6 +82,34 @@ pub(super) async fn logs(
     authorize_read(&c, &credential, &b)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
+
+pub(super) async fn gateway_refusals(
+    Extension(c): Extension<C>,
+    Extension(credential): Extension<Credential>,
+    Path(id): Path<String>,
+) -> Reply {
+    c.app.store.read(|db| {
+        let tx = db.unchecked_transaction()?;
+        let p = recheck(&c, &tx, &credential)?;
+        let b = sandbox(&tx, &id)?;
+        authorize(&p, &b)?;
+        let owner = b["owner"].as_str().ok_or_else(Fault::internal)?;
+        let mut stmt = tx.prepare(
+            "SELECT time,reason FROM audit_events
+             WHERE target=? AND actor=? AND action='gateway.refuse' AND outcome='deny'
+             ORDER BY time DESC,sequence DESC LIMIT 50",
+        )?;
+        let entries = stmt
+            .query_map(params![id, owner], |row| {
+                let time: i64 = row.get(0)?;
+                let reason: String = row.get(1)?;
+                Ok(json!({"time":time,"reason":gateway::refusal_reason(&reason)}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Json(json!(entries)))
+    })
+}
+
 #[derive(Deserialize)]
 pub(super) struct FileQuery {
     path: String,

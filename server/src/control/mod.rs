@@ -199,6 +199,10 @@ pub async fn routes(
         .route("/sandboxes/{id}/start", post(start))
         .route("/sandboxes/{id}/stop", post(stop))
         .route("/sandboxes/{id}/logs", route_get(logs))
+        .route(
+            "/sandboxes/{id}/gateway-refusals",
+            route_get(gateway_refusals),
+        )
         .route("/sandboxes/{id}/terminal", route_get(terminal))
         .route(
             "/sandboxes/{id}/files",

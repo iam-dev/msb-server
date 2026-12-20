@@ -484,7 +484,7 @@ async fn launch_locked(
                 b["state"] = json!("running");
                 save(tx, &b)?;
                 record(tx, &event(p, "sandbox.start", id))?;
-                visible(tx, p, b.clone()).map(Json)
+                visible(tx, p, sandbox(tx, id)?).map(Json)
             });
             if result.is_err() {
                 let _ = halt(c, &b, "launch.rollback").await;

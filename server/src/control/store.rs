@@ -15,7 +15,9 @@ pub fn migrate(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS network_epoch(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL);
  INSERT OR IGNORE INTO network_epoch VALUES(1,0);
  CREATE TABLE IF NOT EXISTS instances(id TEXT PRIMARY KEY, body TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS refusals(actor TEXT,reason TEXT,time INTEGER);",
+ CREATE TABLE IF NOT EXISTS refusals(actor TEXT,reason TEXT,time INTEGER);
+ CREATE INDEX IF NOT EXISTS gateway_refusal_history ON audit_events (target,actor,time DESC,sequence DESC)
+ WHERE action='gateway.refuse' AND outcome='deny';",
     )?;
     db.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS overview_refusals_time
@@ -73,8 +75,12 @@ pub fn sandbox(db: &Connection, id: &str) -> Result<Value> {
     )
 }
 pub fn save(db: &Connection, v: &Value) -> Result<()> {
+    // Lifecycle operations can save an older row after awaiting the runtime.
     db.execute(
-        "INSERT INTO instances VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+        "INSERT INTO instances VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=CASE
+         WHEN json_type(instances.body, '$.last_admin_access') IS NOT NULL
+         THEN json_set(excluded.body, '$.last_admin_access', instances.body -> '$.last_admin_access')
+         ELSE excluded.body END",
         params![v["id"].as_str(), v.to_string()],
     )?;
     Ok(())

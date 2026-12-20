@@ -1224,62 +1224,374 @@ async fn image_cache_protects_template_digests_and_oci_aliases() {
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
-#[tokio::test]
-async fn image_associations_follow_template_grants_and_sandbox_ownership() {
-    async fn send(
-        router: &Router,
-        method: &str,
-        path: &str,
-        body: Value,
-        session: Option<&(String, String)>,
-    ) -> axum::response::Response {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(format!("/api/v1{path}"))
-            .header("host", "localhost")
-            .header("origin", "https://localhost")
-            .header("content-type", "application/json");
-        if let Some((cookie, csrf)) = session {
-            req = req.header("cookie", cookie).header("x-csrf-token", csrf);
-        }
-        let req = req.body(Body::from(body.to_string())).unwrap();
-        router.clone().oneshot(req).await.unwrap()
+async fn send(
+    router: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+    session: Option<&(String, String)>,
+) -> axum::response::Response {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(format!("/api/v1{path}"))
+        .header("host", "localhost")
+        .header("origin", "https://localhost")
+        .header("content-type", "application/json");
+    if let Some((cookie, csrf)) = session {
+        req = req.header("cookie", cookie).header("x-csrf-token", csrf);
     }
+    let req = req.body(Body::from(body.to_string())).unwrap();
+    router.clone().oneshot(req).await.unwrap()
+}
 
-    async fn request(
-        router: &Router,
-        method: &str,
-        path: &str,
-        body: Value,
-        session: Option<&(String, String)>,
-    ) -> (Option<String>, Value) {
-        let res = send(router, method, path, body, session).await;
-        let (parts, body) = res.into_parts();
-        let body = to_bytes(body, 1024 * 1024).await.unwrap();
-        assert!(
-            parts.status.is_success(),
-            "{method} {path}: {} {body:?}",
-            parts.status
-        );
-        let cookie = parts
-            .headers
-            .get("set-cookie")
-            .map(|raw| raw.to_str().unwrap().split(';').next().unwrap().to_owned());
-        (cookie, serde_json::from_slice(&body).unwrap())
-    }
+async fn request(
+    router: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+    session: Option<&(String, String)>,
+) -> (Option<String>, Value) {
+    let res = send(router, method, path, body, session).await;
+    let (parts, body) = res.into_parts();
+    let body = to_bytes(body, 1024 * 1024).await.unwrap();
+    assert!(
+        parts.status.is_success(),
+        "{method} {path}: {} {body:?}",
+        parts.status
+    );
+    let cookie = parts
+        .headers
+        .get("set-cookie")
+        .map(|raw| raw.to_str().unwrap().split(';').next().unwrap().to_owned());
+    (cookie, serde_json::from_slice(&body).unwrap())
+}
 
-    async fn login(router: &Router, username: &str) -> (String, String) {
-        let (cookie, result) = request(
-            router,
+async fn login(router: &Router, username: &str) -> (String, String) {
+    let (cookie, result) = request(
+        router,
+        "POST",
+        "/login",
+        json!({"username":username, "password":"a sufficiently long password"}),
+        None,
+    )
+    .await;
+    (cookie.unwrap(), result["csrf"].as_str().unwrap().to_owned())
+}
+
+struct SandboxLogs {
+    _tmp: tempfile::TempDir,
+    state: AppState,
+    runtime: Arc<FakeRuntime>,
+    router: Router,
+    admin: (String, String),
+    owner: (String, String),
+    owner_id: String,
+    sandbox_id: String,
+    path: String,
+}
+
+impl SandboxLogs {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::open(tmp.path().join("db"), Mode::Server, "localhost".into()).unwrap();
+        state
+            .store
+            .init_admin("admin", "a sufficiently long password", false)
+            .unwrap();
+        let runtime = Arc::new(FakeRuntime::default());
+        let routes = control::routes(state.clone(), runtime.clone(), true, false, None)
+            .await
+            .unwrap();
+        let router = app(state.clone(), routes);
+        let admin = login(&router, "admin").await;
+        let (_, owner) = request(
+            &router,
             "POST",
-            "/login",
-            json!({"username":username, "password":"a sufficiently long password"}),
-            None,
+            "/users",
+            json!({"username":"owner", "password":"a sufficiently long password"}),
+            Some(&admin),
         )
         .await;
-        (cookie.unwrap(), result["csrf"].as_str().unwrap().to_owned())
+        let owner_id = owner["id"].as_str().unwrap().to_owned();
+        let owner = login(&router, "owner").await;
+        let (_, policy) = request(
+            &router,
+            "POST",
+            "/policies",
+            json!({"name":"internal", "rules":[], "default":"deny"}),
+            Some(&admin),
+        )
+        .await;
+        let (_, template) = request(
+            &router,
+            "POST",
+            "/templates",
+            json!({"name":"alpine", "image":format!("alpine@sha256:{}", "a".repeat(64)),
+                   "cpu":1, "memory_mb":256, "policy_id":policy["id"], "public":true}),
+            Some(&admin),
+        )
+        .await;
+        let (_, sandbox) = request(
+            &router,
+            "POST",
+            "/sandboxes",
+            json!({"name":"logs", "template_id":template["id"]}),
+            Some(&owner),
+        )
+        .await;
+        let sandbox_id = sandbox["id"].as_str().unwrap().to_owned();
+        let path = format!("/sandboxes/{sandbox_id}");
+        Self {
+            _tmp: tmp,
+            state,
+            runtime,
+            router,
+            admin,
+            owner,
+            owner_id,
+            sandbox_id,
+            path,
+        }
     }
 
+    async fn detail(&self) -> Value {
+        request(
+            &self.router,
+            "GET",
+            &self.path,
+            Value::Null,
+            Some(&self.owner),
+        )
+        .await
+        .1
+    }
+}
+
+#[tokio::test]
+async fn sandbox_logs_gateway_refusals_are_scoped_ordered_and_retained() {
+    let d = SandboxLogs::new().await;
+    let path = format!("{}/gateway-refusals", d.path);
+    let history = || async {
+        request(&d.router, "GET", &path, Value::Null, Some(&d.owner))
+            .await
+            .1
+    };
+    let last_activity = d.detail().await["last_activity"].clone();
+    assert_eq!(history().await, json!([]));
+    let (_, foreign) = request(
+        &d.router,
+        "POST",
+        "/users",
+        json!({"username":"foreign", "password":"a sufficiently long password"}),
+        Some(&d.admin),
+    )
+    .await;
+    let foreign_id = foreign["id"].as_str().unwrap();
+    let foreign = login(&d.router, "foreign").await;
+    let recent = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 10;
+    let expired = recent - 2 * 86_400;
+    let insert = |db: &rusqlite::Connection, actor, action, target, outcome, reason, time| {
+        db.execute(
+            "INSERT INTO audit_events (event_id,time,actor,action,target,outcome,reason,versions)
+             VALUES (lower(hex(randomblob(16))),?,?,?,?,?,?, '{\"metadata\":\"private\"}')",
+            rusqlite::params![time, actor, action, target, outcome, reason],
+        )
+    };
+    d.state
+        .store
+        .write(|tx| -> rusqlite::Result<()> {
+            let (owner, id) = (d.owner_id.as_str(), d.sandbox_id.as_str());
+            for (actor, action, target, outcome) in [
+                (foreign_id, "gateway.refuse", id, "deny"),
+                (owner, "gateway.refuse", "other-sandbox", "deny"),
+                (owner, "gateway.call", id, "deny"),
+                (owner, "gateway.refuse", id, "success"),
+            ] {
+                insert(
+                    tx,
+                    actor,
+                    action,
+                    target,
+                    outcome,
+                    "gateway unavailable",
+                    recent + 1,
+                )?;
+            }
+            for (time, reason) in [
+                (recent, "gateway access denied"),
+                (expired, "invalid gateway request"),
+                (recent, "model allowance exhausted"),
+                (recent, "credential=private-provider-key"),
+            ] {
+                insert(tx, owner, "gateway.refuse", id, "deny", reason, time)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let expected = json!([
+        {"time":recent, "reason":"gateway request refused"},
+        {"time":recent, "reason":"model allowance exhausted"},
+        {"time":recent, "reason":"gateway access denied"},
+        {"time":expired, "reason":"invalid gateway request"}
+    ]);
+    assert_eq!(history().await, expected);
+    let (_, admin_history) = request(&d.router, "GET", &path, Value::Null, Some(&d.admin)).await;
+    assert_eq!(admin_history, expected);
+    for (session, status) in [
+        (Some(&foreign), StatusCode::NOT_FOUND),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            send(&d.router, "GET", &path, Value::Null, session)
+                .await
+                .status(),
+            status
+        );
+    }
+    let detail = d.detail().await;
+    assert!(detail["last_admin_access"].is_null());
+    assert_eq!(detail["last_activity"], last_activity);
+    d.state.store.prune_audit(1, 0).unwrap();
+    assert_eq!(history().await, json!(&expected.as_array().unwrap()[..3]));
+
+    d.state
+        .store
+        .write(|tx| -> rusqlite::Result<()> {
+            for offset in 1..=55 {
+                insert(
+                    tx,
+                    d.owner_id.as_str(),
+                    "gateway.refuse",
+                    d.sandbox_id.as_str(),
+                    "deny",
+                    "gateway unavailable",
+                    recent - offset,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut expected = expected.as_array().unwrap()[..3].to_vec();
+    expected.extend(
+        (1..=47).map(|offset| json!({"time":recent-offset, "reason":"gateway unavailable"})),
+    );
+    let (_, stopped) = request(
+        &d.router,
+        "POST",
+        &format!("{}/stop", d.path),
+        Value::Null,
+        Some(&d.owner),
+    )
+    .await;
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(history().await, json!(expected));
+    request(&d.router, "DELETE", &d.path, Value::Null, Some(&d.owner)).await;
+    for session in [&d.owner, &d.admin] {
+        assert_eq!(
+            send(&d.router, "GET", &path, Value::Null, Some(session))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_logs_admin_access_is_visible_and_audited_without_guest_activity() {
+    use msb_runtime::Runtime;
+
+    let d = SandboxLogs::new().await;
+    let path = format!("{}/logs", d.path);
+    let (_, sandbox) = request(&d.router, "GET", &d.path, Value::Null, Some(&d.admin)).await;
+    let terminal = d
+        .runtime
+        .terminal(sandbox["runtime_id"].as_str().unwrap(), &[], 24, 80)
+        .await
+        .unwrap();
+    terminal
+        .control
+        .write(b"gateway unavailable")
+        .await
+        .unwrap();
+    terminal.control.close().await.unwrap();
+    d.state
+        .store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE instances SET body=json_set(body,'$.last_activity',123) WHERE id=?",
+                [&d.sandbox_id],
+            )
+        })
+        .unwrap();
+
+    let logs = |session| send(&d.router, "GET", &path, Value::Null, Some(session));
+    let admin_log_events = || {
+        d.state.store.read(|db| {
+        db.query_row("SELECT count(*) FROM audit_events WHERE actor='admin' AND action='sandbox.logs' AND target=? AND outcome='success'", [&d.sandbox_id], |row| row.get::<_, u64>(0))
+    }).unwrap()
+    };
+    let own_logs = logs(&d.owner).await;
+    assert_eq!(own_logs.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(own_logs.into_body(), 1024).await.unwrap(),
+        "gateway unavailable\n"
+    );
+    assert!(d.detail().await["last_admin_access"].is_null());
+
+    d.state.store.write(|tx| tx.execute_batch("CREATE TRIGGER broken_logs_audit BEFORE INSERT ON audit_events WHEN NEW.action='sandbox.logs' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END")).unwrap();
+    assert_eq!(
+        logs(&d.admin).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(d.detail().await["last_admin_access"].is_null());
+    assert_eq!(admin_log_events(), 0);
+    d.state
+        .store
+        .write(|tx| tx.execute_batch("DROP TRIGGER broken_logs_audit"))
+        .unwrap();
+
+    assert_eq!(logs(&d.admin).await.status(), StatusCode::OK);
+    let detail = d.detail().await;
+    assert_eq!(detail["last_activity"], 123);
+    assert_eq!(detail["last_admin_access"]["by"], "admin");
+    assert_eq!(detail["last_admin_access"]["action"], "sandbox.logs");
+    assert!(detail["last_admin_access"]["time"].as_u64().unwrap() > 123);
+    assert_eq!(admin_log_events(), 1);
+
+    let (_, history) = request(
+        &d.router,
+        "GET",
+        &format!("{}/gateway-refusals", d.path),
+        Value::Null,
+        Some(&d.owner),
+    )
+    .await;
+    assert_eq!(history, json!([]));
+    for action in ["stop", "start"] {
+        let (_, updated) = request(
+            &d.router,
+            "POST",
+            &format!("{}/{action}", d.path),
+            Value::Null,
+            Some(&d.owner),
+        )
+        .await;
+        assert_eq!(updated["last_admin_access"], detail["last_admin_access"]);
+        assert_eq!(
+            d.detail().await["last_admin_access"],
+            detail["last_admin_access"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn image_associations_follow_template_grants_and_sandbox_ownership() {
     let tmp = tempfile::tempdir().unwrap();
     let state = AppState::open(tmp.path().join("db"), Mode::Server, "localhost".into()).unwrap();
     state
