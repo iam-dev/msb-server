@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::stream;
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::validate::{
     file_size, guest_path, normalize_ref, repository_digest, resources, terminal_size,
@@ -50,9 +50,26 @@ mod tests {
 #[derive(Default)]
 pub struct FakeRuntime {
     state: Arc<Mutex<State>>,
+    create_pause: Mutex<Option<CreatePause>>,
+}
+
+struct CreatePause {
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 impl FakeRuntime {
+    /// Pause the next create before it adds a sandbox to inventory.
+    pub async fn pause_next_create(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *self.create_pause.lock().await = Some(CreatePause {
+            entered,
+            resume: paused,
+        });
+        (wait, resume)
+    }
+
     /// Simulate an unavailable credential store across stop and reconciliation.
     pub async fn set_cleanup_unavailable(&self, unavailable: bool) {
         self.state.lock().await.cleanup_unavailable = unavailable;
@@ -148,6 +165,11 @@ impl Runtime for FakeRuntime {
 
     async fn create(&self, config: &LaunchConfig) -> Result<SandboxInfo> {
         resources(config)?;
+        let pause = self.create_pause.lock().await.take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.resume.await;
+        }
         let mut state = self.state.lock().await;
         if state.sandboxes.contains_key(&config.name) {
             return Err(RuntimeError::Conflict("sandbox already exists".into()));
