@@ -48,6 +48,7 @@ that each test starts from an empty instance.
 | --- | --- |
 | `local.spec.ts` | Local launch link, cookie isolation, policy and template creation, terminal and logs, file editing across a stop and restart, deletion and sign-out |
 | `admin.spec.ts` | Admin and member sign-in in separate browser contexts, membership, retention confirmation and reload, capacity refusal, template grants, policy history, stopping another user's sandbox, account disablement and audit |
+| `settings.spec.ts` | Two administrators editing capacity and retention concurrently, stale submissions, confirmation against the latest policy and a fresh save verified after reload |
 | `gateway.spec.ts` | Write-only provider credentials, model limits, template selection, active sessions, revocation, stopping the sandbox and disabling the provider |
 
 Each test starts its own loopback `msb-server --demo` process with a

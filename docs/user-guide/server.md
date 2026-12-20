@@ -100,6 +100,11 @@ allowance. For example, a member of groups allowing two and four active
 sandboxes gets four. An individual override of one reduces that member's
 limit to one. Clear the override to inherit the group allowance again.
 
+If another administrator saves changes in **Settings** while you edit,
+the dashboard discards the outdated submission and reloads the latest
+limits and retention windows. If the reload fails, choose **Retry**.
+Review the new values and enter your change again before saving.
+
 The server resolves CPU, memory, disk and active sandbox count independently.
 A blank field inherits the next applicable limit. Changes apply on the next
 start, including an administrator restarting a member's sandbox. Stopped

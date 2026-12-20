@@ -59,6 +59,12 @@ Only administrators of a team instance can use these endpoints. Local mode has n
 - `PUT /quotas/users/{id}` and `PUT /quotas/groups/{id}` replace all explicit limits for one subject. For example, `{"count":3,"memory_mb":4096}` sets two limits and clears any prior CPU and disk overrides. An empty object clears all overrides. The response is the saved limits object.
 - The allowed keys are `count`, `cpu`, `memory_mb` and `disk_mb`. Values are integers from 1 to 1,000,000,000. For each resource the server uses the owner's explicit limit, then the largest applicable group limit, then the per-user default. Host ceilings still apply. Group limits apply to each member separately.
 
+## Concurrent updates to Settings
+
+Read `GET /settings` before editing. Include the returned integer `version` with the fields you want to change in `PUT /settings`. Capacity limits and audit retention share one version. A successful update returns the new version.
+
+For example, after reading version 7, send `{"version":7,"max_cpu":24}` to change the CPU ceiling. If another administrator has already saved a change, the server returns HTTP 409 and applies none of the submitted fields. Fetch the current settings and review them before trying again. A supplied version must be a nonnegative integer matching the current version. Legacy capacity-only requests may omit the version and can overwrite newer limits.
+
 ## Audit retention settings
 
 Administrators in both modes can read and update `/settings`. The response includes the capacity fields, an integer `version` and the following effective policy.
@@ -70,7 +76,7 @@ Administrators in both modes can read and update `/settings`. The response inclu
 | `audit_retention_locked` | false | The host sets the general window for this process |
 | `gateway_audit_retention_locked` | false | The host sets the gateway window for this process |
 
-Read the current version with `GET /settings`. Send only the changed day counts and that version in `PUT /settings`. For example, if version 7 is current, `{"version":7,"gateway_audit_retention_days":45}` changes only gateway retention. A successful response includes the new version. Capacity-only updates remain valid without a version.
+Retention updates always require the [current settings version](#concurrent-updates-to-settings). For example, if version 7 is current, `{"version":7,"gateway_audit_retention_days":45}` changes only gateway retention.
 
 Each day count must be an integer between 1 and 4,294,967,295 inclusive. Invalid counts return HTTP 400. A missing or stale retention version or an attempt to write a locked field returns HTTP 409. Fetch the latest policy and review it before resubmitting. Shorter windows can permanently remove older records at the next maintenance cycle.
 
