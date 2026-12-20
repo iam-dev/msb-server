@@ -12,7 +12,13 @@ use std::{
     future::Future,
 };
 
-fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Result<Value> {
+fn guest(
+    c: &Control,
+    cred: &Credential,
+    id: &str,
+    action: &'static str,
+    generation: Option<u64>,
+) -> Result<Value> {
     ready(c)?;
     c.app.store.write(|tx| {
         let p = &recheck(c, tx, cred)?;
@@ -20,6 +26,9 @@ fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Resu
         authorize(p, &b)?;
         if b["state"] != "running" {
             return Err(Fault::conflict("guest is not running"));
+        }
+        if generation.is_some_and(|expected| expected != num(&b, "generation")) {
+            return Err(Fault::conflict("sandbox restarted; reopen Files"));
         }
         b["last_activity"] = json!(now());
         save(tx, &b)?;
@@ -127,6 +136,7 @@ pub(super) struct FileQuery {
     path: String,
     #[serde(default)]
     download: bool,
+    generation: Option<u64>,
 }
 pub(super) async fn files(
     Extension(c): Extension<C>,
@@ -134,7 +144,7 @@ pub(super) async fn files(
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response> {
-    let b = guest(&c, &credential, &id, "files.read")?;
+    let b = guest(&c, &credential, &id, "files.read", q.generation)?;
     let rid = text(&b, "runtime_id");
     if q.download {
         let data = c.rt.read_file(rid, &q.path).await.map_err(runtime_error)?;
@@ -164,7 +174,8 @@ pub(super) async fn upload(
     Query(q): Query<FileQuery>,
     data: Bytes,
 ) -> Reply {
-    let b = guest(&c, &credential, &id, "files.write")?;
+    let _guard = c.operations.lock().await;
+    let b = guest(&c, &credential, &id, "files.write", q.generation)?;
     c.rt.write_file(text(&b, "runtime_id"), &q.path, &data)
         .await
         .map_err(runtime_error)?;
@@ -176,7 +187,8 @@ pub(super) async fn delete_file(
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Reply {
-    let b = guest(&c, &credential, &id, "files.delete")?;
+    let _guard = c.operations.lock().await;
+    let b = guest(&c, &credential, &id, "files.delete", q.generation)?;
     c.rt.delete_file(text(&b, "runtime_id"), &q.path)
         .await
         .map_err(runtime_error)?;
@@ -192,7 +204,7 @@ pub(super) async fn terminal(
     credential
         .check_browser_csrf(&c.app, &headers)
         .map_err(|_| Fault::deny())?;
-    let b = guest(&c, &credential, &id, "terminal.open")?;
+    let b = guest(&c, &credential, &id, "terminal.open", None)?;
     let command = opencode::terminal_command(&b);
     let mut term =
         c.rt.terminal(text(&b, "runtime_id"), &command, 24, 80)

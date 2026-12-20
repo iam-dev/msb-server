@@ -219,7 +219,9 @@ export function SandboxDetail({ id }: { id: string }) {
     {tab === 'Terminal' && (running
       ? <Suspense fallback={<Loading />}><Terminal endpoint={endpoint + '/terminal'} /></Suspense>
       : <Panel title="Terminal"><Empty title="Start the sandbox to open a terminal" /></Panel>)}
-    {tab === 'Files' && <SandboxFiles sandbox={id} writable={running} />}
+    {tab === 'Files' && (running
+      ? <SandboxFiles key={sandbox.generation ?? 0} sandbox={id} generation={sandbox.generation ?? 0} />
+      : <Panel title="Files"><Empty title="Start the sandbox to browse files" /></Panel>)}
     {tab === 'Logs' && <SandboxLogs endpoint={endpoint} />}
     {tab === 'Policy' && <SandboxPolicy sandbox={sandbox} />}
     {tab === 'Usage' && <Panel title="Sandbox usage"><dl className="details-grid">

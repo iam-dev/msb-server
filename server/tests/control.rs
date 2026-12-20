@@ -703,6 +703,7 @@ async fn external_sandbox_reconciles_its_next_stop_after_restart() {
         };
         let running = d.get(&path).await;
         assert_eq!(running["state"], "running");
+        assert_eq!(running["generation"], 1, "API start: {start_using_api}");
         assert_eq!(
             running["confirmed_stopped"], false,
             "API start: {start_using_api}"
@@ -2162,4 +2163,52 @@ async fn managed_bindings_cleanup_failure_retains_the_port_and_capacity_until_re
     assert_eq!(clean["state"], "stopped");
     assert!(clean["gateway_port"].is_null());
     assert_eq!(reopened.get("/overview").await["reserved_cpu"], 0);
+}
+
+#[tokio::test]
+async fn idle_time_begins_when_a_delayed_launch_finishes() {
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let template = d.template().await;
+    let (entered, resume) = runtime.pause_next_create().await;
+    let start = d.post(
+        "/sandboxes",
+        json!({"name":"slow","template_id":template["id"]}),
+    );
+    let delay = async {
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        resume.send(()).unwrap();
+    };
+    let (running, ()) = tokio::join!(start, delay);
+    assert!(running["last_activity"].as_u64().unwrap() > running["started_at"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn stale_file_requests_cannot_change_a_restarted_sandbox() {
+    let d = Demo::new().await;
+    let template = d.template().await;
+    let original = d
+        .post(
+            "/sandboxes",
+            json!({"name":"files","template_id":template["id"]}),
+        )
+        .await;
+    let path = format!("/sandboxes/{}", original["id"].as_str().unwrap());
+    let file = |generation: &Value| format!("{path}/files?path=/tmp/a&generation={generation}");
+    let stale = file(&original["generation"]);
+    d.post(&format!("{path}/stop"), Value::Null).await;
+    let restarted = d.post(&format!("{path}/start"), Value::Null).await;
+    let current = file(&restarted["generation"]);
+    d.ok("PUT", &current, json!("fresh")).await;
+    for method in ["PUT", "DELETE"] {
+        assert_eq!(
+            d.call(method, &stale, json!("old")).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(d.get(&format!("{current}&download=true")).await, "fresh");
 }

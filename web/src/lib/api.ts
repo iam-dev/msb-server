@@ -66,7 +66,7 @@ export type Sandbox = {
   external: boolean; quarantined?: boolean; confirmed_stopped?: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
   provider_block_count?: number
   policy_id?: string; started_at?: number; secret_versions?: Record<string, number>
-  launch_network_generation?: number; idle_seconds?: number; lifetime_seconds?: number
+  generation?: number; launch_network_generation?: number; idle_seconds?: number; lifetime_seconds?: number
   last_admin_access?: { by: string; time: string | number; action: string }
   [key: string]: unknown
 }
@@ -169,8 +169,8 @@ export class Api {
 }
 
 export const identifier = (value: string) => encodeURIComponent(value)
-export const fileRoute = (sandbox: string, path: string, download = false) => {
-  const params = new URLSearchParams({ path })
+export const fileRoute = (sandbox: string, path: string, generation: number, download = false) => {
+  const params = new URLSearchParams({ path, generation: String(generation) })
   if (download) params.set('download', 'true')
   return '/sandboxes/' + identifier(sandbox) + '/files?' + params
 }

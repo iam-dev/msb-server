@@ -59,6 +59,17 @@ creation can disappear from the list. If the launch already finished, the
 cancellation is refused. Review the current sandbox before using **Stop
 sandbox**.
 
+## Sandbox files and idle time
+
+Open **Files** while the sandbox is running. A stop or restart closes open
+edit and delete dialogs. Reopen the file to check its current contents before
+saving. API clients can include the sandbox detail’s `generation` as a query
+parameter on file requests (use `0` if absent). A stale generation returns
+HTTP 409.
+
+The idle timer starts when the sandbox reaches `running`. The lifetime limit
+still counts from admission, including launch time.
+
 ## Sandbox logs
 
 Open the **Logs** tab in a sandbox's details to see runtime output and the

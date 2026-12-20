@@ -462,6 +462,7 @@ async fn launch_locked(
                 // A detached start can outlive the request or the final database
                 // write. Keep its slot until inventory confirms the outcome.
                 b["state"] = json!("starting");
+                b["generation"] = json!(num(&b, "generation") + 1);
                 b["confirmed_stopped"] = json!(false);
                 save(tx, &b)?;
                 record(tx, &event(&current, "external.start", id))?;
@@ -569,6 +570,7 @@ async fn launch_locked(
                 let mut running = b.clone();
                 running["network_generation"] = json!(epoch(tx)?);
                 running["state"] = json!("running");
+                running["last_activity"] = json!(now());
                 clear_launch_attempt(&mut running);
                 save(tx, &running)?;
                 record(tx, &event(p, "sandbox.start", id))?;
@@ -1099,6 +1101,9 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
             SandboxState::Running => {
                 if b["external"] == true && c.local {
                     if b["state"] != "running" || b["confirmed_stopped"] == true {
+                        if b["state"] != "starting" {
+                            b["generation"] = json!(num(&b, "generation") + 1);
+                        }
                         b["state"] = json!("running");
                         b["confirmed_stopped"] = json!(false);
                         c.app.store.write(|tx| save(tx, &b))?;

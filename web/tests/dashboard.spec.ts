@@ -1003,3 +1003,38 @@ test('same-origin sign-in and sign-out clear peer sessions and close their termi
     releaseRead()
   }
 })
+
+test('Files waits for a running sandbox and drops stale dialogs after restarts', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let generation = 1
+  let state = 'stopped'
+  const requests: string[] = []
+  await page.route('**/api/v1/sandboxes/workspace', route =>
+    route.fulfill({ json: { ...ownSandbox, generation, state } }))
+  await page.route('**/api/v1/sandboxes/workspace/files?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    requests.push(params.get('generation') ?? 'missing')
+    return params.has('download')
+      ? route.fulfill({ body: 'old text', contentType: 'application/octet-stream' })
+      : route.fulfill({ json: [{ name: 'notes', size: 8, directory: false }] })
+  })
+  await page.goto('/sandboxes/workspace')
+  await page.getByRole('button', { name: 'Files', exact: true }).click()
+  await expect(page.getByText('Start the sandbox to browse files')).toBeVisible()
+  expect(requests).toEqual([])
+
+  state = 'running'
+  const edit = page.getByRole('button', { name: 'Edit notes' })
+  await edit.click({ timeout: 12000 })
+  await expect(page.getByLabel('File contents')).toHaveValue('old text')
+  expect(requests).toEqual(['1', '1'])
+
+  generation++
+  await expect(page.getByRole('dialog')).toBeHidden({ timeout: 12000 })
+  await page.getByRole('button', { name: 'Delete notes' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  generation++
+  await expect(page.getByRole('dialog')).toBeHidden({ timeout: 12000 })
+  await expect(edit).toBeVisible()
+  expect(requests).toEqual(['1', '1', '2', '3'])
+})

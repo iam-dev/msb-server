@@ -18,17 +18,17 @@ function exportFile(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 30000)
 }
 
-export function SandboxFiles({ sandbox, writable }: { sandbox: string; writable: boolean }) {
+export function SandboxFiles({ sandbox, generation }: { sandbox: string; generation: number }) {
   const { api } = useDashboard()
   const cache = useQueryClient()
   const uploadField = useRef<HTMLInputElement>(null)
   const [path, setPath] = useState('/')
   const [editing, setEditing] = useState<{ path: string; content: string } | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
-  const endpoint = fileRoute(sandbox, path)
+  const endpoint = fileRoute(sandbox, path, generation)
   const list = useResource<FileEntry[]>(endpoint)
   const child = (name: string) => path === '/' ? '/' + name : path + '/' + name
-  const getFile = (name: string) => api.request<Blob>(fileRoute(sandbox, child(name), true), { response: 'blob' })
+  const getFile = (name: string) => api.request<Blob>(fileRoute(sandbox, child(name), generation, true), { response: 'blob' })
   const download = useMutation({ mutationFn: async (name: string) => exportFile(await getFile(name), name) })
   const edit = useMutation({
     mutationFn: async (name: string) => {
@@ -46,23 +46,23 @@ export function SandboxFiles({ sandbox, writable }: { sandbox: string; writable:
   })
   const save = useMutation({
     mutationFn: ({ target, body }: { target: string; body: BodyInit }) =>
-      api.request(fileRoute(sandbox, target), { method: 'PUT', body }),
+      api.request(fileRoute(sandbox, target, generation), { method: 'PUT', body }),
     onSuccess: () => { setEditing(null); void cache.invalidateQueries({ queryKey: [endpoint] }) },
   })
   const remove = useMutation({
-    mutationFn: (target: string) => api.request(fileRoute(sandbox, target), { method: 'DELETE' }),
+    mutationFn: (target: string) => api.request(fileRoute(sandbox, target, generation), { method: 'DELETE' }),
     onSuccess: () => { setDeleting(null); void cache.invalidateQueries({ queryKey: [endpoint] }) },
   })
 
-  return <Panel title="Files" icon={<Folder size={17} />} action={writable &&
+  return <Panel title="Files" icon={<Folder size={17} />} action={
     <Button size="sm" variant="secondary" onClick={() => uploadField.current?.click()} disabled={save.isPending}>
       <Upload size={15} /> Upload file
     </Button>}>
-    {writable && <input type="file" hidden ref={uploadField} aria-label="Choose a file to upload" onChange={(event) => {
+    <input type="file" hidden ref={uploadField} aria-label="Choose a file to upload" onChange={(event) => {
       const file = event.target.files?.[0]
       if (file) save.mutate({ target: child(file.name), body: file })
       event.target.value = ''
-    }} />}
+    }} />
     <div className="file-browser-header">
       <Button variant="ghost" size="icon" aria-label="Parent directory" disabled={path === '/'} onClick={() => setPath(path.slice(0, path.lastIndexOf('/')) || '/')}><ArrowUp size={16} /></Button>
       <code>{path}</code>
@@ -75,8 +75,8 @@ export function SandboxFiles({ sandbox, writable }: { sandbox: string; writable:
         <code>{entry.directory ? 'Directory' : bytes(entry.size)}</code>
         <div className="actions">
           {!entry.directory && <Button size="icon" variant="ghost" aria-label={'Download ' + entry.name} onClick={() => download.mutate(entry.name)}><Download size={15} /></Button>}
-          {writable && !entry.directory && <Button size="icon" variant="ghost" aria-label={'Edit ' + entry.name} onClick={() => edit.mutate(entry.name)}><FilePenLine size={15} /></Button>}
-          {writable && <Button size="icon" variant="ghost" aria-label={'Delete ' + entry.name} onClick={() => { remove.reset(); setDeleting(child(entry.name)) }}><Trash2 size={15} /></Button>}
+          {!entry.directory && <Button size="icon" variant="ghost" aria-label={'Edit ' + entry.name} onClick={() => edit.mutate(entry.name)}><FilePenLine size={15} /></Button>}
+          <Button size="icon" variant="ghost" aria-label={'Delete ' + entry.name} onClick={() => { remove.reset(); setDeleting(child(entry.name)) }}><Trash2 size={15} /></Button>
         </div>
       </li>)}</ul> : !list.error && <Empty title="This directory is empty" />}
     <Modal open={editing !== null} onOpenChange={(open) => { if (!open) setEditing(null) }}
