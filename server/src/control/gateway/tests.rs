@@ -53,6 +53,122 @@ fn interrupted_request_is_charged_at_its_enforced_output_bound() {
 }
 
 #[test]
+fn retention_is_not_applied_when_reserving_a_new_call() {
+    let db = Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    let completed = reserve(&db, "user", "completed", "model", 12, 8, 0, 0).unwrap();
+    settle(&db, &completed, None, "success").unwrap();
+    reserve(&db, "user", "active", "model", 12, 8, 0, 0).unwrap();
+    db.execute("UPDATE gateway_calls SET started=started-31*86400", [])
+        .unwrap();
+
+    reserve(&db, "user", "new", "model", 12, 8, 20, 1).unwrap();
+
+    let calls = db
+        .prepare("SELECT sandbox, outcome FROM gateway_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(sandbox, outcome)| (sandbox.as_str(), outcome.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("completed", "success"),
+            ("active", "pending"),
+            ("new", "pending")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn retention_startup_recovers_pending_calls_at_their_original_charge_and_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.sqlite");
+    let (as_of, recent, old) = (100 * 86400, 99 * 86400, 65 * 86400);
+    {
+        let app = AppState::open(&path, crate::Mode::Local, "http://127.0.0.1".into()).unwrap();
+        app.store
+            .write(|tx| {
+                migrate(tx)?;
+                tx.execute(
+                    "INSERT INTO gateway_calls(user,sandbox,model,started,duration_ms,charged,prompt,output,outcome)
+                     VALUES ('user','box','model',?1,NULL,20,12,8,'pending'),
+                            ('user','box','model',?2,NULL,16,5,11,'pending'),
+                            ('user','box','model',?1,150,9,7,2,'success')",
+                    params![recent, old],
+                )
+            })
+            .unwrap();
+    }
+
+    let app = AppState::open(&path, crate::Mode::Local, "http://127.0.0.1".into()).unwrap();
+    let _routes = routes(
+        app.clone(),
+        Arc::new(msb_runtime::FakeRuntime::default()),
+        true,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+
+    app.store
+        .read(|db| -> rusqlite::Result<()> {
+            let mut query = db.prepare(
+                "SELECT started,duration_ms,charged,prompt,output,outcome FROM gateway_calls ORDER BY id",
+            )?;
+            let calls = query
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get::<_, String>(5)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                calls,
+                [
+                    (recent, None, 20, 12, 8, "interrupted".into()),
+                    (old, None, 16, 5, 11, "interrupted".into()),
+                    (recent, Some(150), 9, 7, 2, "success".into()),
+                ],
+            );
+            assert_eq!(model_usage(db, "user", "model", as_of)?, (2, 29));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retention_rejects_reinitializing_control_without_recovering_live_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = AppState::open(
+        dir.path().join("gateway.sqlite"),
+        crate::Mode::Local,
+        "http://127.0.0.1".into(),
+    )
+    .unwrap();
+    let rt = Arc::new(msb_runtime::FakeRuntime::default());
+    let _routes = routes(app.clone(), rt.clone(), true, true, None)
+        .await
+        .unwrap();
+    app.store
+        .write(|tx| reserve(tx, "user", "box", "model", 12, 8, 0, 0))
+        .unwrap();
+
+    assert!(routes(app.clone(), rt, true, true, None).await.is_err());
+
+    let outcome: String = app
+        .store
+        .read(|db| db.query_row("SELECT outcome FROM gateway_calls", [], |row| row.get(0)))
+        .unwrap();
+    assert_eq!(outcome, "pending");
+}
+
+#[test]
 fn charged_usage_is_scoped_to_user_model_and_rolling_day() {
     let db = Connection::open_in_memory().unwrap();
     migrate(&db).unwrap();

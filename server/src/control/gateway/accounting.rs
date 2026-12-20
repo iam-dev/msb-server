@@ -32,6 +32,14 @@ pub(in super::super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(in super::super) fn recover_interrupted(db: &Transaction<'_>) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE gateway_calls SET outcome='interrupted' WHERE outcome='pending'",
+        [],
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Binding {
     pub(super) model: String,
@@ -205,15 +213,10 @@ pub(super) fn reserve(
     if output == 0 {
         return Err(denied());
     }
-    let start = now();
-    db.execute(
-        "DELETE FROM gateway_calls WHERE started<?",
-        [start.saturating_sub(30 * 86400)],
-    )?;
     let id = db.query_row(
         "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
          VALUES(?,?,?,?,?,?,?,'pending') RETURNING id",
-        params![user, sandbox, model, start, prompt + output, prompt, output],
+        params![user, sandbox, model, now(), prompt + output, prompt, output],
         |r| r.get(0),
     )?;
     Ok(Reservation {

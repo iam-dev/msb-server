@@ -25,7 +25,7 @@ use accounting::{
     Binding, Meter, Reservation, invalidate_probe, request_counts, reserve, rolling_day_start,
     save_probe, session_usage, settle,
 };
-pub(super) use accounting::{migrate, model_usage};
+pub(super) use accounting::{migrate, model_usage, recover_interrupted};
 #[cfg(test)]
 use upstream::Frames;
 use upstream::{Endpoint, UpstreamProblem};

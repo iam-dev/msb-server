@@ -179,6 +179,8 @@ pub async fn routes(
             }
         }))
         .map_err(|_| anyhow::anyhow!("control routes already registered"))?;
+    // Recover old reservations after the one-time registration, before requests can arrive.
+    c.app.store.write(gateway::recover_interrupted)?;
     let bg = Arc::downgrade(&c);
     tokio::spawn(async move {
         loop {
