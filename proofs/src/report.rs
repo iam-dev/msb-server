@@ -159,6 +159,20 @@ pub fn completeness(registry: &[ProofDef], loaded: &Loaded, fx: &Fixtures) -> Ve
             problems.push(format!("{label} needs {need}, got {mode:?}"));
         }
 
+        // The verdict depends on which path is primary. Never let a report
+        // supply its own fallback or promote a failed path to an optional one.
+        let paths = crate::proofs::declared_paths(id);
+        if paths.len() != report.paths.len()
+            || !paths.iter().all(|(name, role)| {
+                report
+                    .paths
+                    .iter()
+                    .any(|(actual, kind)| actual == name && kind == role)
+            })
+        {
+            problems.push(format!("{label} has invalid path declarations"));
+        }
+
         let mut keys = BTreeSet::new();
         let mut duplicates = BTreeSet::new();
         for check in &report.checks {

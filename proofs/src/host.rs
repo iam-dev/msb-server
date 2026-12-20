@@ -679,13 +679,12 @@ pub struct FamilyImage {
 }
 
 /// Pull an image family's tag in a throwaway sandbox, read the digest the pull resolved to, and run
-/// `guest::verify_tools` there. `Err` carries the pull or tooling problem; a family with missing
-/// tools is an `Err` naming them.
+/// the tools used by that family’s proofs. Node slim does not include Alpine’s BusyBox applets.
 pub async fn prepare_family(cx: &ProofCx, family: &str) -> Result<FamilyImage> {
     let (repo, tag) = family_tag(family)?;
     let tag_ref = format!("{repo}:{tag}");
     let home = cx.home("P0-0");
-    let outcome = prepare_in(cx, &home, &tag_ref).await;
+    let outcome = prepare_in(cx, &home, family, &tag_ref).await;
     // The throwaway sandbox never outlives this call, `--keep` or not.
     let cleanup = cleanup_home(&home).await;
     let digest = outcome?;
@@ -705,7 +704,7 @@ pub async fn prepare_family(cx: &ProofCx, family: &str) -> Result<FamilyImage> {
     })
 }
 
-async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> {
+async fn prepare_in(cx: &ProofCx, home: &Path, family: &str, tag_ref: &str) -> Result<String> {
     let ctx = local_ctx(home)?;
     let name = cx.name(
         "P0-0",
@@ -730,7 +729,24 @@ async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> 
         .manifest_digest()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("the pulled image {tag_ref} has no manifest digest"))?;
-    let missing = guest::verify_tools(&sb).await?;
+    let missing = if family == "node" {
+        let (code, stdout, _) = guest::sh(
+            &sb,
+            r#"set -eu
+npm --version >/dev/null
+mkdir -p /tmp/proof-tools
+node -e 'process.stdout.write("node-ready")' >/tmp/proof-tools/marker
+cat /tmp/proof-tools/marker"#,
+        )
+        .await?;
+        if code == 0 && stdout == "node-ready" {
+            Vec::new()
+        } else {
+            vec!["sh, node, npm, mkdir and cat must run and preserve stdout".to_owned()]
+        }
+    } else {
+        guest::verify_tools(&sb).await?
+    };
     let _ = timed("stop sandbox", LIFECYCLE_LIMIT, async {
         sb.stop().await.map_err(|e| anyhow!("{e}"))
     })

@@ -296,3 +296,41 @@ fn unfamiliar_approval_report_is_a_completeness_problem() {
             .any(|problem| problem.contains("no approval run in the manifest"))
     );
 }
+
+#[test]
+fn rejects_invented_or_reassigned_approval_paths() {
+    use crate::harness::PathRole::{Fallback, Primary};
+
+    let mut loaded = campaign();
+    loaded.reports[0].paths.push(("invented".into(), Fallback));
+    assert!(
+        problems(&loaded)
+            .iter()
+            .any(|issue| issue.contains("path declarations"))
+    );
+
+    let mut registry = manifest();
+    registry[0].id = "P2-9";
+    loaded.reports[0].proof = "P2-9".into();
+    let canonical = vec![
+        ("default-level".into(), Primary),
+        ("debug-level".into(), Fallback),
+    ];
+    loaded.reports[0].paths = canonical.clone();
+    assert!(completeness(&registry, &loaded, &Fixtures::none()).is_empty());
+    for invalid in [
+        vec![canonical[0].clone(), canonical[0].clone()],
+        vec![
+            ("default-level".into(), Fallback),
+            ("debug-level".into(), Primary),
+        ],
+        vec![canonical[0].clone()],
+    ] {
+        loaded.reports[0].paths = invalid;
+        assert!(
+            completeness(&registry, &loaded, &Fixtures::none())
+                .iter()
+                .any(|issue| issue.contains("path declarations"))
+        );
+    }
+}
