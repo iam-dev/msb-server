@@ -109,19 +109,69 @@ fn split_echo_is_blocked_at_each_transport_byte_offset() {
     }
 }
 
+fn delta_event(content: &str) -> String {
+    let payload = json!({"choices":[{"index":0,"delta":{"content":content}}]});
+    format!("data: {payload}\n\n")
+}
+
 #[test]
 fn provider_echo_split_between_sse_events_is_blocked() {
-    let mut frames = Frames::new("synthetic-provider-key");
+    for offset in 1..TEST_PROVIDER_KEY.len() {
+        let mut frames = Frames::new(TEST_PROVIDER_KEY);
+        frames
+            .push(delta_event(&TEST_PROVIDER_KEY[..offset]).as_bytes())
+            .unwrap();
+        assert!(frames.next().unwrap().is_none());
+        frames
+            .push(b": keepalive\n\ndata: {\"choices\":[]}\n\n")
+            .unwrap();
+        assert!(frames.next().unwrap().is_none());
+        frames
+            .push(delta_event(&TEST_PROVIDER_KEY[offset..]).as_bytes())
+            .unwrap();
+        assert_eq!(frames.next().unwrap_err(), UpstreamProblem::Echo);
+    }
+}
+
+#[test]
+fn mismatched_prefix_releases_queued_events_in_order_without_another_read() {
+    let mut frames = Frames::new("synthetic-key");
+    let prefix = delta_event("some synthetic-");
+    let usage = "data: {\"usage\":{\"total_tokens\":7}}\n\n";
+    let rest = delta_event("data");
     frames
-        .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"synthetic-\"}}]}\n\n")
+        .push(format!("{prefix}{usage}{rest}").as_bytes())
         .unwrap();
-    assert!(frames.next().unwrap().is_some());
-    frames
-        .push(
-            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"provider-key\"}}]}\r\n\r\n",
-        )
-        .unwrap();
-    assert_eq!(frames.next().unwrap_err(), UpstreamProblem::Echo);
+    assert_eq!(frames.next().unwrap().unwrap().bytes, prefix.as_bytes());
+    assert_eq!(frames.take_meter().unwrap().total, 7);
+    assert_eq!(frames.next().unwrap().unwrap().bytes, usage.as_bytes());
+    assert_eq!(frames.next().unwrap().unwrap().bytes, rest.as_bytes());
+    assert!(frames.next().unwrap().is_none());
+}
+
+#[test]
+fn completed_stream_can_end_in_a_coincidental_prefix() {
+    let mut frames = Frames::new(TEST_PROVIDER_KEY);
+    let partial = delta_event("answers");
+    frames.push(partial.as_bytes()).unwrap();
+    assert!(frames.next().unwrap().is_none());
+    frames.push(b"data: [DONE]\n\n").unwrap();
+    assert_eq!(frames.next().unwrap().unwrap().bytes, partial.as_bytes());
+    assert!(frames.next().unwrap().unwrap().done);
+}
+
+#[test]
+fn unresolved_echo_cannot_buffer_unbounded_keepalives() {
+    let mut frames = Frames::new(TEST_PROVIDER_KEY);
+    frames.push(delta_event("synthetic-").as_bytes()).unwrap();
+    assert!(frames.next().unwrap().is_none());
+    let comment = format!(": {}\n\n", "x".repeat(1024 * 1024));
+    frames.push(comment.as_bytes()).unwrap();
+    assert!(frames.next().unwrap().is_none());
+    assert_eq!(
+        frames.push(comment.as_bytes()),
+        Err(UpstreamProblem::Invalid)
+    );
 }
 
 #[test]
@@ -194,8 +244,20 @@ impl LoopbackGateway {
                     let first_message = &body["messages"][0]["content"];
                     let guest = first_message == "A short example.";
                     let pause = !streaming && first_message == "Reply with one word.";
+                    let interrupted = body["model"] == "provider/interrupted";
+                    let echo = body["model"] == "provider/split-echo";
                     let failing = body["model"] == "provider/failing-model";
                     sent.send((headers, body)).unwrap();
+                    if interrupted && streaming {
+                        let usage = json!({"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}});
+                        let events = format!("{}data: {usage}\n\n", delta_event("answers"));
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], events).into_response();
+                    }
+                    if echo && streaming {
+                        let (prefix, suffix) = TEST_PROVIDER_KEY.split_at(TEST_PROVIDER_KEY.len()-1);
+                        let events = format!("{FIRST_STREAM_EVENT}{}{}data: [DONE]\n\n", delta_event(prefix), delta_event(suffix));
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], events).into_response();
+                    }
                     if failing {
                         return StatusCode::BAD_GATEWAY.into_response();
                     }
@@ -392,6 +454,63 @@ async fn gateway_only_forwards_the_owning_token_and_resolves_the_model_alias() {
     assert_eq!(outbound["model"], "provider/concrete-model");
     assert_eq!(outbound["max_tokens"], 5);
     assert_eq!(gateway.usage(), 13);
+}
+
+async fn streaming_fixture(upstream: &str) -> LoopbackGateway {
+    let gateway = LoopbackGateway::new().await;
+    gateway
+        .control
+        .app
+        .store
+        .write(|tx| {
+            append(
+                tx,
+                "models",
+                &json!({
+                    "id":"model","version":2,"name":"Workspace model",
+                    "provider_id":"provider","upstream":upstream
+                }),
+                None,
+                false,
+            )
+        })
+        .unwrap();
+    gateway
+}
+
+#[tokio::test]
+async fn interrupted_stream_accounts_for_usage_behind_an_unresolved_prefix() {
+    let gateway = streaming_fixture("provider/interrupted").await;
+    let session = gateway.launch("interrupted").await;
+    let response = gateway
+        .chat(session.port, &session.token, "model", true)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.bytes().await.unwrap().is_empty());
+    assert_eq!(gateway.usage(), 6);
+}
+
+#[tokio::test]
+async fn guest_receives_only_safe_bytes_before_a_split_provider_echo() {
+    let gateway = streaming_fixture("provider/split-echo").await;
+    let session = gateway.launch("split-echo").await;
+    let response = gateway
+        .chat(session.port, &session.token, "model", true)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let received = response.bytes().await.unwrap();
+    assert_eq!(received.as_ref(), FIRST_STREAM_EVENT.as_bytes());
+    let outcome = gateway
+        .control
+        .app
+        .store
+        .read(|db| {
+            db.query_row("SELECT outcome FROM gateway_calls", [], |row| {
+                row.get::<_, String>(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(outcome, "echo");
 }
 
 #[tokio::test]

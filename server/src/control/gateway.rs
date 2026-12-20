@@ -526,7 +526,11 @@ fn stream_response(
     let stream = async_stream::stream! {
         let mut frames = endpoint.frames();
         loop {
-            let frame = match frames.next() {
+            let next = frames.next();
+            if !charge.meter(frames.take_meter()) {
+                break;
+            }
+            let frame = match next {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     match while_live(&c, &session, &charge.scope, response.chunk()).await {
@@ -553,9 +557,6 @@ fn stream_response(
                     break;
                 }
             };
-            if !charge.meter(frame.meter) {
-                break;
-            }
             if !still_live(&c, &session, &charge.scope) {
                 charge.revoked();
                 break;
@@ -685,14 +686,10 @@ async fn conformance(
             let mut response = endpoint.send(client, &body).await?;
             let meter = if streaming {
                 let mut frames = endpoint.frames();
-                let mut seen: Option<Meter> = None;
                 'response: loop {
                     while let Some(frame) = frames.next()? {
-                        if let Some(meter) = frame.meter {
-                            seen = Some(seen.map_or(meter, |old| old.merge(meter)));
-                        }
                         if frame.done {
-                            break 'response seen;
+                            break 'response frames.take_meter();
                         }
                     }
                     match response

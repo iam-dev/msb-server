@@ -1,6 +1,6 @@
 use super::*;
 use axum::http::HeaderMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 pub(super) const DEFAULT_OUTPUT: u64 = 4096;
@@ -213,7 +213,6 @@ pub(super) fn apply_bound(body: &mut Value, output: u64) {
 
 pub(super) struct Frame {
     pub(super) bytes: Vec<u8>,
-    pub(super) meter: Option<Meter>,
     pub(super) done: bool,
 }
 impl std::fmt::Debug for Frame {
@@ -224,11 +223,26 @@ impl std::fmt::Debug for Frame {
     }
 }
 
+struct Prefix {
+    len: usize,
+    first_frame: u64,
+}
+
+#[derive(Default)]
+struct StreamScan {
+    frame: u64,
+    prefixes: HashMap<String, Prefix>,
+}
+
 pub(super) struct Frames {
     pending: Vec<u8>,
     scan: usize,
     key: Vec<u8>,
-    tails: HashMap<String, Vec<u8>>,
+    stream: StreamScan,
+    held: VecDeque<Frame>,
+    held_bytes: usize,
+    meter: Option<Meter>,
+    ready: usize,
 }
 
 impl Frames {
@@ -237,19 +251,61 @@ impl Frames {
             pending: vec![],
             scan: 0,
             key: key.as_bytes().into(),
-            tails: HashMap::new(),
+            stream: StreamScan::default(),
+            held: VecDeque::new(),
+            held_bytes: 0,
+            meter: None,
+            ready: 0,
         }
     }
 
     pub(super) fn push(&mut self, data: &[u8]) -> UpstreamResult<()> {
-        if self.pending.len() + data.len() > MAX_REPLY {
+        if self.held_bytes + self.pending.len() + data.len() > MAX_REPLY {
             return Err(UpstreamProblem::Invalid);
         }
         self.pending.extend_from_slice(data);
         Ok(())
     }
 
+    // Billing follows parsed usage, even when the stream ends with held bytes.
+    pub(super) fn take_meter(&mut self) -> Option<Meter> {
+        self.meter.take()
+    }
+
     pub(super) fn next(&mut self) -> UpstreamResult<Option<Frame>> {
+        // A decoded string may continue after unrelated events or keepalives.
+        // Release only frames before the oldest possible match. A valid [DONE]
+        // ends all continuations. EOF or an error drops unresolved frames.
+        while self.ready == 0 {
+            let Some(frame) = self.parse()? else {
+                return Ok(None);
+            };
+            if self.held.len() >= 8192 {
+                return Err(UpstreamProblem::Invalid);
+            }
+            if frame.done {
+                self.stream.prefixes.clear();
+            }
+            self.held_bytes += frame.bytes.len();
+            self.held.push_back(frame);
+            self.stream.frame += 1;
+            let first_held = self.stream.frame - self.held.len() as u64;
+            let safe_until = self
+                .stream
+                .prefixes
+                .values()
+                .map(|p| p.first_frame)
+                .min()
+                .unwrap_or(self.stream.frame);
+            self.ready = (safe_until - first_held) as usize;
+        }
+        let frame = self.held.pop_front().expect("ready frame");
+        self.held_bytes -= frame.bytes.len();
+        self.ready -= 1;
+        Ok(Some(frame))
+    }
+
+    fn parse(&mut self) -> UpstreamResult<Option<Frame>> {
         let Some(end) = (self.scan..self.pending.len()).find_map(|i| {
             let remaining = &self.pending[i..];
             if remaining.starts_with(b"\n\n") || remaining.starts_with(b"\r\n\n") {
@@ -278,13 +334,16 @@ impl Frames {
             None
         } else {
             let value: Value = serde_json::from_str(&data).map_err(|_| UpstreamProblem::Invalid)?;
-            check_json(&value, &self.key, "", &mut Some(&mut self.tails))?;
+            check_json(&value, &self.key, "", &mut Some(&mut self.stream))?;
             if !value.is_object() || value.get("error").is_some() {
                 return Err(UpstreamProblem::Invalid);
             }
             Meter::read(&value)
         };
-        Ok(Some(Frame { bytes, meter, done }))
+        if let Some(meter) = meter {
+            self.meter = Some(self.meter.map_or(meter, |previous| previous.merge(meter)));
+        }
+        Ok(Some(Frame { bytes, done }))
     }
 }
 
@@ -299,43 +358,54 @@ fn check_json(
     value: &Value,
     key: &[u8],
     path: &str,
-    tails: &mut Option<&mut HashMap<String, Vec<u8>>>,
+    stream: &mut Option<&mut StreamScan>,
 ) -> UpstreamResult<()> {
     match value {
         Value::String(s) => {
             let bytes = s.as_bytes();
             guard(bytes, key)?;
-            if let Some(tails) = tails.as_mut() {
-                let previous = tails.remove(path).unwrap_or_default();
-                let mut joined = None;
-                if !previous.is_empty() && bytes.len() < key.len() {
-                    let combined = [previous.as_slice(), bytes].concat();
-                    guard(&combined, key)?;
-                    joined = Some(combined);
-                } else if !previous.is_empty() {
-                    let end = bytes.len().min(key.len().saturating_sub(1));
-                    guard(&[previous.as_slice(), &bytes[..end]].concat(), key)?;
+            if let Some(stream) = stream.as_mut() {
+                let previous = stream.prefixes.remove(path);
+                let mut joined = Vec::new();
+                if let Some(prefix) = &previous {
+                    joined.extend_from_slice(&key[..prefix.len]);
+                    joined.extend_from_slice(&bytes[..bytes.len().min(key.len() - 1)]);
+                    guard(&joined, key)?;
                 }
-                let candidate = joined.as_deref().unwrap_or(bytes);
+                let candidate = if previous.is_some() && bytes.len() < key.len() {
+                    joined.as_slice()
+                } else {
+                    bytes
+                };
                 let limit = candidate.len().min(key.len().saturating_sub(1));
-                if let Some(size) = (1..=limit).rev().find(|&n| candidate.ends_with(&key[..n])) {
-                    if tails.len() >= 256 {
+                if let Some(len) = (1..=limit).rev().find(|&n| candidate.ends_with(&key[..n])) {
+                    if stream.prefixes.len() >= 256 {
                         return Err(UpstreamProblem::Invalid);
                     }
-                    tails.insert(path.to_owned(), key[..size].to_vec());
+                    let first_frame = if len > bytes.len() {
+                        previous
+                            .expect("prefix includes previous bytes")
+                            .first_frame
+                    } else {
+                        stream.frame
+                    };
+                    stream
+                        .prefixes
+                        .insert(path.to_owned(), Prefix { len, first_frame });
                 }
             }
         }
         Value::Object(object) => {
             for (name, child) in object {
                 guard(name.as_bytes(), key)?;
-                check_json(child, key, &format!("{path}.{}", name), tails)?;
+                // Prevent punctuation in a field name from aliasing a nested path.
+                check_json(child, key, &format!("{path}.{}:{name}", name.len()), stream)?;
             }
         }
         Value::Array(values) => {
             for (index, child) in values.iter().enumerate() {
                 let index = child["index"].as_u64().unwrap_or(index as u64);
-                check_json(child, key, &format!("{path}[{index}]"), tails)?;
+                check_json(child, key, &format!("{path}[{index}]"), stream)?;
             }
         }
         _ => {}
