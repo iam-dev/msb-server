@@ -33,12 +33,16 @@ export function Sandboxes() {
   const models = useResource<Model[]>('/models', { enabled: isCreate })
   const create = useMutation({
     mutationFn: (value: NewSandbox) => api.request<Sandbox>('/sandboxes', { method: 'POST', json: value }),
-    onSuccess: (sandbox) => {
+    onSettled: () => {
       void cache.invalidateQueries({ queryKey: ['/sandboxes'] })
       void cache.invalidateQueries({ queryKey: ['/overview'] })
-      navigate(sandbox?.id ? '/sandboxes/' + identifier(sandbox.id) : '/sandboxes')
     },
   })
+  function closeCreate() {
+    if (create.isPending) void rows.refetch()
+    create.reset()
+    navigate('/sandboxes')
+  }
   const launchableTemplates = granted(templates.data ?? [], user).filter((template) =>
     availability.demo || (!template.models?.length && !template.secret_ids?.length),
   )
@@ -73,12 +77,22 @@ export function Sandboxes() {
       <ErrorMessage error={rows.error} retry={() => void rows.refetch()} />
       {rows.isPending ? <Loading /> : rows.data && <SandboxTable data={filtered} showOwner={mode === 'server' && user.admin} />}
     </Panel>
-    <Modal open={isCreate} onOpenChange={(open) => { if (!open) navigate('/sandboxes') }}
+    <Modal open={isCreate} onOpenChange={(open) => { if (!open) closeCreate() }}
       title="Create sandbox" description="Start an isolated workspace from a granted template.">
       <ErrorMessage error={create.error || templates.error || models.error} />
+      {create.isPending && <div className="callout inline-callout">
+        <span role="status">To cancel this launch, open the sandbox from inventory while it is starting.</span>
+        <Button size="sm" variant="secondary" onClick={closeCreate}>View sandbox inventory</Button>
+      </div>}
       {templates.isPending ? <Loading /> : <SandboxForm
         local={mode === 'local'} templates={launchableTemplates} models={granted(models.data ?? [], user)}
-        busy={create.isPending} onSubmit={(value) => create.mutate(value)}
+        busy={create.isPending} onSubmit={(value) => create.mutate(value, {
+          onSuccess: (sandbox) => {
+            if (location.pathname.replace(/\/$/, '') === '/sandboxes' && location.search.includes('?create=1')) {
+              navigate(sandbox?.id ? '/sandboxes/' + identifier(sandbox.id) : '/sandboxes')
+            }
+          },
+        })}
       />}
     </Modal>
   </div>
@@ -102,18 +116,28 @@ export function SandboxDetail({ id }: { id: string }) {
   const result = useResource<Sandbox>(endpoint, { interval: 5000 })
   const overview = useResource<Overview>('/overview', { interval: 8000 })
   const { inventoryReady, demo } = sandboxAvailability(mode, overview.error ? undefined : overview.data)
+  const refresh = () => Promise.all([
+    cache.invalidateQueries({ queryKey: [endpoint] }),
+    cache.invalidateQueries({ queryKey: ['/sandboxes'] }),
+    cache.invalidateQueries({ queryKey: ['/overview'] }),
+  ])
   const change = useMutation({
     mutationFn: (action: 'start' | 'stop' | 'delete') => action === 'delete'
       ? api.request(endpoint, { method: 'DELETE' })
       : api.request(endpoint + '/' + action, { method: 'POST' }),
     onSuccess: (_, action) => {
-      void Promise.all([
-        cache.invalidateQueries({ queryKey: [endpoint] }),
-        cache.invalidateQueries({ queryKey: ['/sandboxes'] }),
-        cache.invalidateQueries({ queryKey: ['/overview'] }),
-      ])
+      void refresh()
       if (action === 'delete') navigate('/sandboxes')
     },
+  })
+  const cancel = useMutation({
+    mutationFn: (launchId: string) => api.request<{ cancel_requested: true }>(endpoint + '/cancel', {
+      method: 'POST', json: { launch_id: launchId },
+    }),
+    onSuccess: () => {
+      if (change.variables === 'start') change.reset()
+    },
+    onSettled: refresh,
   })
   const sandbox = result.data && visibleSandboxes([result.data], user)[0]
   if (!sandbox) return <div className="page-stack">
@@ -123,6 +147,9 @@ export function SandboxDetail({ id }: { id: string }) {
   </div>
 
   const running = sandbox.state === 'running'
+  const launchId = sandbox.state === 'starting' && !sandbox.external && (user.admin || sandbox.owner === user.id)
+    ? sandbox.launch_id : undefined
+  const cancellationRequested = launchId && cancel.isSuccess && launchId === cancel.variables
   const stopped = sandbox.state === 'stopped' || sandbox.state === 'error'
   const quarantined = sandbox.state === 'quarantined' || sandbox.quarantined === true
   const startable = inventoryReady && !quarantined && stopped && (demo || (mode === 'local' && sandbox.external))
@@ -139,7 +166,10 @@ export function SandboxDetail({ id }: { id: string }) {
     <div><Button asChild size="sm" variant="ghost"><Link href="/sandboxes"><ArrowLeft size={16} /> Sandboxes</Link></Button></div>
     <PageHeading title={sandbox.name} description={[sandbox.template, sandbox.image].filter(Boolean).join(' · ') || 'Sandbox details'}
       actions={<>
-        {startable && <Button disabled={change.isPending} onClick={() => change.mutate('start')}><Play size={16} /> Start sandbox</Button>}
+        {startable && <Button disabled={change.isPending || cancel.isPending} onClick={() => change.mutate('start')}><Play size={16} /> Start sandbox</Button>}
+        {launchId && !cancellationRequested && <Button key={launchId} variant="secondary" disabled={cancel.isPending} onClick={() => cancel.mutate(launchId)}>
+          <Square size={15} /> {cancel.isPending ? 'Cancelling…' : 'Cancel launch'}
+        </Button>}
         {running && <Button variant="secondary" disabled={change.isPending} onClick={() => change.mutate('stop')}><Square size={15} /> Stop sandbox</Button>}
         {removable && <Button variant="secondary" disabled={change.isPending} onClick={() => { change.reset(); setDeleting(true) }}><Trash2 size={15} /> Delete sandbox</Button>}
       </>} />
@@ -148,6 +178,10 @@ export function SandboxDetail({ id }: { id: string }) {
       {sandbox.external && <Badge>External</Badge>}
     </div>
     {!deleting && <ErrorMessage error={change.error || result.error || overview.error} />}
+    <ErrorMessage error={cancel.error} />
+    {(cancellationRequested || (sandbox.state === 'stopping' && !sandbox.external)) && <p className="callout" role="status">
+      Sandbox cleanup is in progress.
+    </p>}
     {overview.data?.inventory_trusted === false && <RuntimeNotice data={overview.data} local={mode === 'local'} />}
     {inventoryReady && !demo && stopped && !startable && <p className="callout warning-callout">
       Managed restarts require live proof approval.

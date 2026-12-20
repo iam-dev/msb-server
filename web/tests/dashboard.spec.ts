@@ -115,6 +115,168 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
   await expect.poll(() => resize ? JSON.parse(String(resize)).cols : 0).toBeGreaterThan(0)
 })
 
+const launchId = '20dfd678-52ee-4fe9-81c7-948cd0e89d15'
+const startingSandbox = { ...ownSandbox, state: 'starting', launch_id: launchId }
+
+test('an owner can cancel a launch while Start is pending', async ({ context, page }) => {
+  await isolateApi(context)
+  let state = 'stopped'
+  let releaseStart!: () => void
+  const heldStart = new Promise<void>((resolve) => { releaseStart = resolve })
+  await page.route('**/api/v1/sandboxes/workspace', (route) => route.fulfill({ json: {
+    ...ownSandbox, state, launch_id: state === 'starting' ? launchId : undefined,
+  } }))
+  await page.route('**/api/v1/sandboxes/workspace/start', async (route) => {
+    state = 'starting'
+    await heldStart
+    state = 'stopped'
+    await route.fulfill({ status: 409, json: { error: 'Launch cancelled' } })
+  })
+  await page.route('**/api/v1/sandboxes/workspace/cancel', (route) => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toEqual({ launch_id: launchId })
+    state = 'stopping'
+    return route.fulfill({ json: { cancel_requested: true } })
+  })
+
+  await page.clock.install()
+  await page.goto('/sandboxes/workspace')
+  await page.getByLabel('Username').fill('alice')
+  await page.getByLabel('Password').fill('test-password')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  try {
+    await page.getByRole('button', { name: 'Start sandbox' }).click()
+    await expect.poll(() => state).toBe('starting')
+    await page.clock.fastForward(5100)
+    await expect(page.getByText('starting', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel launch' }).click()
+    await expect(page.getByText('stopping', { exact: true })).toBeVisible()
+    await expect(page.getByRole('status')).toContainText(/cleanup.*in progress/i)
+    await expect(page.getByRole('button', { name: 'Cancel launch' })).toHaveCount(0)
+    const startResponse = page.waitForResponse('**/api/v1/sandboxes/workspace/start')
+    releaseStart()
+    await startResponse
+  } finally {
+    releaseStart()
+  }
+  await page.clock.fastForward(5100)
+  await expect(page.getByText('stopped', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: /cleanup/i })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Start sandbox' })).toBeEnabled()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('a stale cancel reports the conflict and leaves the replacement launch alone', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let current = startingSandbox
+  const mutations: Request[] = []
+  await page.route('**/api/v1/sandboxes**', (route) => {
+    const request = route.request()
+    const { pathname } = new URL(request.url())
+    if (request.method() !== 'GET') {
+      mutations.push(request)
+      current = { ...current, launch_id: 'faee0655-25a4-4af4-89cb-c382d9706cd4', image: 'registry.example/dev:2' }
+      return route.fulfill({ status: 409, json: { error: 'Launch attempt has changed' } })
+    }
+    if (pathname === '/api/v1/sandboxes/workspace') return route.fulfill({ json: current })
+    if (pathname === '/api/v1/sandboxes') return route.fulfill({ json: [current] })
+    return route.fallback()
+  })
+
+  await page.clock.setFixedTime(new Date())
+  await Promise.all([page.waitForResponse('**/api/v1/overview'), page.goto('/sandboxes')])
+  const row = page.getByRole('row', { name: /my-workspace starting/ })
+  await expect(row).toContainText('registry.example/dev:1')
+  await row.getByRole('link', { name: 'my-workspace' }).click()
+  await expect(page.getByText('starting', { exact: true })).toBeVisible()
+  const cancel = page.getByRole('button', { name: 'Cancel launch' })
+  const viewedCancel = await cancel.elementHandle()
+  const [detail] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.url().endsWith('/api/v1/sandboxes/workspace') && response.request().method() === 'GET'),
+    page.waitForResponse('**/api/v1/overview'),
+    cancel.click(),
+  ])
+  expect((await detail.json()).launch_id).toBe('faee0655-25a4-4af4-89cb-c382d9706cd4')
+  await expect(page.getByRole('alert')).toHaveText('Launch attempt has changed')
+  await expect(cancel).toBeEnabled()
+  expect(await viewedCancel.evaluate((button) => button.isConnected)).toBe(false)
+  await page.getByRole('main').getByRole('link', { name: 'Sandboxes', exact: true }).click()
+  await expect(row).toContainText('registry.example/dev:2')
+  expect(mutations.map((request) => [request.method(), new URL(request.url()).pathname, request.postDataJSON()])).toEqual([
+    ['POST', '/api/v1/sandboxes/workspace/cancel', { launch_id: launchId }],
+  ])
+})
+
+test('cancel is only offered on a visible managed starting sandbox with an attempt ID', async ({ context, page }) => {
+  await isolateApi(context)
+  const variants = {
+    workspace: startingSandbox,
+    external: { ...startingSandbox, id: 'external', external: true },
+    legacy: { ...startingSandbox, id: 'legacy', launch_id: undefined },
+    running: { ...startingSandbox, id: 'running', state: 'running' },
+    'other-owner': { ...startingSandbox, id: 'other-owner', owner: 'bob' },
+    private: { ...startingSandbox, id: 'private', owner: 'bob', username: 'bob' },
+  }
+  for (const sandbox of Object.values(variants)) {
+    await page.route(`**/api/v1/sandboxes/${sandbox.id}`, (route) => route.fulfill({ json: sandbox }))
+  }
+
+  await page.goto('/sandboxes/workspace')
+  await page.getByLabel('Username').fill('alice')
+  await page.getByLabel('Password').fill('test-password')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const cancel = page.getByRole('button', { name: 'Cancel launch' })
+  await expect(cancel).toBeVisible()
+  for (const id of ['external', 'legacy', 'running', 'other-owner']) {
+    await page.goto('/sandboxes/' + id)
+    await expect(page.getByRole('heading', { name: 'my-workspace' })).toBeVisible()
+    await expect(cancel).toHaveCount(0)
+  }
+  await page.goto('/sandboxes/private')
+  await expect(page.getByText('Sandbox unavailable')).toBeVisible()
+  await expect(cancel).toHaveCount(0)
+})
+
+test('a pending create can be inspected for cancellation and settling it preserves navigation', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let created: typeof startingSandbox | undefined
+  let releaseCreate!: () => void
+  const heldCreate = new Promise<void>((resolve) => { releaseCreate = resolve })
+  await page.route('**/api/v1/templates', (route) => route.fulfill({ json: [{
+    id: 'template', name: 'Development', version: 1, image: ownSandbox.image, cpu: 2, memory_mb: 1024,
+    policy_id: 'policy', secret_ids: [], models: [], users: [], groups: [], public: true, env: {},
+  }] }))
+  await page.route('**/api/v1/sandboxes/launching', (route) => route.fulfill({ json: created }))
+  await page.route('**/api/v1/sandboxes', async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: created ? [created] : [] })
+    created = { ...startingSandbox, id: 'launching', name: 'new-workspace' }
+    await heldCreate
+    created = { ...created, state: 'running' }
+    return route.fulfill({ json: created })
+  })
+
+  await page.goto('/sandboxes')
+  await page.getByRole('button', { name: 'New sandbox' }).click()
+  const form = page.getByRole('dialog', { name: 'Create sandbox' })
+  await form.getByLabel('Sandbox name').fill('new-workspace')
+  await form.getByLabel('Template', { exact: true }).selectOption('template')
+  await form.getByRole('button', { name: 'Create sandbox' }).click()
+  try {
+    await expect(form.getByRole('status')).toContainText(/cancel/i)
+    await expect.poll(() => created?.state).toBe('starting')
+    await form.getByRole('button', { name: 'View sandbox inventory' }).click()
+    await page.getByRole('link', { name: 'new-workspace' }).click()
+    await expect(page.getByRole('button', { name: 'Cancel launch' })).toBeVisible()
+    await page.getByRole('main').getByRole('link', { name: 'Sandboxes', exact: true }).click()
+    await expect(page.getByRole('row', { name: /new-workspace starting/ })).toBeVisible()
+  } finally {
+    releaseCreate()
+  }
+  await expect(page.getByRole('row', { name: /new-workspace running/ })).toBeVisible()
+  await expect(page).toHaveURL(/\/sandboxes$/)
+})
+
 test('sandbox logs show only the selected sandbox’s server refusals', async ({ context, page }) => {
   await isolateApi(context, administrator)
   const secondSandbox = { ...ownSandbox, id: 'second', name: 'second-workspace' }

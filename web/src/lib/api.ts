@@ -53,6 +53,7 @@ export type Model = Versioned & {
 }
 export type Sandbox = {
   id: string; name: string; owner: string; username: string; state: SandboxState
+  launch_id?: string | null
   template: string; template_id: string; image: string; model?: string | null
   policy_version?: number; cpu?: number | null; memory_mb?: number | null; outdated: boolean
   external: boolean; quarantined?: boolean; confirmed_stopped?: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
