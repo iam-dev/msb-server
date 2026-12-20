@@ -129,6 +129,9 @@ export function SandboxDetail({ id }: { id: string }) {
   const cpu = sandbox.cpu == null ? undefined : number.format(sandbox.cpu) + ' vCPU'
   const ram = sandbox.memory_mb == null ? undefined : memory(sandbox.memory_mb)
   const access = sandbox.last_admin_access
+  const secretVersions = user.admin && sandbox.secret_versions
+    ? Object.entries(sandbox.secret_versions).map(([id, version]) => id + ' · v' + version).join(', ') || 'None'
+    : undefined
 
   return <div className="page-stack">
     <div><Button asChild size="sm" variant="ghost"><Link href="/sandboxes"><ArrowLeft size={16} /> Sandboxes</Link></Button></div>
@@ -158,13 +161,20 @@ export function SandboxDetail({ id }: { id: string }) {
       <Detail term="Sandbox ID" value={sandbox.id} />
       {mode === 'server' && <Detail term="Owner" value={sandbox.username || sandbox.owner} />}
       <Detail term="Template" value={sandbox.template} />
+      <Detail term="Template ID" value={sandbox.template_id} />
       <Detail term="Template version" value={sandbox.template_version} />
+      <Detail term="Policy ID" value={sandbox.policy_id} />
       <Detail term="Policy version" value={sandbox.policy_version} />
       <Detail term="Image" value={sandbox.image} />
       <Detail term="Image digest" value={sandbox.image_digest} />
       <Detail term="Session generation" value={sandbox.session_generation ?? sandbox.generation} />
       <Detail term="Runtime version" value={sandbox.runtime_version ?? sandbox.microsandbox_version} />
       <Detail term="Admission decision" value={sandbox.admission_decision} />
+      {sandbox.started_at != null && <Detail term="Admission time" value={dateTime(sandbox.started_at)} />}
+      {sandbox.launch_network_generation != null && <Detail term="Network generation at launch" value={sandbox.launch_network_generation} />}
+      {secretVersions && <Detail term="Secret versions" value={secretVersions} />}
+      {sandbox.idle_seconds != null && <Detail term="Idle timeout" value={sandbox.idle_seconds ? number.format(sandbox.idle_seconds) + ' s' : 'Off'} />}
+      {sandbox.lifetime_seconds != null && <Detail term="Maximum lifetime" value={sandbox.lifetime_seconds ? number.format(sandbox.lifetime_seconds) + ' s' : 'Off'} />}
       <Detail term="CPU" value={cpu} />
       <Detail term="Memory" value={ram} />
       <Detail term="Disk reservation" value={typeof sandbox.disk_mb === 'number' ? memory(sandbox.disk_mb) : undefined} />

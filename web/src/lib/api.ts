@@ -3,7 +3,13 @@ export type User = { id: string; username: string; admin: boolean; active?: bool
 export type Session = User & { csrf: string; groups: string[] }
 export type Login = { user: User; csrf: string }
 export type Group = { id: string; name: string; members?: string[] }
-export type Token = { id: string; name: string; token?: string; expires_at?: string | number; revoked_at?: number | null }
+export type Quota = Partial<Record<'count' | 'cpu' | 'memory_mb' | 'disk_mb', number>>
+export type TeamQuotas = Record<'users' | 'groups', Record<string, Quota>>
+export type Token = {
+  id: string; user_id: string; name: string; created_at: number; expires_at: number
+  last_used_at: number | null; revoked_at: number | null
+}
+export type IssuedToken = Token & { token: string }
 export type AuditEvent = {
   id?: string | number; time?: string | number; username?: string; actor?: string
   action?: string; target?: string; outcome?: string; detail?: string; [key: string]: unknown
@@ -51,6 +57,8 @@ export type Sandbox = {
   policy_version?: number; cpu?: number | null; memory_mb?: number | null; outdated: boolean
   external: boolean; quarantined?: boolean; confirmed_stopped?: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
   provider_block_count?: number
+  policy_id?: string; started_at?: number; secret_versions?: Record<string, number>
+  launch_network_generation?: number; idle_seconds?: number; lifetime_seconds?: number
   last_admin_access?: { by: string; time: string | number; action: string }
   [key: string]: unknown
 }

@@ -185,6 +185,11 @@ test('switching origins cancels a late overview and closes the old terminal', as
 
 test('local session consumes its launch token and can start and attach to a sandbox', async ({ context, page }) => {
   await isolateApi(context, { ...administrator, username: 'local' }, 'local')
+  const teamRequests: string[] = []
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url())
+    if (/^\/api\/v1\/(quotas|tokens)(\/|$)/.test(pathname)) teamRequests.push(pathname)
+  })
   let resize: string | Buffer | undefined
   await page.routeWebSocket('**/api/v1/sandboxes/workspace/terminal', (socket) => {
     socket.onMessage((data) => { resize = data })
@@ -196,6 +201,13 @@ test('local session consumes its launch token and can start and attach to a sand
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
   await expect(page).toHaveURL('http://127.0.0.1:4173/')
   await expect(page.getByRole('link', { name: 'Users', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Personal API tokens' })).toHaveCount(0)
+  await page.goto('/users')
+  await expect(page.getByText('Page unavailable')).toBeVisible()
+  await page.getByRole('link', { name: 'Settings', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Capacity limits' })).toBeVisible()
+  await expect(page.getByLabel('Active sandboxes per user')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'API tokens' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Sandboxes', exact: true }).click()
   await page.getByRole('link', { name: 'my-workspace' }).click()
   await page.getByRole('button', { name: 'Start sandbox' }).click()
@@ -203,6 +215,7 @@ test('local session consumes its launch token and can start and attach to a sand
   await page.getByRole('button', { name: 'Terminal', exact: true }).click()
   await expect(page.getByText('Connected', { exact: true })).toBeVisible()
   await expect.poll(() => resize ? JSON.parse(String(resize)).cols : 0).toBeGreaterThan(0)
+  expect(teamRequests).toEqual([])
 })
 
 for (const mode of ['server', 'local'] as const) {
@@ -234,6 +247,160 @@ for (const mode of ['server', 'local'] as const) {
     }
   })
 }
+
+test('administrators edit sparse group and user capacity and clear overrides', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  const account = { ...alice, id: 'alice-id' }
+  const group = { id: 'dev-id', name: 'Developers', members: [account.id] }
+  const quotas: Record<'users' | 'groups', Record<string, Record<string, number>>> = {
+    users: { [account.id]: { cpu: 3 } }, groups: { [group.id]: { count: 5 } },
+  }
+  let holdQuotaRead: Promise<void> | undefined
+  const updates: { endpoint: string; limits: Record<string, number> }[] = []
+  await context.route('**/api/v1/**', async (route) => {
+    const request = route.request()
+    const endpoint = new URL(request.url()).pathname.replace('/api/v1', '')
+    if (endpoint === '/users') return route.fulfill({ json: [account] })
+    if (endpoint === '/groups') return route.fulfill({ json: [group] })
+    if (endpoint === '/quotas' && request.method() === 'GET') {
+      await holdQuotaRead
+      return route.fulfill({ json: quotas })
+    }
+    const subject = endpoint.match(/^\/quotas\/(users|groups)\/([^/]+)$/)
+    if (subject && request.method() === 'PUT') {
+      expect(request.headers()['x-csrf-token']).toBe('session-local-to-origin')
+      const family = subject[1] as keyof typeof quotas
+      const limits = request.postDataJSON()
+      updates.push({ endpoint, limits })
+      if (Object.keys(limits).length) quotas[family][subject[2]] = limits
+      else delete quotas[family][subject[2]]
+      return route.fulfill({ json: limits })
+    }
+    return route.fallback()
+  })
+
+  await page.goto('/users')
+  const groupAction = page.getByRole('button', { name: 'Edit capacity for Developers' })
+  await expect(groupAction).toBeVisible()
+  await groupAction.click()
+  const dialog = page.getByRole('dialog', { name: 'Edit capacity' })
+  await expect(dialog.getByLabel('Active sandboxes')).toHaveValue('5')
+  await expect(dialog.getByLabel('CPU cores')).toHaveValue('')
+  await expect(dialog).toContainText('largest allowance')
+  await dialog.getByLabel('Memory (MB)').fill('4096')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await expect(dialog).toHaveCount(0)
+
+  const userAction = page.getByRole('button', { name: 'Edit capacity for alice' })
+  await userAction.click()
+  await expect(dialog.getByLabel('CPU cores')).toHaveValue('3')
+  await expect(dialog.getByLabel('Active sandboxes')).toHaveValue('')
+  await expect(dialog).toContainText('Leave a field blank')
+  await dialog.getByLabel('CPU cores').fill('')
+  await dialog.getByLabel('Allocated disk (MB)').fill('1000000001')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await expect(dialog).toBeVisible()
+  expect(updates).toHaveLength(1)
+  await dialog.getByLabel('Allocated disk (MB)').fill('')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await expect(dialog).toHaveCount(0)
+  await userAction.click()
+  await expect(dialog.getByLabel('CPU cores')).toHaveValue('')
+  expect(updates).toEqual([
+    { endpoint: '/quotas/groups/dev-id', limits: { count: 5, memory_mb: 4096 } },
+    { endpoint: '/quotas/users/alice-id', limits: {} },
+  ])
+  await dialog.getByRole('button', { name: 'Close dialog' }).click()
+  quotas.groups[group.id] = { count: 5, memory_mb: 8192 }
+  let releaseQuotaRead!: () => void
+  holdQuotaRead = new Promise((resolve) => { releaseQuotaRead = resolve })
+  try {
+    await groupAction.click()
+    await expect(dialog.getByRole('status')).toContainText('Loading')
+    await expect(dialog.getByLabel('Memory (MB)')).toHaveCount(0)
+  } finally {
+    releaseQuotaRead()
+  }
+  await expect(dialog.getByLabel('Memory (MB)')).toHaveValue('8192')
+})
+
+test('administrators inspect and revoke a selected account’s API tokens', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  const account = { ...alice, id: 'alice-id' }
+  const token = {
+    id: 'alice-token-id', user_id: account.id, name: 'Build agent', created_at: 1773915600,
+    expires_at: 1776507600, last_used_at: null, revoked_at: null as number | null,
+  }
+  const tokens = [token]
+  let holdTokenRead: Promise<void> | undefined
+  await context.route('**/api/v1/**', async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (url.pathname === '/api/v1/users') return route.fulfill({ json: [account, administrator] })
+    if (url.pathname === '/api/v1/tokens' && url.searchParams.get('user_id') === account.id) {
+      expect(request.method()).toBe('GET')
+      await holdTokenRead
+      return route.fulfill({ json: tokens })
+    }
+    if (url.pathname === '/api/v1/tokens/alice-token-id') {
+      expect(request.method()).toBe('DELETE')
+      expect(request.headers()['x-csrf-token']).toBe('session-local-to-origin')
+      token.revoked_at = 1773915700
+      return route.fulfill({ status: 204 })
+    }
+    return route.fallback()
+  })
+
+  await page.goto('/users')
+  const action = page.getByRole('button', { name: 'Manage API tokens for alice' })
+  await expect(action).toBeVisible()
+  await action.click()
+  const dialog = page.getByRole('dialog', { name: 'API tokens' })
+  const row = dialog.getByRole('row', { name: /Build agent/ })
+  await expect(row.getByText('Never used')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Create token' })).toHaveCount(0)
+  await row.getByRole('button', { name: 'Revoke Build agent' }).click()
+  const confirmation = page.getByRole('dialog', { name: 'Revoke API token' })
+  await confirmation.getByRole('button', { name: 'Cancel' }).click()
+  await expect(row.getByRole('button', { name: 'Revoke Build agent' })).toBeVisible()
+  await row.getByRole('button', { name: 'Revoke Build agent' }).click()
+  await confirmation.getByRole('button', { name: 'Revoke token' }).click()
+  await expect(row.getByText('Revoked', { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Close dialog' }).click()
+  await page.getByRole('button', { name: 'Manage API tokens for administrator' }).click()
+  await expect(dialog.getByText('No API tokens')).toBeVisible()
+  await expect(row).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Close dialog' }).click()
+  tokens.push({ ...token, id: 'alice-second-token-id', name: 'Release agent', revoked_at: null })
+  let releaseTokenRead!: () => void
+  holdTokenRead = new Promise((resolve) => { releaseTokenRead = resolve })
+  try {
+    await action.click()
+    await expect(dialog.getByRole('status')).toContainText('Loading')
+    await expect(dialog.getByRole('table')).toHaveCount(0)
+  } finally {
+    releaseTokenRead()
+  }
+  await expect(dialog.getByRole('row', { name: /Release agent/ })).toBeVisible()
+})
+
+test('personal API tokens show creation, expiry and last use', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  await context.route('**/api/v1/tokens', (route) => route.fulfill({ json: [{
+    id: 'personal-id', user_id: administrator.id, name: 'CLI', created_at: 1773915600,
+    expires_at: 1776507600, last_used_at: 1773919200, revoked_at: null,
+  }] }))
+
+  await page.goto('/settings')
+  const table = page.getByRole('table', { name: 'API tokens' })
+  const row = table.getByRole('row', { name: /CLI/ })
+  await expect(table.getByRole('columnheader', { name: 'Created' })).toBeVisible()
+  await expect(table.getByRole('columnheader', { name: 'Expires' })).toBeVisible()
+  await expect(table.getByRole('columnheader', { name: 'Last used' })).toBeVisible()
+  for (const timestamp of ['2026-03-19T10:20:00.000Z', '2026-04-18T10:20:00.000Z', '2026-03-19T11:20:00.000Z']) {
+    await expect(row.locator(`time[datetime="${timestamp}"]`)).toBeVisible()
+  }
+})
 
 test('administrators confirm account stops and resource-scoped restarts', async ({ context, page }) => {
   await isolateApi(context, administrator)
