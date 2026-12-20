@@ -63,6 +63,26 @@ model and grants. Probe the model before setting a hard token cap. A probe
 may incur provider charges. Live gateway and secret launches remain gated.
 Do not use a public echo service to test a secret.
 
+## Built-in OpenCode template
+
+The server installs **OpenCode** and its **OpenCode Egress** policy on first
+startup. The template uses the prebuilt OpenCode 1.18.4 image pinned by digest.
+Its policy starts with default-deny egress and an empty allow list.
+
+1. With the master key file loaded, configure and enable a provider and add its
+   model under **Models**. Grant the model to the users or groups that need it.
+2. Edit **OpenCode** under **Templates**. Select the model under **Gateway models**
+   and give the same users or groups access to the template. The server requires
+   an enabled provider and a granted model for every start.
+3. Create an OpenCode sandbox and open its terminal. The interactive OpenCode
+   session starts in `/workspace`. In demo mode the runtime simulates the
+   terminal. Live gateway launches require proof approval.
+
+The gateway keeps the provider key on the server. OpenCode uses the sandbox's
+per-start gateway bearer. The built-in template requires its pinned image and
+startup command, a gateway-managed environment, and a default-deny policy
+whose allow rules use exact domain names.
+
 ## CLI
 
 ```sh

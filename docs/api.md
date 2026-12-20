@@ -6,6 +6,7 @@ POST /sandboxes {name,template_id,model?:string,mounts?:[{host,guest}]} creates 
 GET /images [{reference,digest,size,architecture,sandboxes:string[]}], POST /images {reference}, DELETE /images?reference=, POST /images/prune.
 CRUD /templates /policies /secrets /providers /models: GET list, POST create, PUT /{id} replace, DELETE /{id}. all have {id,name,version:number}. GET /policies/{id}/history array.
 templates {image,cpu,memory_mb,policy_id,secret_ids:string[],models:string[],users:string[],groups:string[],public:boolean,env:Record<string,string>} grants by id. models array contains model IDs.
+The built-in template has ID `opencode` and initially uses policy `opencode-egress`. To configure it, put the updated template with granted model IDs in `models`. Keep its pinned `image` and `command`, empty `env` and `secret_ids`, and a default-deny policy with exact-domain allow rules.
 policies {rules:[{action:"allow"|"deny",host:string,port:number}],default:"allow"|"deny"}
 secrets {hosts:string[],value:write-only string,env:string}
 providers {url,key:write-only string,enabled:boolean}

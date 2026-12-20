@@ -114,8 +114,9 @@ pub(super) async fn terminal(
         .check_browser_csrf(&c.app, &headers)
         .map_err(|_| Fault::deny())?;
     let b = guest(&c, &credential, &id, "terminal.open")?;
+    let command = opencode::terminal_command(&b);
     let mut term =
-        c.rt.terminal(text(&b, "runtime_id"), &[], 24, 80)
+        c.rt.terminal(text(&b, "runtime_id"), &command, 24, 80)
             .await
             .map_err(runtime_error)?;
     let protocol = headers
