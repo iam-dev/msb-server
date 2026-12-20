@@ -18,6 +18,16 @@
 - Use `/api/v1` for control traffic. Keep the guest listener separate. Exclude credentials, terminal contents and request bodies from audit and logs.
 - The [roadmap](2026-12-17-msb-server-roadmap.md) defines acceptance. Parallel software checks do not establish hardware guarantees or sign off the M0 decision record.
 
+## Integration evidence
+
+Tasks marked complete here describe software checks only. The [approval matrix](../../proofs/RESULTS.md) and [owner decisions](../../proofs/DECISIONS.md) track live acceptance separately.
+
+- All ten proofs are registered. The offline suite checks report completeness, duplicate and reassigned paths, secret leak detection and evidence for delayed VM creation.
+- [Control tests](../../../server/tests/control.rs) cover startup with a missing runtime ID, a late VM, conflicting provider publication, local external workloads and server quarantine. The provider test inserts the committed launch reservation directly. A live concurrent launch still needs verification.
+- [Gateway tests](../../../server/src/control/gateway/tests.rs) exercise a loopback HTTP provider and real listener pair. They check token isolation, model mapping, stream revocation and accounting. The production client requires HTTPS.
+- [Auth tests](../../../server/tests/auth.rs) verify credential invalidation across restore. [Client smoke tests](../../../scripts/smoke.py) cover both modes, binary transfers, foreign WebSocket refusal and disabling a running workload.
+- [Browser tests](../../../web/tests/dashboard.spec.ts) use API fixtures. [Embedded smoke](../../../web/smoke.mjs) uses the compiled server in demo mode. The production SDK contract and 30-minute real terminal test require virtualization.
+
 ## Review focus
 
 1. A late reply after an instance switch must never repopulate the new dashboard.
@@ -36,34 +46,34 @@ Use the paths below to separate changes. Within each task write the named regres
 
 **Files** — `proofs/src/proofs/mod.rs`, the proof modules, `proofs/src/main.rs`, `docs/proofs/RESULTS.md` and `docs/proofs/DECISIONS.md`.
 
-- [ ] Keep P0-1, P0-3 and P0-4 in the registry. Follow the [M0 task plan](2026-12-17-m0-technical-proofs.md) for P0-2, P0-5, P0-6, P0-10, P1-7, P1-8 and P2-9, including the negative controls.
-- [ ] Exercise Task 14 completeness against missing, duplicate and mixed-revision reports. Run `cargo test --locked -p msb-proofs` and require zero failures. Commit proof implementations and reporting separately.
+- [x] Keep P0-1, P0-3 and P0-4 in the registry. Follow the [M0 task plan](2026-12-17-m0-technical-proofs.md) for P0-2, P0-5, P0-6, P0-10, P1-7, P1-8 and P2-9, including the negative controls.
+- [x] Exercise Task 14 completeness against missing, duplicate and mixed-revision reports. Run `cargo test --locked -p msb-proofs` and require zero failures. Commit proof implementations and reporting separately.
 - [ ] On eligible hosts follow Task 14's campaign, cleanup and evidence review. Carry each adopted fallback into the relevant task. Require owner review of the matrix before accepting deployment. A missing platform report leaves this step open.
 
 ### 2. Mount authenticated routes and durable state
 
 **Files** — `server/Cargo.toml`, `server/src/lib.rs`, `server/src/main.rs`, `server/tests/auth.rs`.
 
-- [ ] Test `mode_isolation` with two databases. Assert local account routes return 404, a server token fails locally, and missing CSRF or a foreign Origin rejects a cookie write. Test audit storage failure rolls back a grant but allows revocation and records a retry.
-- [ ] Implement `AppState::open(path, mode, authority)` and `app(state, protected_extra_routes: axum::Router<AppState>)`. Expose the identity and administration operations in the integration design, using Argon2id, expiring sessions and hashed bearer credentials. Add host-only `init-admin`, `serve` and `local` entry points.
-- [ ] Run `cargo test -p msb-server` with both modes. Verify a non-loopback local bind fails. Commit the storage and authentication boundary.
+- [x] Test `mode_isolation` with two databases. Assert local account routes return 404, a server token fails locally, and missing CSRF or a foreign Origin rejects a cookie write. Test audit storage failure rolls back a grant but allows revocation and records a retry.
+- [x] Implement `AppState::open(path, mode, authority)` and `app(state, protected_extra_routes: axum::Router<AppState>)`. Expose the identity and administration operations in the integration design, using Argon2id, expiring sessions and hashed bearer credentials. Add host-only `init-admin`, `serve` and `local` entry points.
+- [x] Run `cargo test -p msb-server` with both modes. Verify a non-loopback local bind fails. Commit the storage and authentication boundary.
 
 ### 3. Connect the runtime and lifecycle
 
-**Files** — `server/runtime/src/lib.rs`, `server/src/lib.rs`, `server/tests/lifecycle.rs`.
+**Files** — `server/runtime/src/lib.rs`, `server/src/lib.rs`, `server/tests/control.rs`.
 
 - [ ] Test `one_slot` with a barrier before two reservations, expecting one successful launch. In `interrupted_launch` return unknown inventory after creation, reopen the DB and assert neither port nor capacity is reusable. Confirm stopped inventory releases CPU and retains disk.
-- [ ] Implement inventory, image operations and managed `create(&LaunchConfig)` and `start(id, Some(&config))` on both adapters. Preserve local external configuration via `start(id, None)`. Test unknown workloads are quarantined only in server mode.
-- [ ] Persist template and policy versions, grants, caps and launch intent before SDK work. Compile mandatory restrictions first. Recheck live grants before activation. Run reconciliation on startup and periodically, including idle and lifetime stops.
+- [x] Implement inventory, image operations and managed `create(&LaunchConfig)` and `start(id, Some(&config))` on both adapters. Preserve local external configuration via `start(id, None)`. Test unknown workloads are quarantined only in server mode.
+- [x] Persist template and policy versions, grants, caps and launch intent before SDK work. Compile mandatory restrictions first. Recheck live grants before activation. Run reconciliation on startup and periodically, including idle and lifetime stops.
 - [ ] Run `cargo test -p msb-runtime -p msb-server`. Commit after the deterministic adapter tests pass. Repeat the runtime contract on KVM for live acceptance.
 
 ### 4. Enforce gateway and secret boundaries
 
-**Files** — `server/src/gateway.rs`, `server/src/lib.rs`, `server/tests/gateway.rs`.
+**Files** — `server/src/control/gateway.rs`, `server/src/lib.rs`, `server/src/control/gateway/tests.rs`.
 
 - [ ] Test `provider_during_start` by pausing a launch, adding a reachable host and asserting activation fails without consuming a generation. Repeat with an unreachable host, expecting publication and a compatible recheck.
 - [ ] In `split_echo` return a synthetic key split at each byte offset from a fake provider. Assert no full key in bytes sent, logs or errors. Test concurrent quota exhaustion, absent usage, conformance drift and mid-stream revocation.
-- [ ] Wire model probes, encrypted write-only provider keys, port ownership and per-start tokens to the gateway. Use transactional reservation, bounded upstream requests, streaming usage and cancellation. Require the strict OpenCode template for the built-in flow.
+- [x] Wire model probes, encrypted write-only provider keys, port ownership and per-start tokens to the gateway. Use transactional reservation, bounded upstream requests, streaming usage and cancellation. Require the strict OpenCode template for the built-in flow.
 - [ ] Test secret rotation leaves the running version intact and stop or interrupted launch clears runtime bindings. Validate destinations against policy. Expose metadata only.
 - [ ] Run `cargo test -p msb-server` against fake upstreams. Commit gateway and secret operations separately. Require P0-1, P0-3, P0-5 and P1-7 evidence before claiming live coverage.
 
@@ -71,17 +81,17 @@ Use the paths below to separate changes. Within each task write the named regres
 
 **Files** — `server/src/lib.rs`, `cli/src/main.rs`, `web/src/main.tsx`, `web/package.json`, `web/vite.config.ts`.
 
-- [ ] Test foreign owner access to terminal, files and logs, including a direct WebSocket handshake. Expect refusal before SDK access. Test a binary upload round trip and a 132 × 43 terminal resize.
-- [ ] Implement the guest I/O contract, instance-scoped CLI credentials with mode 0600, lifecycle commands and administrative operations. Confirm an instance switch sends no existing bearer credential to a new origin.
+- [x] Test foreign owner access to terminal, files and logs, including a direct WebSocket handshake. Expect refusal before SDK access. Test a binary upload round trip and a 132 × 43 terminal resize.
+- [x] Implement the guest I/O contract, instance-scoped CLI credentials with mode 0600, lifecycle commands and administrative operations. Confirm an instance switch sends no existing bearer credential to a new origin.
 - [ ] Implement Overview, Sandboxes, Images and Models plus the role-appropriate management pages from section 6.10. Embed the compiled assets. Test policy editor round trips, write-only forms and user-scoped image associations.
 - [ ] In a browser test delay instance A's overview, switch to B, resolve A's response and assert only B's rows remain and A's terminal is closed. Cover sign-in, start, terminal, theme and accessibility in both modes.
 - [ ] Run `cargo test -p msbctl -p msb-server`. In `web/` run `npm ci`, `npm test`, `npm run build` and `npm run test:browser` with the test service. Commit each client after its checks pass. Verify the 30-minute idle terminal on a live host separately.
 
 ### 6. Verify restore and release
 
-**Files** — `server/src/main.rs`, `server/tests/restore.rs`, `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `README.md`.
+**Files** — `server/src/main.rs`, `server/tests/auth.rs`, `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `README.md`.
 
 - [ ] Test `restore_after_revocation` by issuing credentials, taking a backup, revoking them and restoring. Assert all old sessions and tokens fail, the password can sign in afresh and unmatched inventory is quarantined.
-- [ ] Implement online SQLite backup and offline restore with credential generation advancement. Document service-account isolation, TLS proxy configuration, encrypted runtime storage, separate master key recovery and excluded sandbox disks.
+- [x] Implement online SQLite backup and offline restore with credential generation advancement. Document service-account isolation, TLS proxy configuration, encrypted runtime storage, separate master key recovery and excluded sandbox disks.
 - [ ] Build web assets first, then run `cargo test --workspace --locked` and `cargo build --release --workspace --locked`. Require zero failures and working embedded assets. Commit the release wiring.
 - [ ] Verify Linux x86_64, Linux arm64 and macOS arm64 artifacts on target hosts. Record proof results and unresolved gates alongside the clean-install OpenCode and revocation tests. Keep optional remote-local linking separate from first-release instance switching.
