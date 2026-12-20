@@ -186,6 +186,16 @@ test('a capacity conflict discards the stale draft and requires a fresh edit aft
   expect(updates).toHaveLength(1)
   expect(updates[0]).toMatchObject({ version: 7, max_cpu: 12, max_memory_mb: 16384 })
 
+  // A retry can pause offline, then encounter another failure after reconnecting.
+  await context.setOffline(true)
+  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false)
+  await retry.click()
+  await expect(retry).toHaveCount(0)
+  await context.setOffline(false)
+  await expect(retry).toBeVisible({ timeout: 15_000 })
+  await expect(saveCapacity).toBeHidden()
+  await expect(saveRetention).toBeHidden()
+
   failReads(false)
   await retry.click()
   await expect(cpu).toHaveValue('12')
