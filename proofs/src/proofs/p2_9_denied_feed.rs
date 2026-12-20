@@ -1,5 +1,6 @@
 //! P2-9: correlate sandbox log records with controlled, attributable denied requests.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
@@ -73,13 +74,14 @@ pub fn expected(_: &Fixtures) -> Vec<Expected> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Category {
     Network,
     Dns,
     Secret,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Denial {
     category: Category,
     host: Option<String>,
@@ -132,10 +134,10 @@ fn denial(line: &str) -> Option<Denial> {
         .or_else(|| field("guest_dst"))
         .or_else(|| field("destination"))
         .and_then(|value| value.parse().ok());
-    let host = field("domain")
-        .or_else(|| field("sni"))
-        .or_else(|| field("host"))
-        .or_else(|| field("destination_host"));
+    let host = ["domain", "sni", "host", "destination_host"]
+        .into_iter()
+        .filter_map(field)
+        .find(|name| !name.is_empty());
     let port = field("port")
         .or_else(|| field("destination_port"))
         .and_then(|value| value.parse().ok())
@@ -159,15 +161,13 @@ struct Target<'a> {
 
 impl Target<'_> {
     fn matches(&self, event: &Denial) -> bool {
-        self.category == event.category
-            && event.port == Some(self.port)
-            && (event
-                .host
-                .as_deref()
-                .is_some_and(|host| host.trim_end_matches('.').eq_ignore_ascii_case(self.host))
-                || event
-                    .address
-                    .is_some_and(|address| self.ips.contains(&address.ip())))
+        let destination_matches = match event.host.as_deref() {
+            Some(host) => host.trim_end_matches('.').eq_ignore_ascii_case(self.host),
+            None => event
+                .address
+                .is_some_and(|address| self.ips.contains(&address.ip())),
+        };
+        self.category == event.category && event.port == Some(self.port) && destination_matches
     }
 }
 
@@ -175,6 +175,26 @@ struct Feed {
     events: Vec<Denial>,
     bytes: usize,
     secret_leaked: bool,
+}
+
+// Compare counts as well as payloads so a new denial identical to an earlier one still counts.
+fn new_denials<'a>(before: &[Denial], after: &'a [Denial]) -> Vec<&'a Denial> {
+    let mut existing = HashMap::new();
+    for event in before {
+        *existing.entry(event).or_insert(0_usize) += 1;
+    }
+    after
+        .iter()
+        .filter(|event| {
+            if let Some(count) = existing.get_mut(*event)
+                && *count > 0
+            {
+                *count -= 1;
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 async fn read_feed(sb: &Sandbox, secret: &str) -> Result<Feed> {
@@ -405,7 +425,7 @@ fn record(report: &mut ProofReport, path: &str, id: &str, decision: Decision) {
     probe::record(&mut report.on(Some(path)), id, claim, decision);
 }
 
-fn visibility(attempt: &Decision, matches: &[&Denial]) -> Decision {
+fn visibility(attempt: &Decision, matches: &[Denial]) -> Decision {
     match attempt {
         Decision::Pass(_) if matches.is_empty() => {
             Decision::Fail("no matching system log included the destination and port".to_owned())
@@ -491,25 +511,41 @@ impl Environment<'_> {
         } else {
             None
         };
-        let results = [
-            network_denial(sb, &self.control, &self.network[0]).await,
-            network_denial(sb, &self.control, &self.network[1]).await,
-            dns_denial(sb, &self.control, self.targets[2].host).await,
-            network_denial(sb, &self.control, &self.network[2]).await,
-            secret_denial(sb, &self.control, self.receiver).await,
+        enum Attempt<'a> {
+            Network(&'a Probe),
+            Dns,
+            Secret,
+        }
+        let attempts = [
+            Attempt::Network(&self.network[0]),
+            Attempt::Network(&self.network[1]),
+            Attempt::Dns,
+            Attempt::Network(&self.network[2]),
+            Attempt::Secret,
         ];
-        let feed = read_feed(sb, self.secret).await?;
-        let metrics_after = metrics(sb).await;
-        let matches: Vec<Vec<_>> = self
-            .targets
-            .iter()
-            .map(|target| {
-                feed.events
-                    .iter()
+        let mut feed = read_feed(sb, self.secret).await?;
+        let mut secret_leaked = feed.secret_leaked;
+        let mut results = Vec::new();
+        let mut matches: Vec<Vec<Denial>> = Vec::new();
+        for (target, attempt) in self.targets.iter().zip(attempts) {
+            let result = match attempt {
+                Attempt::Network(probe) => network_denial(sb, &self.control, probe).await,
+                Attempt::Dns => dns_denial(sb, &self.control, target.host).await,
+                Attempt::Secret => secret_denial(sb, &self.control, self.receiver).await,
+            };
+            let next = read_feed(sb, self.secret).await?;
+            matches.push(
+                new_denials(&feed.events, &next.events)
+                    .into_iter()
                     .filter(|event| target.matches(event))
-                    .collect()
-            })
-            .collect();
+                    .cloned()
+                    .collect(),
+            );
+            results.push(result);
+            secret_leaked |= next.secret_leaked;
+            feed = next;
+        }
+        let metrics_after = metrics(sb).await;
         let seen = matches.iter().filter(|events| !events.is_empty()).count();
         let structured = matches
             .iter()
@@ -545,7 +581,7 @@ impl Environment<'_> {
                 format!("{structured}/5 denials had structured destination and port fields"),
             );
         }
-        if feed.secret_leaked {
+        if secret_leaked {
             report.on(Some(path)).require(
                 "secret-violation-visible",
                 REQUIRED[7].1,
@@ -594,29 +630,31 @@ impl Environment<'_> {
             None,
         )
         .await?;
-        let peer_attempt = network_denial(&peer, &self.control, &self.peer_probe).await;
-        // Read both feeds again after the peer probe so cross-talk cannot hide in sampling order.
-        let own_feed = read_feed(sb, self.secret).await;
-        let peer_feed = read_feed(&peer, self.secret).await;
+        let evidence = async {
+            let own_before = read_feed(sb, self.secret).await?;
+            let peer_before = read_feed(&peer, self.secret).await?;
+            let primary = network_denial(sb, &self.control, &self.network[2]).await;
+            let secondary = network_denial(&peer, &self.control, &self.peer_probe).await;
+            let own_after = read_feed(sb, self.secret).await?;
+            let peer_after = read_feed(&peer, self.secret).await?;
+            let own = new_denials(&own_before.events, &own_after.events);
+            let other = new_denials(&peer_before.events, &peer_after.events);
+            let a = own.iter().any(|event| self.targets[3].matches(event));
+            let b = other.iter().any(|event| self.peer.matches(event));
+            let cross = own.iter().any(|event| self.peer.matches(event))
+                || other.iter().any(|event| self.targets[3].matches(event));
+            Ok::<_, anyhow::Error>((primary, secondary, a, b, cross))
+        }
+        .await;
         let stopped = stop(&peer).await;
-        let (own, other) = (own_feed?, peer_feed?);
-        match (&results[3], &peer_attempt) {
+        let (primary, secondary, a, b, cross) = evidence?;
+        match (&primary, &secondary) {
             (Decision::Skip(reason), _) | (_, Decision::Skip(reason)) => {
                 report
                     .on(Some(path))
                     .skip("per-sandbox", REQUIRED[6].1, reason);
             }
             (primary, secondary) => {
-                let a = own
-                    .events
-                    .iter()
-                    .any(|event| self.targets[3].matches(event));
-                let b = other.events.iter().any(|event| self.peer.matches(event));
-                let cross = own.events.iter().any(|event| self.peer.matches(event))
-                    || other
-                        .events
-                        .iter()
-                        .any(|event| self.targets[3].matches(event));
                 let pass = matches!(primary, Decision::Pass(_))
                     && matches!(secondary, Decision::Pass(_))
                     && a
@@ -672,6 +710,7 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
     .await?;
     let ca = home.join("feed-receiver-ca.pem");
     timed("write the proof receiver CA", PROBE_LIMIT, async {
+        tokio::fs::create_dir_all(&home).await?;
         Ok(tokio::fs::write(&ca, &receiver.ca_pem).await?)
     })
     .await?;
@@ -830,13 +869,35 @@ mod tests {
     }
 
     #[test]
+    fn explicit_hostname_takes_precedence_over_a_shared_address() {
+        let target = Target {
+            host: "provider.example.test",
+            ips: vec!["192.0.2.1".parse().unwrap()],
+            port: 443,
+            category: Category::Network,
+        };
+        let unrelated = denial(
+            "DEBUG TLS egress denied by domain policy sni=control.example.test dst=192.0.2.1:443",
+        )
+        .unwrap();
+        assert!(!target.matches(&unrelated));
+        let address_only = denial("DEBUG TCP egress denied by policy dst=192.0.2.1:443").unwrap();
+        assert!(target.matches(&address_only));
+    }
+
+    #[test]
+    fn a_saved_feed_entry_cannot_count_for_the_next_probe() {
+        let old = denial("DEBUG TCP egress denied by policy dst=192.0.2.1:443").unwrap();
+        assert!(new_denials(std::slice::from_ref(&old), std::slice::from_ref(&old)).is_empty());
+        let after = [old.clone(), old.clone()];
+        assert_eq!(new_denials(std::slice::from_ref(&old), &after).len(), 1);
+    }
+
+    #[test]
     fn a_matching_log_does_not_override_an_unevaluable_control() {
         let logged = denial(r#"{"message":"network_policy_denied","destination_host":"provider.example.test","destination_port":443}"#).unwrap();
         assert!(matches!(
-            visibility(
-                &Decision::Skip("control unreachable".to_owned()),
-                &[&logged]
-            ),
+            visibility(&Decision::Skip("control unreachable".to_owned()), &[logged]),
             Decision::Skip(_)
         ));
         assert!(matches!(
