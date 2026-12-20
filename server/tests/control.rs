@@ -368,6 +368,95 @@ async fn opencode_keeps_live_gateway_launches_gated() {
 }
 
 #[tokio::test]
+async fn rejected_create_releases_disk_and_allows_the_same_name() {
+    use msb_runtime::{Runtime, RuntimeError};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), false).await;
+    let template = d.template().await;
+    d.ok(
+        "PUT",
+        "/settings",
+        json!({"max_disk_mb":template["disk_mb"]}),
+    )
+    .await;
+    runtime
+        .fail_next_create(RuntimeError::BeforeCreate(Box::new(
+            RuntimeError::Unavailable("launch preflight failed".into()),
+        )))
+        .await;
+
+    let request = json!({"name":"retry", "template_id":template["id"]});
+    assert_eq!(d.call("POST", "/sandboxes", request.clone()).await.0, 503);
+    assert!(runtime.inventory().await.unwrap().is_empty());
+    let tmp = d.close();
+    let d = Demo::open(tmp, runtime, false).await;
+    let overview = d.get("/overview").await;
+    assert_eq!(overview["inventory_trusted"], true);
+    assert_eq!(overview["reserved_disk_mb"], 0);
+    assert_eq!(d.get("/sandboxes").await, json!([]));
+    assert_eq!(d.post("/sandboxes", request).await["state"], "running");
+}
+
+#[tokio::test]
+async fn rejected_recreation_restores_the_existing_sandbox_record() {
+    use msb_runtime::{Runtime, RuntimeError};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let template = d.template().await;
+    let launched = d
+        .post(
+            "/sandboxes",
+            json!({"name":"retry", "template_id":template["id"]}),
+        )
+        .await;
+    let path = format!("/sandboxes/{}", launched["id"].as_str().unwrap());
+    let runtime_id = launched["runtime_id"].as_str().unwrap();
+    let tmp = d.close();
+    runtime.stop(runtime_id).await.unwrap();
+    runtime.delete(runtime_id).await.unwrap();
+    let d = Demo::open(tmp, runtime.clone(), true).await;
+    let previous = d.get(&path).await;
+    assert_eq!(previous["state"], "error");
+    assert!(previous["runtime_id"].is_null());
+    runtime
+        .fail_next_create(RuntimeError::BeforeCreate(Box::new(
+            RuntimeError::Unavailable("launch preflight failed".into()),
+        )))
+        .await;
+
+    assert_eq!(
+        d.call("POST", &format!("{path}/start"), Value::Null)
+            .await
+            .0,
+        503
+    );
+    assert_eq!(d.get(&path).await, previous);
+}
+
+#[tokio::test]
+async fn unconfirmed_create_keeps_disk_and_quarantine() {
+    use msb_runtime::RuntimeError;
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), false).await;
+    let template = d.template().await;
+    runtime
+        .fail_next_create(RuntimeError::Unavailable("create outcome unknown".into()))
+        .await;
+
+    let request = json!({"name":"pending", "template_id":template["id"]});
+    assert_eq!(d.call("POST", "/sandboxes", request).await.0, 503);
+    let tmp = d.close();
+    let d = Demo::open(tmp, runtime, false).await;
+    let overview = d.get("/overview").await;
+    assert_eq!(overview["inventory_trusted"], false);
+    assert_eq!(overview["reserved_disk_mb"], template["disk_mb"]);
+    assert_eq!(d.get("/sandboxes").await[0]["state"], "quarantined");
+}
+
+#[tokio::test]
 async fn interrupted_launch_retains_reservations_until_the_late_vm_is_stopped() {
     use msb_runtime::{LaunchConfig, Runtime, SandboxState};
 
@@ -576,6 +665,79 @@ async fn unrecognized_running_inventory_is_quarantined_only_on_the_server() {
             assert_eq!(row["confirmed_stopped"], true);
         }
     }
+}
+
+#[tokio::test]
+async fn external_sandbox_reconciles_its_next_stop_after_restart() {
+    use msb_runtime::{LaunchConfig, Runtime};
+
+    for start_using_api in [true, false] {
+        let runtime = Arc::new(FakeRuntime::default());
+        let guest = runtime
+            .create(&LaunchConfig {
+                name: "external".into(),
+                image: "alpine:latest".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), false).await;
+        let listed = d.get("/sandboxes").await;
+        let path = format!("/sandboxes/{}", listed[0]["id"].as_str().unwrap());
+        let stopped = d.post(&format!("{path}/stop"), Value::Null).await;
+        assert_eq!(stopped["confirmed_stopped"], true);
+
+        let d = if start_using_api {
+            d.post(&format!("{path}/start"), Value::Null).await;
+            d
+        } else {
+            let tmp = d.close();
+            runtime.start(&guest.id, None).await.unwrap();
+            Demo::open(tmp, runtime.clone(), false).await
+        };
+        let running = d.get(&path).await;
+        assert_eq!(running["state"], "running");
+        assert_eq!(
+            running["confirmed_stopped"], false,
+            "API start: {start_using_api}"
+        );
+
+        let tmp = d.close();
+        runtime.stop(&guest.id).await.unwrap();
+        let d = Demo::open(tmp, runtime, false).await;
+        let stopped = d.get(&path).await;
+        assert_eq!(stopped["state"], "stopped", "API start: {start_using_api}");
+        assert_eq!(stopped["confirmed_stopped"], true);
+    }
+}
+
+#[tokio::test]
+async fn external_stop_reconciles_a_stale_stop_confirmation() {
+    use msb_runtime::{LaunchConfig, Runtime};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let guest = runtime
+        .create(&LaunchConfig {
+            name: "external".into(),
+            image: "alpine:latest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), false).await;
+    let listed = d.get("/sandboxes").await;
+    let id = listed[0]["id"].as_str().unwrap();
+    let tmp = d.close();
+    rusqlite::Connection::open(tmp.path().join("db"))
+        .unwrap()
+        .execute(
+            "UPDATE instances SET body=json_set(body,'$.confirmed_stopped',json('true')) WHERE id=?",
+            [id],
+        )
+        .unwrap();
+    runtime.stop(&guest.id).await.unwrap();
+    let d = Demo::open(tmp, runtime, false).await;
+    assert_eq!(d.get(&format!("/sandboxes/{id}")).await["state"], "stopped");
 }
 
 #[tokio::test]

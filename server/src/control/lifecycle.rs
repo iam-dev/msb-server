@@ -361,6 +361,7 @@ async fn launch_locked(
                     .map_err(runtime_error)?;
             let mut b = old;
             b["state"] = json!("running");
+            b["confirmed_stopped"] = json!(false);
             if let Some(digest) = info.image_digest {
                 b["image_digest"] = json!(digest);
             }
@@ -401,10 +402,11 @@ async fn launch_locked(
         }
     };
     if !b["model_id"].is_null() {
+        const GATEWAY_FAILED: &str = "gateway setup failed before launch";
         let session = match gateway::launch(c, id).await {
             Ok(session) => session,
             Err(error) => {
-                rollback_reservation(c, &old, &b, p)?;
+                rollback_reservation(c, &old, &b, p, GATEWAY_FAILED)?;
                 return Err(error);
             }
         };
@@ -416,7 +418,7 @@ async fn launch_locked(
             save(tx, &b)
         }) {
             gateway::release(c, id);
-            rollback_reservation(c, &old, &b, p)?;
+            rollback_reservation(c, &old, &b, p, GATEWAY_FAILED)?;
             return Err(error);
         }
         if b["template_id"] == opencode::TEMPLATE_ID {
@@ -463,22 +465,10 @@ async fn launch_locked(
             result
         }
         Ok(Err(msb_runtime::RuntimeError::BeforeCreate(_))) if existing.is_empty() => {
+            const REJECTED: &str = "runtime rejected launch before creation";
             gateway::release(c, id);
-            b["gateway_port"] = Value::Null;
-            b["state"] = json!("error");
-            b["bindings_pending"] = json!(false);
-            b["failure"] = json!("runtime rejected launch before creation");
-            c.app.store.write(|tx| save(tx, &b))?;
-            c.app.store.audit_safety(&AuditEvent::new(
-                &p.id,
-                "sandbox.start",
-                id,
-                "failed",
-                "runtime rejected launch before creation",
-            ));
-            Err(Fault::unavailable(
-                "runtime rejected launch before creation",
-            ))
+            rollback_reservation(c, &old, &b, p, REJECTED)?;
+            Err(Fault::unavailable(REJECTED))
         }
         _ => {
             c.trusted.store(false, Ordering::Release);
@@ -491,8 +481,14 @@ async fn launch_locked(
         }
     }
 }
-// Only before dispatch, when no VM operation can still be in flight.
-fn rollback_reservation(c: &C, old: &Value, b: &Value, actor: &Principal) -> Result<()> {
+// Roll back only when no VM operation was dispatched.
+fn rollback_reservation(
+    c: &C,
+    old: &Value,
+    b: &Value,
+    actor: &Principal,
+    reason: &'static str,
+) -> Result<()> {
     let id = text(b, "id");
     c.app.store.write(|tx| -> Result<()> {
         let current = sandbox(tx, id)?;
@@ -511,7 +507,7 @@ fn rollback_reservation(c: &C, old: &Value, b: &Value, actor: &Principal) -> Res
         "sandbox.start",
         id,
         "failed",
-        "gateway setup failed before launch",
+        reason,
     ));
     Ok(())
 }
@@ -935,7 +931,10 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                 c.app.store.write(|tx| save(tx, &b))?;
             }
             SandboxState::Stopped => {
-                if needs_cleanup(&b) || (b["state"] != "stopped" && b["confirmed_stopped"] != true)
+                let externally_stopped = b["external"] == true && b["state"] == "running";
+                if needs_cleanup(&b)
+                    || externally_stopped
+                    || (b["state"] != "stopped" && b["confirmed_stopped"] != true)
                 {
                     gateway::cancel(c, &id);
                     if confirmed(c, &mut b).await.is_err() {
@@ -945,8 +944,9 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
             }
             SandboxState::Running => {
                 if b["external"] == true && c.local {
-                    if b["state"] != "running" {
+                    if b["state"] != "running" || b["confirmed_stopped"] == true {
                         b["state"] = json!("running");
+                        b["confirmed_stopped"] = json!(false);
                         c.app.store.write(|tx| save(tx, &b))?;
                     }
                     continue;

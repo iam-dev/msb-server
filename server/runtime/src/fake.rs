@@ -88,6 +88,11 @@ impl FakeRuntime {
         self.create_pause.arm().await
     }
 
+    /// Return the supplied error from the next create without adding a sandbox.
+    pub async fn fail_next_create(&self, error: RuntimeError) {
+        self.state.lock().await.create_error = Some(error);
+    }
+
     /// Pause the next image listing before it reads the catalog.
     pub async fn pause_next_list_images(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.list_images_pause.arm().await
@@ -110,6 +115,7 @@ impl FakeRuntime {
 #[derive(Default)]
 struct State {
     cleanup_unavailable: bool,
+    create_error: Option<RuntimeError>,
     next_id: u64,
     sandboxes: BTreeMap<String, FakeSandbox>,
     images: BTreeMap<String, ImageInfo>,
@@ -190,6 +196,9 @@ impl Runtime for FakeRuntime {
         resources(config)?;
         self.create_pause.wait().await;
         let mut state = self.state.lock().await;
+        if let Some(error) = state.create_error.take() {
+            return Err(error);
+        }
         if state.sandboxes.contains_key(&config.name) {
             return Err(RuntimeError::Conflict("sandbox already exists".into()));
         }
