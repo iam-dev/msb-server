@@ -13,9 +13,53 @@ use crate::*;
 const LOG_HISTORY: usize = 1024;
 const DIRECTORIES: &[&str] = &["/", "/etc", "/home", "/root", "/tmp", "/usr", "/var"];
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secret_binding_presence_survives_stop_until_cleared() {
+        let runtime = FakeRuntime::default();
+        let sandbox = runtime
+            .create(&LaunchConfig {
+                name: "sandbox".into(),
+                image: "alpine:latest".into(),
+                secrets: vec![SecretBinding {
+                    name: "fixture".into(),
+                    env: "TEST_KEY".into(),
+                    value: "synthetic-value".into(),
+                    hosts: vec!["receiver.example".into()],
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(runtime.has_bindings(&sandbox.id).await);
+        assert!(matches!(
+            runtime.clear_bindings(&sandbox.id).await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        runtime.stop(&sandbox.id).await.unwrap();
+        assert!(runtime.has_bindings(&sandbox.id).await);
+        runtime.clear_bindings(&sandbox.id).await.unwrap();
+        runtime.clear_bindings(&sandbox.id).await.unwrap();
+        assert!(!runtime.has_bindings(&sandbox.id).await);
+    }
+}
+
 #[derive(Default)]
 pub struct FakeRuntime {
     state: Arc<Mutex<State>>,
+}
+
+impl FakeRuntime {
+    /// Report whether a test sandbox has bindings without keeping their values.
+    pub async fn has_bindings(&self, id: &str) -> bool {
+        let state = self.state.lock().await;
+        state
+            .sandbox_key(id)
+            .is_ok_and(|key| state.sandboxes[&key].has_bindings)
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +73,7 @@ struct FakeSandbox {
     info: SandboxInfo,
     files: BTreeMap<String, Vec<u8>>,
     running: watch::Sender<bool>,
+    has_bindings: bool,
     history: VecDeque<LogEntry>,
     logs: broadcast::Sender<LogEntry>,
 }
@@ -117,6 +162,7 @@ impl Runtime for FakeRuntime {
                 info: info.clone(),
                 files: BTreeMap::new(),
                 running: watch::channel(true).0,
+                has_bindings: has_bindings(config),
                 history: VecDeque::new(),
                 logs: broadcast::channel(64).0,
             },
@@ -140,6 +186,9 @@ impl Runtime for FakeRuntime {
             }
         }
         if sandbox.info.state != SandboxState::Running {
+            if let Some(config) = config {
+                sandbox.has_bindings = has_bindings(config);
+            }
             sandbox.info.state = SandboxState::Running;
             sandbox.running = watch::channel(true).0;
         } else if config.is_some() {
@@ -157,6 +206,20 @@ impl Runtime for FakeRuntime {
             .expect("sandbox selected under lock");
         sandbox.info.state = SandboxState::Stopped;
         sandbox.running.send_replace(false);
+        Ok(())
+    }
+
+    async fn clear_bindings(&self, id: &str) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let key = state.sandbox_key(id)?;
+        let sandbox = state
+            .sandboxes
+            .get_mut(&key)
+            .expect("sandbox selected under lock");
+        if sandbox.info.state != SandboxState::Stopped {
+            return Err(RuntimeError::Conflict("sandbox is not stopped".into()));
+        }
+        sandbox.has_bindings = false;
         Ok(())
     }
 
@@ -386,6 +449,10 @@ impl Runtime for FakeRuntime {
         });
         Ok(Terminal { control, output })
     }
+}
+
+fn has_bindings(config: &LaunchConfig) -> bool {
+    config.gateway.is_some() || !config.secrets.is_empty()
 }
 
 fn child_name(path: &str, directory: &str) -> Option<String> {

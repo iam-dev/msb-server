@@ -25,6 +25,10 @@ use crate::validate::{
 };
 use crate::*;
 
+mod bindings;
+
+use bindings::{BindingKeys, binding_env, check_effective_bindings, secret_hosts};
+
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const GUEST_START_TIMEOUT: Duration = Duration::from_secs(30);
 const SDK_VERSION: &str = "0.8.5";
@@ -184,7 +188,7 @@ impl MicrosandboxRuntime {
     }
 
     async fn launch_config(&self, launch: &LaunchConfig) -> Result<SandboxConfig> {
-        let (cpus, memory, disk) = resources(launch)?;
+        resources(launch)?;
         if launch.gateway.is_some() {
             return Err(RuntimeError::Unsupported(
                 "runtime gateway isolation is awaiting P0-1 and P0-3 verification".into(),
@@ -200,13 +204,30 @@ impl MicrosandboxRuntime {
                 "host folder mounts require local mode".into(),
             ));
         }
+        self.build_sdk_config(launch).await
+    }
+
+    async fn build_sdk_config(&self, launch: &LaunchConfig) -> Result<SandboxConfig> {
+        let (cpus, memory, disk) = resources(launch)?;
         let reference = normalize_ref(&launch.image)?;
         if reference.starts_with("sha256:") {
             return Err(RuntimeError::Invalid(
                 "an OCI digest requires its repository name".into(),
             ));
         }
-        let policy = compile_policy(&launch.rules, None)?;
+        let policy = compile_policy(
+            &launch.rules,
+            launch.gateway.as_ref().map(|gateway| gateway.port),
+        )?;
+        let (env, gateway_keys) = binding_env(launch)?;
+        let hosts = secret_hosts(launch, &env)?;
+        let bindings = BindingKeys {
+            gateway_env: gateway_keys,
+            secret_env: hosts.keys().cloned().collect(),
+        };
+        let binding_keys = encode(&bindings)?;
+        let declared_env = encode(&env.keys().collect::<Vec<_>>())?;
+        let declared_command = encode(&launch.command)?;
         let mut builder = Sandbox::ctx(&self.local)
             .builder(&launch.name)
             .image(reference)
@@ -225,13 +246,27 @@ impl MicrosandboxRuntime {
                     .max_tcp_connections(CONNECTION_LIMIT)
                     .max_udp_connections(CONNECTION_LIMIT)
             })
-            .envs(launch.env.clone())
+            .envs(env.clone())
             .label(MANAGED, "1")
-            .label(
-                DECLARED_ENV,
-                encode(&launch.env.keys().collect::<Vec<_>>())?,
-            )
-            .label(DECLARED_COMMAND, encode(&launch.command)?);
+            .label(DECLARED_ENV, &declared_env)
+            .label(bindings::LABEL, &binding_keys)
+            .label(DECLARED_COMMAND, &declared_command);
+        for secret in &launch.secrets {
+            builder = builder.secret(|entry| {
+                let mut entry = entry
+                    .env(&secret.env)
+                    .value(&secret.value)
+                    .require_tls_identity(true)
+                    .substitute_in_header_fields(["authorization"])
+                    .substitute_in_body(false)
+                    .substitute_in_query(false)
+                    .violation_action(microsandbox::sandbox::SecretViolationAction::BlockAndLog);
+                for host in &hosts[&secret.env] {
+                    entry = entry.allow(host);
+                }
+                entry
+            });
+        }
         if !launch.command.is_empty() {
             builder = builder
                 .entrypoint(launch.command.clone())
@@ -269,13 +304,6 @@ impl MicrosandboxRuntime {
                 "interface override",
             ),
             (network.outbound_proxy.is_some(), "outbound proxy"),
-            (
-                network
-                    .secrets
-                    .as_ref()
-                    .is_some_and(|secrets| !secrets.secrets.is_empty()),
-                "network secrets",
-            ),
             (network.trust_host_cas, "host CA trust"),
             (
                 network
@@ -294,6 +322,11 @@ impl MicrosandboxRuntime {
             ),
             (!matches_policy, "network policy"),
             (
+                config.spec.labels.get(DECLARED_ENV) != Some(&declared_env)
+                    || config.spec.labels.get(DECLARED_COMMAND) != Some(&declared_command),
+                "managed configuration ownership",
+            ),
+            (
                 config.spec.deployment_profile != DeploymentProfile::SingleTenant,
                 "deployment profile",
             ),
@@ -308,6 +341,7 @@ impl MicrosandboxRuntime {
                 settings.join(", ")
             )));
         }
+        check_effective_bindings(&config, launch, &env, &hosts, &bindings, &binding_keys)?;
         Ok(config)
     }
 
@@ -329,6 +363,7 @@ impl MicrosandboxRuntime {
         check_saved_settings(&current, &desired)?;
 
         let (cpus, memory, disk) = resources(launch)?;
+        let (launch_env, _) = binding_env(launch)?;
         let old_keys = current.spec.labels.get(DECLARED_ENV).ok_or_else(|| {
             RuntimeError::Unavailable("saved environment ownership is missing".into())
         })?;
@@ -349,11 +384,11 @@ impl MicrosandboxRuntime {
             .root_disk_size(disk)
             .label(DECLARED_ENV, &desired.spec.labels[DECLARED_ENV]);
         for key in old_keys {
-            if !launch.env.contains_key(&key) {
+            if !launch_env.contains_key(&key) {
                 modification = modification.remove_env(key);
             }
         }
-        for (key, value) in &launch.env {
+        for (key, value) in &launch_env {
             if env_now.get(key.as_str()).copied() != Some(value.as_str()) {
                 modification = modification.env(key, value);
             }
@@ -488,6 +523,79 @@ impl Runtime for MicrosandboxRuntime {
                 "sandbox stop remains unconfirmed".into(),
             )),
         }
+    }
+
+    async fn clear_bindings(&self, id: &str) -> Result<()> {
+        let record = self.record(id).await?;
+        if record.id().as_str() != id {
+            return Err(RuntimeError::Invalid(
+                "binding cleanup requires the sandbox ID".into(),
+            ));
+        }
+        let _operation = self.lock_sandbox(record.name()).await;
+        let record = record
+            .refresh()
+            .await
+            .map_err(|error| sdk_error("check sandbox before binding cleanup", error))?;
+        let stopped = |record: &SandboxRecord| {
+            if state(record.status_snapshot()) != SandboxState::Stopped {
+                return Err(RuntimeError::Conflict("sandbox is not stopped".into()));
+            }
+            Ok(())
+        };
+        stopped(&record)?;
+        let config = record
+            .config()
+            .map_err(|error| sdk_error("read saved bindings", error))?;
+        let Some(keys) = BindingKeys::from_config(&config)? else {
+            return Ok(());
+        };
+        let before = keys.present_in(&config)?;
+        let verify_inactive = |record: &SandboxRecord| -> Result<()> {
+            if let Some(active) = record
+                .active_config()
+                .map_err(|error| sdk_error("read active bindings", error))?
+                && !keys.present_in(&active)?.is_empty()
+            {
+                return Err(RuntimeError::Unavailable(
+                    "active sandbox bindings remain unconfirmed".into(),
+                ));
+            }
+            Ok(())
+        };
+        verify_inactive(&record)?;
+        if before.is_empty() {
+            return Ok(());
+        }
+        let mut modification = record.modify().next_start();
+        for key in before.gateway_env {
+            modification = modification.remove_env(key);
+        }
+        for key in before.secret_env {
+            modification = modification.remove_secret(key);
+        }
+        // The SDK retires its managed store entries on a best-effort basis.
+        // The saved and active configs confirm unbinding. P0-5 must verify
+        // host-store erasure before the launch gate can be removed.
+        modification
+            .apply()
+            .await
+            .map_err(|error| sdk_error("remove saved bindings", error))?;
+        let record = record
+            .refresh()
+            .await
+            .map_err(|error| sdk_error("verify binding cleanup", error))?;
+        stopped(&record)?;
+        verify_inactive(&record)?;
+        let config = record
+            .config()
+            .map_err(|error| sdk_error("verify saved bindings", error))?;
+        if !keys.present_in(&config)?.is_empty() {
+            return Err(RuntimeError::Unavailable(
+                "saved sandbox bindings could not be cleared".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
@@ -1099,6 +1207,8 @@ impl Drop for SdkTerminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microsandbox::SecretSource;
+    use microsandbox::sandbox::{HostPattern, SecretViolationAction};
 
     fn launch() -> LaunchConfig {
         LaunchConfig {
@@ -1106,6 +1216,158 @@ mod tests {
             image: "docker.io/library/alpine:latest".into(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_build_limits_host_access_and_injects_the_session_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let mut launch = launch();
+        launch.gateway = Some(GatewayConfig {
+            port: 41000,
+            token: "synthetic-session-token".into(),
+        });
+        launch.rules.push(NetworkRule {
+            action: NetworkAction::Allow,
+            destination: "group:public".into(),
+            protocol: None,
+            port: None,
+        });
+        let config = runtime.build_sdk_config(&launch).await.unwrap();
+        let env: BTreeMap<_, _> = config
+            .spec
+            .env
+            .iter()
+            .map(|variable| (variable.key.as_str(), variable.value.as_str()))
+            .collect();
+        assert_eq!(
+            env.get("SANDBOX_GATEWAY_URL"),
+            Some(&"http://host.microsandbox.internal:41000/v1")
+        );
+        assert!(env.get("SANDBOX_GATEWAY_TOKEN") == Some(&"synthetic-session-token"));
+        let policy = serde_json::to_value(config.spec.network.policy).unwrap();
+        assert_eq!(policy["default_egress"], "deny");
+        assert_eq!(policy["default_ingress"], "deny");
+        let rules = policy["rules"].as_array().unwrap();
+        assert_eq!(rules[4]["action"], "allow");
+        assert_eq!(rules[4]["destination"], serde_json::json!({"group":"host"}));
+        assert_eq!(rules[4]["protocols"], serde_json::json!(["tcp"]));
+        assert_eq!(
+            rules[4]["ports"],
+            serde_json::json!([{"start":41000,"end":41000}])
+        );
+        assert_eq!(rules[5]["action"], "deny");
+        assert_eq!(rules[5]["destination"], serde_json::json!({"group":"host"}));
+        assert_eq!(rules[6]["action"], "allow");
+        assert_eq!(
+            rules[6]["destination"],
+            serde_json::json!({"group":"public"})
+        );
+    }
+
+    fn with_secret() -> LaunchConfig {
+        let mut launch = launch();
+        launch.rules.push(NetworkRule {
+            action: NetworkAction::Allow,
+            destination: "receiver.example".into(),
+            protocol: Some(NetworkProtocol::Tcp),
+            port: Some(443),
+        });
+        launch.secrets.push(SecretBinding {
+            name: "test-key".into(),
+            env: "TEST_KEY".into(),
+            value: "synthetic-value".into(),
+            hosts: vec!["receiver.example".into()],
+        });
+        launch
+    }
+
+    #[tokio::test]
+    async fn secret_build_limits_substitution_to_verified_https_authorization() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let config = runtime.build_sdk_config(&with_secret()).await.unwrap();
+        assert!(config.spec.env.iter().all(|env| env.key != "TEST_KEY"));
+        let network = config.spec.network;
+        let tls = network.tls.unwrap();
+        assert!(
+            network.strict && tls.enabled && tls.verify_upstream && tls.block_quic_on_intercept
+        );
+        assert_eq!(tls.intercepted_ports, [443]);
+        assert!(tls.bypass.is_empty() && tls.scoped_verify_upstream.is_empty());
+        let bound = network.secrets.unwrap();
+        assert_eq!(bound.violation_action, SecretViolationAction::BlockAndLog);
+        assert_eq!(bound.secrets.len(), 1);
+        let secret = &bound.secrets[0];
+        assert_eq!(secret.env_var, "TEST_KEY");
+        assert!(secret.value.as_str() == "synthetic-value");
+        assert!(secret.require_tls_identity && secret.passthrough_hosts.is_empty());
+        assert_eq!(
+            secret.allowed_hosts,
+            [HostPattern::Exact("receiver.example".into())]
+        );
+        assert!(secret.substitution.headers);
+        assert_eq!(secret.substitution.header_fields, ["authorization"]);
+        assert!(!secret.substitution.body && !secret.substitution.query);
+    }
+
+    #[tokio::test]
+    async fn secret_build_rejects_relaxed_effective_tls_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let launch = with_secret();
+        let mut config = runtime.build_sdk_config(&launch).await.unwrap();
+        config.spec.network.tls.as_mut().unwrap().verify_upstream = false;
+        let owned = BindingKeys::from_config(&config).unwrap().unwrap();
+        let encoded = &config.spec.labels[bindings::LABEL];
+        let env = BTreeMap::new();
+        let hosts = secret_hosts(&launch, &env).unwrap();
+        assert!(matches!(
+            check_effective_bindings(&config, &launch, &env, &hosts, &owned, encoded),
+            Err(RuntimeError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn secret_build_rejects_wildcard_destinations() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let mut launch = with_secret();
+        launch.secrets[0].hosts = vec!["*.receiver.example".into()];
+        assert!(matches!(
+            runtime.build_sdk_config(&launch).await,
+            Err(RuntimeError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_selects_labeled_bindings_only() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let mut launch = with_secret();
+        launch
+            .env
+            .insert("PROJECT_SETTING".into(), "fixture".into());
+        launch.gateway = Some(GatewayConfig {
+            port: 41000,
+            token: "synthetic-session-token".into(),
+        });
+        let mut config = runtime.build_sdk_config(&launch).await.unwrap();
+        let secrets = &mut config.spec.network.secrets.as_mut().unwrap().secrets;
+        let mut other = secrets[0].clone();
+        other.env_var = "EXTERNAL_KEY".into();
+        other.value.clear();
+        other.source = Some(SecretSource::store("user/fixture"));
+        secrets.push(other);
+        let owned = BindingKeys::from_config(&config).unwrap().unwrap();
+        let bindings = owned.present_in(&config).unwrap();
+        assert_eq!(
+            bindings.gateway_env,
+            BTreeSet::from(["SANDBOX_GATEWAY_TOKEN".into(), "SANDBOX_GATEWAY_URL".into()])
+        );
+        assert_eq!(bindings.secret_env, BTreeSet::from(["TEST_KEY".into()]));
+        config.spec.labels.remove(MANAGED);
+        assert!(BindingKeys::from_config(&config).unwrap().is_none());
     }
 
     #[tokio::test]
