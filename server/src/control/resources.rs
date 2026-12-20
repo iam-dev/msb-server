@@ -1,4 +1,5 @@
 use super::*;
+use crate::retention::retention_days;
 const KINDS: [&str; 5] = ["templates", "policies", "providers", "models", "secrets"];
 #[derive(Clone, Copy)]
 struct Kind(&'static str);
@@ -575,7 +576,9 @@ pub(super) async fn read_settings(
     Extension(p): Extension<Principal>,
 ) -> Reply {
     admin(&p)?;
-    c.app.store.read(|db| settings(db).map(Json))
+    c.app
+        .store
+        .read(|db| Ok(Json(c.app.retention_overrides.response(settings(db)?)?)))
 }
 pub(super) async fn update_settings(
     Extension(c): Extension<C>,
@@ -586,6 +589,27 @@ pub(super) async fn update_settings(
         let p = recheck(&c, tx, &cred)?;
         admin(&p)?;
         let mut s = settings(tx)?;
+        let version = num(&s, "version");
+        let fields = c.app.retention_overrides.fields();
+        if fields.iter().any(|(field, _)| v.get(field.days).is_some())
+            && v["version"].as_u64() != Some(version)
+        {
+            return Err(Fault::conflict(
+                "settings version is missing or out of date",
+            ));
+        }
+        let mut audit = event(&p, "settings.update", "default");
+        for (field, pinned) in fields {
+            if let Some(value) = v.get(field.days) {
+                if pinned.is_some() {
+                    return Err(Fault::conflict("retention is managed by a host flag"));
+                }
+                let days =
+                    retention_days(value).ok_or_else(|| Fault::bad("invalid retention days"))?;
+                s[field.days] = json!(days.get());
+                audit = audit.with_version(field.days, &days.to_string());
+            }
+        }
         for key in [
             "max_sandboxes",
             "max_cpu",
@@ -603,9 +627,10 @@ pub(super) async fn update_settings(
                 s[key] = val.clone();
             }
         }
-        s["version"] = json!(num(&s, "version") + 1);
+        let version = version + 1;
+        s["version"] = json!(version);
         append(tx, "settings", &s, None, false)?;
-        record(tx, &event(&p, "settings.update", "default"))?;
-        Ok(Json(s))
+        record(tx, &audit.with_version("settings", &version.to_string()))?;
+        Ok(Json(c.app.retention_overrides.response(s)?))
     })
 }

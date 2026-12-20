@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroU32,
     path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -23,10 +24,12 @@ pub mod audit;
 mod auth;
 pub mod authz;
 mod password;
+mod retention;
 pub mod store;
 
 pub use auth::Credential;
 
+use retention::RetentionOverrides;
 use store::Store;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,6 +60,7 @@ pub struct Principal {
 pub struct AppState {
     pub store: Store,
     pub mode: Mode,
+    retention_overrides: RetentionOverrides,
     security: Arc<Security>,
     on_disable: Arc<std::sync::OnceLock<Box<dyn Fn(&[String]) + Send + Sync>>>,
 }
@@ -108,9 +112,29 @@ impl AppState {
         Ok(Self {
             store,
             mode,
+            retention_overrides: Default::default(),
             security,
             on_disable: Default::default(),
         })
+    }
+
+    pub fn with_audit_retention_overrides(
+        mut self,
+        general: Option<NonZeroU32>,
+        gateway: Option<NonZeroU32>,
+    ) -> Self {
+        self.retention_overrides = RetentionOverrides { general, gateway };
+        self
+    }
+
+    pub fn maintain_audit(&self, as_of: SystemTime) -> Result<()> {
+        let as_of = i64::try_from(as_of.duration_since(UNIX_EPOCH)?.as_secs())?;
+        if let Err(error) = self.store.retry_fallback() {
+            tracing::warn!(%error, "audit fallback replay will retry");
+        }
+        self.store
+            .prune_retained_audit(as_of, self.retention_overrides)?;
+        Ok(())
     }
 
     pub fn local_token(&self) -> Option<&str> {

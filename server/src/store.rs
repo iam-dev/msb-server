@@ -13,11 +13,14 @@ use rusqlite::{
     backup::{Backup, StepResult},
     params,
 };
+use serde_json::{Value, json};
 
 use crate::{
     ApiError, Mode, Principal,
     audit::{self, AuditEvent, MAX_AUDIT_PAGE_SIZE},
-    now, password, uuid,
+    now, password,
+    retention::RetentionOverrides,
+    uuid,
 };
 
 const AUTH_MIGRATION: &str = include_str!("../migrations/auth-001.sql");
@@ -25,6 +28,59 @@ pub const DATABASE_NAME: &str = "control.sqlite3";
 const FALLBACK_PREFIX: &str = "audit-fallback";
 const CATALOG_MARKER: &str = ".msb-server-catalog";
 const CATALOG_LOCK: &str = ".msb-server.lock";
+const DAY_SECONDS: i64 = 86_400;
+
+pub(crate) fn settings(db: &Connection) -> rusqlite::Result<Value> {
+    let unexpected_id: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resources WHERE kind='settings' AND id<>'default')",
+        [],
+        |row| row.get(0),
+    )?;
+    if unexpected_id {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let saved: Option<(i64, String, bool)> = db
+        .query_row(
+            "SELECT version,body,deleted FROM resources WHERE kind='settings' AND id='default'
+             ORDER BY version DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((version, body, deleted)) = saved else {
+        return Ok(json!({
+            "id":"default", "version":0, "max_cpu":16, "max_memory_mb":32768,
+            "max_sandboxes":16, "max_per_user":4, "max_disk_mb":262144
+        }));
+    };
+    let settings: Value = serde_json::from_str(&body).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    if deleted
+        || version <= 0
+        || settings["id"] != "default"
+        || settings["version"].as_i64() != Some(version)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(settings)
+}
+
+fn prune_audit(
+    tx: &Transaction<'_>,
+    general_before: i64,
+    gateway_before: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM audit_events WHERE
+         (action = 'gateway.call' AND time < ?1) OR (action <> 'gateway.call' AND time < ?2)",
+        params![gateway_before, general_before],
+    )?;
+    if tx.table_exists(None, "refusals")? {
+        tx.execute("DELETE FROM refusals WHERE time < ?", [general_before])?;
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
@@ -343,15 +399,33 @@ impl Store {
     }
 
     pub fn prune_audit(&self, general_days: u32, gateway_days: u32) -> rusqlite::Result<()> {
-        let now = now();
-        let general_before = now - i64::from(general_days) * 86_400;
-        let gateway_before = now - i64::from(gateway_days) * 86_400;
         self.write(|tx| {
-            tx.execute("DELETE FROM audit_events WHERE
-                (action = 'gateway.call' AND time < ?1) OR (action <> 'gateway.call' AND time < ?2)", params![gateway_before,general_before])?;
-            if tx.table_exists(None, "refusals")? {
-                tx.execute("DELETE FROM refusals WHERE time < ?", [general_before])?;
-            }
+            let as_of = now();
+            prune_audit(
+                tx,
+                as_of - i64::from(general_days) * DAY_SECONDS,
+                as_of - i64::from(gateway_days) * DAY_SECONDS,
+            )
+        })
+    }
+
+    pub(crate) fn prune_retained_audit(
+        &self,
+        as_of: i64,
+        overrides: RetentionOverrides,
+    ) -> Result<()> {
+        self.write(|tx| {
+            let saved = settings(tx).context("read saved settings")?;
+            let (general_days, gateway_days) = overrides
+                .effective_days(&saved)
+                .context("read effective audit retention windows")?;
+            let general_before = as_of - i64::from(general_days) * DAY_SECONDS;
+            let gateway_before = as_of - i64::from(gateway_days) * DAY_SECONDS;
+            prune_audit(tx, general_before, gateway_before)?;
+            tx.execute(
+                "DELETE FROM gateway_calls WHERE started < ? AND outcome <> 'pending'",
+                [gateway_before],
+            )?;
             Ok(())
         })
     }

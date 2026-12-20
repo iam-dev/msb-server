@@ -1,9 +1,10 @@
 use std::{
     io::{IsTerminal, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -79,10 +80,12 @@ struct RunOptions {
     /// Override the microsandbox home.
     #[arg(long)]
     runtime_home: Option<PathBuf>,
-    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u32).range(1..))]
-    audit_retention_days: u32,
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
-    gateway_audit_retention_days: u32,
+    /// Pin the general audit retention window (days) for this process.
+    #[arg(long)]
+    audit_retention_days: Option<NonZeroU32>,
+    /// Pin the gateway audit retention window (days) for this process.
+    #[arg(long)]
+    gateway_audit_retention_days: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -186,22 +189,19 @@ async fn run(
         };
         format!("{scheme}://{address}")
     });
-    let state = AppState::open(path, mode, origin)?;
+    let state = AppState::open(path, mode, origin)?.with_audit_retention_overrides(
+        options.audit_retention_days,
+        options.gateway_audit_retention_days,
+    );
     let router = application(state.clone(), &options, data_dir).await?;
-    let general_days = options.audit_retention_days;
-    let gateway_days = options.gateway_audit_retention_days;
-    let store = state.store.clone();
+    let worker_state = state.clone();
     let maintenance = tokio::spawn(async move {
         let mut tick = time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
-            let store = store.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                store.retry_fallback()?;
-                store.prune_audit(general_days, gateway_days)?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await;
+            let state = worker_state.clone();
+            let result =
+                tokio::task::spawn_blocking(move || state.maintain_audit(SystemTime::now())).await;
             match result {
                 Ok(Ok(())) => (),
                 Ok(Err(error)) => tracing::warn!(%error, "audit maintenance will retry"),

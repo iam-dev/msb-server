@@ -4,6 +4,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(super) use crate::store::settings;
+
 pub(super) const OVERVIEW_REFUSALS: &str = "((action = 'gateway.refuse' AND outcome = 'deny')
     OR (action = 'sandbox.start' AND outcome = 'denied'))";
 
@@ -57,9 +59,6 @@ pub fn get(db: &Connection, kind: &str, id: &str) -> Result<Value> {
         return Err(Fault::missing());
     }
     decode(data)
-}
-pub fn settings(db: &Connection) -> Result<Value> {
-    Ok(records(db,"settings")?.pop().unwrap_or_else(||json!({"id":"default","version":0,"max_cpu":16,"max_memory_mb":32768,"max_sandboxes":16,"max_per_user":4,"max_disk_mb":262144})))
 }
 pub fn boxes(db: &Connection) -> Result<Vec<Value>> {
     let mut s = db.prepare("SELECT body FROM instances ORDER BY rowid DESC")?;
