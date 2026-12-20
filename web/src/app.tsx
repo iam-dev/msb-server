@@ -11,12 +11,12 @@ import { Empty, ErrorMessage, Loading } from '@/components/ui/display'
 import { Field, Input } from '@/components/ui/form'
 import { Users } from '@/pages/administration'
 import { Audit } from '@/pages/audit'
-import { Images } from '@/pages/images'
 import { Overview } from '@/pages/overview'
 import { Policies } from '@/pages/policies'
 import { Gateway, Models, Secrets, Templates } from '@/pages/resources'
 import { SandboxDetail, Sandboxes } from '@/pages/sandboxes'
 
+const Images = lazy(() => import('@/pages/images'))
 const Settings = lazy(() => import('@/pages/settings'))
 const start = startupContext()
 const currentPath = () => location.pathname.replace(/\/$/, '') + location.search || '/'
@@ -176,7 +176,7 @@ function View({ path, user, mode }: { path: string; user: Session; mode: Mode })
         return <Empty title="Sandbox unavailable" />
       }
     }
-    case '/images': return <Images />
+    case '/images': return <Suspense fallback={<Loading />}><Images /></Suspense>
     case '/models': return <Models />
     case '/gateway': return <Gateway />
     case '/templates': return <Templates />
