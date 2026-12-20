@@ -212,8 +212,10 @@ async fn run(
     tracing::info!(%address, mode = mode.as_str(), "control server is listening");
     if let Some(token) = state.local_token() {
         let browser_url = format!("{}/#token={token}", state.public_origin());
-        if no_open || !open_browser(&browser_url) {
+        if no_open {
             println!("{browser_url}");
+        } else {
+            open_browser(browser_url);
         }
     }
     let result = axum::serve(listener, router)
@@ -275,19 +277,23 @@ fn read_password(from_stdin: bool) -> Result<String> {
     Ok(password)
 }
 
-fn open_browser(url: &str) -> bool {
-    let browser = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    Command::new(browser)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn open_browser(url: String) {
+    std::thread::spawn(move || {
+        let browser = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let result = Command::new(browser)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !result.is_ok_and(|status| status.success()) {
+            println!("{url}");
+        }
+    });
 }
 
 async fn shutdown_signal() {
