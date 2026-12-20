@@ -115,6 +115,132 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
   await expect.poll(() => resize ? JSON.parse(String(resize)).cols : 0).toBeGreaterThan(0)
 })
 
+test('sandbox logs show only the selected sandbox’s server refusals', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  const secondSandbox = { ...ownSandbox, id: 'second', name: 'second-workspace' }
+  await page.route('**/api/v1/sandboxes', (route) => route.fulfill({ json: [ownSandbox, secondSandbox] }))
+  await page.route('**/api/v1/sandboxes/second', (route) => route.fulfill({ json: secondSandbox }))
+  const guestText = '<strong>gateway.refuse: message printed by the guest</strong>'
+  await page.route('**/api/v1/sandboxes/workspace/logs', (route) =>
+    route.fulfill({ contentType: 'text/plain', body: guestText }))
+  let releaseRefusals!: () => void
+  const heldRefusals = new Promise<void>((resolve) => { releaseRefusals = resolve })
+  await page.route('**/api/v1/sandboxes/workspace/gateway-refusals', async (route) => {
+    await heldRefusals
+    await route.fulfill({ json: [
+      { time: 1773915602, reason: 'model allowance exhausted' },
+      { time: 1773915602, reason: 'invalid gateway request' },
+      { time: 1773915600, reason: 'gateway access denied' },
+    ] })
+  })
+  await page.route('**/api/v1/sandboxes/second/logs', (route) =>
+    route.fulfill({ contentType: 'text/plain', body: '' }))
+  await page.route('**/api/v1/sandboxes/second/gateway-refusals', (route) => route.fulfill({ json: [] }))
+
+  try {
+    await page.goto('/sandboxes/workspace')
+    await page.getByRole('button', { name: 'Logs', exact: true }).click()
+    await expect(page.getByText(guestText, { exact: true })).toBeVisible()
+    await expect(page.getByRole('status').filter({ hasText: 'Loading gateway refusals' })).toBeVisible()
+  } finally {
+    releaseRefusals()
+  }
+  const refusals = page.getByRole('table', { name: 'Gateway refusals' })
+  await expect(refusals.getByRole('cell').and(refusals.getByText(/gateway|allowance/))).toHaveText([
+    'model allowance exhausted', 'invalid gateway request', 'gateway access denied',
+  ], { timeout: 5000 })
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+
+  await page.getByRole('main').getByRole('link', { name: 'Sandboxes', exact: true }).click()
+  await page.getByRole('link', { name: 'second-workspace' }).click()
+  await page.getByRole('button', { name: 'Logs', exact: true }).click()
+  await expect(page.getByText('No gateway refusals', { exact: true })).toBeVisible()
+  await expect(page.getByText('No log output', { exact: true })).toBeVisible()
+  await expect(page.getByText('model allowance exhausted', { exact: true })).toHaveCount(0)
+})
+
+test('sandbox logs report runtime and gateway errors independently', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let runtimeFails = true
+  let gatewayFails = false
+  await page.route('**/api/v1/sandboxes/workspace/logs', (route) => runtimeFails
+    ? route.fulfill({ status: 409, json: { error: 'Runtime logs unavailable' } })
+    : route.fulfill({ contentType: 'text/plain', body: 'Runtime output recovered' }))
+  await page.route('**/api/v1/sandboxes/workspace/gateway-refusals', (route) => gatewayFails
+    ? route.fulfill({ status: 403, json: { error: 'Refusal history unavailable' } })
+    : route.fulfill({ json: [{ time: 1773915600, reason: 'invalid gateway request' }] }))
+
+  await page.clock.install()
+  await page.goto('/sandboxes/workspace')
+  await page.getByRole('button', { name: 'Logs', exact: true }).click()
+  const alert = page.getByRole('alert')
+  await expect(alert).toContainText('Runtime logs unavailable', { timeout: 5000 })
+  await expect(page.getByRole('cell', { name: 'invalid gateway request' })).toBeVisible()
+
+  runtimeFails = false
+  await alert.getByRole('button', { name: 'Retry' }).click()
+  await expect(page.getByText('Runtime output recovered', { exact: true })).toBeVisible()
+  gatewayFails = true
+  await page.clock.fastForward(3100)
+  await expect(alert).toContainText('Refusal history unavailable')
+  await expect(page.getByText('Runtime output recovered', { exact: true })).toBeVisible()
+  await expect(page.getByRole('table', { name: 'Gateway refusals' })).toHaveCount(0)
+  await expect(page.getByText('No gateway refusals', { exact: true })).toHaveCount(0)
+
+  gatewayFails = false
+  await alert.getByRole('button', { name: 'Retry' }).click()
+  await expect(page.getByRole('cell', { name: 'invalid gateway request' })).toBeVisible()
+  await expect(alert).toHaveCount(0)
+})
+
+test('sandbox logs pause and resume both refreshes together', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let logOutput = 'Initial runtime message'
+  let refusalReason = 'gateway access denied'
+  let unavailable = false
+  let logReads = 0
+  let refusalReads = 0
+  await page.route('**/api/v1/sandboxes/workspace/logs', (route) => {
+    logReads += 1
+    return unavailable ? route.fulfill({ status: 503, json: { error: 'Runtime logs unavailable' } })
+      : route.fulfill({ contentType: 'text/plain', body: logOutput })
+  })
+  await page.route('**/api/v1/sandboxes/workspace/gateway-refusals', (route) => {
+    refusalReads += 1
+    return unavailable ? route.fulfill({ status: 503, json: { error: 'Refusal history unavailable' } })
+      : route.fulfill({ json: [{ time: 1773915600, reason: refusalReason }] })
+  })
+
+  await page.clock.install()
+  await page.goto('/sandboxes/workspace')
+  await page.getByRole('button', { name: 'Logs', exact: true }).click()
+  await expect(page.getByText('Initial runtime message', { exact: true })).toBeVisible()
+  await expect(page.getByRole('cell', { name: 'gateway access denied' })).toBeVisible({ timeout: 5000 })
+
+  const firstReads = [logReads, refusalReads]
+  unavailable = true
+  const failedResponses = Promise.all(['/logs', '/gateway-refusals'].map((suffix) =>
+    page.waitForResponse((response) => response.url().endsWith(suffix) && response.status() === 503)))
+  await page.clock.fastForward(3100)
+  await failedResponses
+  await page.getByRole('button', { name: 'Pause refresh' }).click()
+  unavailable = false
+  logOutput = 'Updated runtime message'
+  refusalReason = 'model allowance exhausted'
+  await page.clock.fastForward(9000)
+  const alerts = page.getByRole('alert')
+  await expect(alerts.filter({ hasText: 'Runtime logs unavailable' })).toBeVisible()
+  await expect(alerts.filter({ hasText: 'Refusal history unavailable' })).toBeVisible()
+  expect([logReads, refusalReads]).toEqual(firstReads.map((reads) => reads + 1))
+  await expect(page.getByText('Initial runtime message', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('table', { name: 'Gateway refusals' })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Resume refresh' }).click()
+  await page.clock.fastForward(3100)
+  await expect(page.getByText('Updated runtime message', { exact: true })).toBeVisible()
+  await expect(page.getByRole('cell', { name: 'model allowance exhausted' })).toBeVisible()
+})
+
 test('switching origins cancels a late overview and closes the old terminal', async ({ context, page }) => {
   const secondOrigin = 'http://127.0.0.1:4174'
   const refusal = overview.refusals[0]

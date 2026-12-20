@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { ColumnDef } from '@tanstack/react-table'
 import { ArrowLeft, Box, Clock, Folder, Play, Plus, RotateCcw, Search, ShieldCheck, Square, Terminal as TerminalIcon, Trash2 } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
-import { type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
+import { type GatewayRefusal, type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
 import { granted, Link, sandboxAvailability, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
 import { dateTime, memory, number } from '@/lib/utils'
+import { DataTable } from '@/components/data-table'
 import { restartOutdatedPath, useSandboxBatch } from '@/components/sandbox-batch'
 import { SandboxFiles } from '@/components/files'
 import { SandboxForm } from '@/components/sandbox-form'
@@ -206,16 +208,48 @@ function Detail({ term, value }: { term: string; value: unknown }) {
   return <div><dt>{term}</dt><dd>{typeof value === 'string' || typeof value === 'number' ? value || (value === 0 ? '0' : '—') : '—'}</dd></div>
 }
 
+const refusalColumns: ColumnDef<GatewayRefusal>[] = [
+  { accessorKey: 'time', header: 'Time', enableSorting: false,
+    cell: ({ row }) => <time>{dateTime(row.original.time)}</time> },
+  { accessorKey: 'reason', header: 'Reason', enableSorting: false },
+]
+
 function SandboxLogs({ endpoint }: { endpoint: string }) {
   const { api } = useDashboard()
   const [follow, setFollow] = useState(true)
-  const route = endpoint + '/logs'
-  const logs = useQuery({ queryKey: [route], queryFn: ({ signal }) =>
-    api.request<string>(route, { response: 'text', signal }), refetchInterval: follow ? 3000 : false })
-  return <Panel title="Sandbox logs" action={<Button variant="secondary" size="sm" onClick={() => setFollow(!follow)}>{follow ? 'Pause refresh' : 'Resume refresh'}</Button>}>
-    <ErrorMessage error={logs.error} retry={() => void logs.refetch()} />
-    {logs.isPending ? <Loading /> : logs.data ? <pre className="log-output">{logs.data}</pre> : !logs.error && <Empty title="No log output" />}
-  </Panel>
+  const logRoute = endpoint + '/logs'
+  const refusalRoute = endpoint + '/gateway-refusals'
+  const refresh = {
+    refetchInterval: follow ? 3000 : false,
+    refetchOnWindowFocus: follow,
+    refetchOnReconnect: follow,
+    retry: false,
+  } as const
+  const logs = useQuery({
+    queryKey: [logRoute], queryFn: ({ signal }) => api.request<string>(logRoute, { response: 'text', signal }), ...refresh,
+  })
+  const refusals = useQuery({
+    queryKey: [refusalRoute], queryFn: ({ signal }) => api.request<GatewayRefusal[]>(refusalRoute, { signal }), ...refresh,
+  })
+  const refreshLabel = follow ? 'Pause refresh' : 'Resume refresh'
+
+  return <>
+    <Panel title="Sandbox logs" description="Guest runtime output" action={
+      <Button variant="secondary" size="sm" aria-label={`${refreshLabel} for logs and gateway refusals`}
+        onClick={() => setFollow((value) => !value)}>{refreshLabel}</Button>
+    }>
+      {logs.isPending ? <Loading>Loading runtime logs…</Loading> : logs.error
+        ? <ErrorMessage error={logs.error} retry={() => void logs.refetch()} />
+        : logs.data ? <pre className="log-output">{logs.data}</pre> : <Empty title="No log output" />}
+    </Panel>
+    <Panel title="Gateway refusals" description="Refusals recorded by the server">
+      {refusals.isPending ? <Loading>Loading gateway refusals…</Loading> : refusals.error
+        ? <ErrorMessage error={refusals.error} retry={() => void refusals.refetch()} />
+        : refusals.data.length > 0
+          ? <DataTable data={refusals.data} label="Gateway refusals" empty="No gateway refusals" columns={refusalColumns} />
+          : <Empty title="No gateway refusals" />}
+    </Panel>
+  </>
 }
 
 export function RuleList({ rules }: { rules: Rule[] }) {

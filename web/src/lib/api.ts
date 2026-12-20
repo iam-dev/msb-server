@@ -67,6 +67,7 @@ export type NewSandbox = {
   name: string; template_id: string; model?: string; cpu?: number; memory_mb?: number
   mounts?: { host: string; guest: string }[]
 }
+export type GatewayRefusal = { time: number; reason: string }
 export type FileEntry = { name: string; size: number; directory: boolean }
 export type Image = {
   reference: string; digest: string; size: number; architecture: string
