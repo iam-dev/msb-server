@@ -116,6 +116,11 @@ enum Sandbox {
     Stop {
         id: String,
     },
+    /// Request cancellation of a pending managed launch.
+    Cancel {
+        id: String,
+        launch_id: String,
+    },
     Delete {
         id: String,
     },
@@ -517,6 +522,11 @@ async fn main() -> Result<()> {
             Sandbox::Show { id } => ("GET", format!("sandboxes/{}", segment(&id)?), None),
             Sandbox::Start { id } => ("POST", format!("sandboxes/{}/start", segment(&id)?), None),
             Sandbox::Stop { id } => ("POST", format!("sandboxes/{}/stop", segment(&id)?), None),
+            Sandbox::Cancel { id, launch_id } => (
+                "POST",
+                format!("sandboxes/{}/cancel", segment(&id)?),
+                Some(json!({"launch_id": launch_id})),
+            ),
             Sandbox::Logs { id } => ("GET", format!("sandboxes/{}/logs", segment(&id)?), None),
             Sandbox::GatewayRefusals { id } => (
                 "GET",
