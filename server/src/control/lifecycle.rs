@@ -42,6 +42,11 @@ fn model_for(db: &Connection, p: &Principal, t: &Value, choice: &str) -> Result<
             return Ok(m);
         }
     }
+    if t["id"] == opencode::TEMPLATE_ID && strings(&t["models"]).next().is_none() {
+        return Err(Fault::bad(
+            "configure a gateway model on the OpenCode template",
+        ));
+    }
     if !choice.is_empty() || strings(&t["models"]).next().is_some() {
         return Err(Fault::bad("no granted model with enabled provider"));
     }
@@ -351,6 +356,9 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
             }
             save(tx, &b)
         })?;
+        if b["template_id"] == opencode::TEMPLATE_ID {
+            opencode::configure(&mut cfg, &b, &session);
+        }
         cfg.gateway = Some(session);
     }
     let existing = text(&old, "runtime_id");

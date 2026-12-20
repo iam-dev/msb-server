@@ -207,7 +207,7 @@ pub(super) fn definitely_denied(v: &Value, host: &str) -> bool {
         })
     })
 }
-fn domain(h: &str) -> bool {
+pub(super) fn domain(h: &str) -> bool {
     h.len() <= 253
         && h.contains('.')
         && h.split('.').all(|label| {
@@ -313,11 +313,11 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
                 return Err(Fault::bad("server images must be pinned by digest"));
             }
             let policy = get(db, "policies", text(v, "policy_id"))?;
+            check_gateway_policy(v, &policy)?;
             bindings(db, v, &policy)?;
             for id in strings(&v["models"]) {
                 get(db, "models", id)?;
             }
-            check_gateway_policy(v, &policy)?;
             if let Some(env) = v.get("env") {
                 if !env
                     .as_object()
@@ -355,6 +355,7 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
                     return Err(Fault::bad("invalid rule"));
                 }
             }
+            opencode::check_policy_change(db, v)?;
             "rules default"
         }
         "models" => {
@@ -404,6 +405,9 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
     Ok(())
 }
 pub(super) fn check_gateway_policy(t: &Value, p: &Value) -> Result<()> {
+    if t["id"] == opencode::TEMPLATE_ID {
+        return opencode::check_template(t, p);
+    }
     let broad = p["default"] == "allow"
         || p["rules"]
             .as_array()

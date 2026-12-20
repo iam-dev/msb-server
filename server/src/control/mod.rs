@@ -23,6 +23,7 @@ mod gateway;
 mod guest;
 mod lifecycle;
 mod metrics;
+mod opencode;
 mod resources;
 mod store;
 use guest::*;
@@ -132,6 +133,7 @@ pub async fn routes(
     app.store.write(|tx| -> rusqlite::Result<()> {
         migrate(tx).map_err(|_| rusqlite::Error::InvalidQuery)?;
         gateway::migrate(tx)?;
+        opencode::migrate(tx).map_err(|_| rusqlite::Error::InvalidQuery)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS runtime_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),demo INTEGER NOT NULL);")?;
         tx.execute("INSERT OR IGNORE INTO runtime_binding VALUES(1,?)",[demo])?;
         let persisted:bool=tx.query_row("SELECT demo FROM runtime_binding WHERE singleton=1",[],|row|row.get(0))?;

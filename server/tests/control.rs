@@ -16,12 +16,16 @@ struct Demo {
 }
 impl Demo {
     async fn new() -> Self {
+        Self::with_demo(true).await
+    }
+
+    async fn with_demo(demo: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::open(tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
         let extra = control::routes(
             state.clone(),
             Arc::new(FakeRuntime::default()),
-            true,
+            demo,
             true,
             Some(&[1; 32]),
         )
@@ -190,4 +194,147 @@ async fn demo_cannot_reconcile_a_live_catalog() {
         503
     );
     assert!(control::routes(state, rt, true, true, None).await.is_err());
+}
+
+#[tokio::test]
+async fn opencode_is_seeded_once_and_requires_a_model() {
+    let d = Demo::new().await;
+    let templates = d.get("/templates").await;
+    let mut template = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "opencode")
+        .expect("built-in template is available on first startup")
+        .clone();
+    assert_eq!(template["version"], 1);
+    assert_eq!(template["public"], false);
+    assert_eq!(template["models"], json!([]));
+    assert_eq!(
+        template["image"],
+        "ghcr.io/anomalyco/opencode:1.18.4@sha256:a55db0fdcaca7b28651014f2f7ff8164d6cd188fa0be2fcedf2e4222e5c3b2c9"
+    );
+    let policies = d.get("/policies").await;
+    let policy = policies
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == template["policy_id"])
+        .unwrap();
+    assert_eq!(policy["default"], "deny");
+    assert_eq!(policy["rules"], json!([]));
+
+    let input = json!({"name":"workspace","template_id":"opencode"});
+    assert_eq!(d.call("POST", "/sandboxes", input.clone()).await.0, 400);
+    assert_eq!(d.get("/sandboxes").await, json!([]));
+    let provider = d
+        .post(
+            "/providers",
+            json!({
+                "name":"Test provider", "url":"https://provider.example.org/v1", "enabled":true,
+                "key":"test-provider-key"
+            }),
+        )
+        .await;
+    let model = d.post("/models", json!({
+        "name":"Team model", "upstream":"provider/native-model", "provider_id":provider["id"]
+    })).await;
+    template["models"] = json!([model["id"]]);
+    d.ok("PUT", "/templates/opencode", template).await;
+    let b = d.post("/sandboxes", input).await;
+    assert_eq!(b["model_id"], model["id"]);
+    assert_eq!(b["state"], "running");
+    assert!(!b.to_string().contains("test-provider-key"));
+
+    let extra = control::routes(
+        d.state.clone(),
+        Arc::new(FakeRuntime::default()),
+        true,
+        true,
+        Some(&[1; 32]),
+    )
+    .await
+    .unwrap();
+    let reopened = Demo {
+        router: app(d.state.clone(), extra),
+        ..d
+    };
+    let templates = reopened.get("/templates").await;
+    assert_eq!(templates.as_array().unwrap().len(), 1);
+    assert_eq!(templates[0]["version"], 2);
+    assert_eq!(templates[0]["models"], json!([model["id"]]));
+    assert_eq!(reopened.get("/policies").await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn opencode_policy_and_launch_settings_survive_a_rename() {
+    let d = Demo::new().await;
+    let mut template = d.get("/templates").await[0].clone();
+    assert_eq!(template["id"], "opencode");
+    template["name"] = json!("Review workspace");
+    let policy = d.post("/policies", json!({"name":"Extra access","default":"deny","rules":[{"action":"allow","host":"git.example.org","port":443}]})).await;
+    template["policy_id"] = policy["id"].clone();
+    d.ok("PUT", "/templates/opencode", template.clone()).await;
+    let path = format!("/policies/{}", policy["id"].as_str().unwrap());
+    for (field, invalid) in [
+        ("default", json!("allow")),
+        ("rules", json!([{"action":"allow","host":"group:public"}])),
+    ] {
+        let mut broad = policy.clone();
+        broad[field] = invalid;
+        assert_eq!(d.call("PUT", &path, broad).await.0, 400);
+    }
+    for (field, invalid) in [
+        ("allow_broad_internet", json!(true)),
+        ("image", json!("ghcr.io/anomalyco/opencode:latest")),
+        ("env", json!({"OPENAI_API_KEY":"test-provider-key"})),
+        ("secret_ids", json!(["test-secret"])),
+        ("command", json!(["/bin/false"])),
+    ] {
+        let mut replacement = template.clone();
+        replacement[field] = invalid;
+        assert_eq!(
+            d.call("PUT", "/templates/opencode", replacement).await.0,
+            400,
+            "{field}"
+        );
+    }
+    let templates = d.get("/templates").await;
+    assert_eq!(templates[0]["name"], "Review workspace");
+    assert_eq!(templates[0]["version"], 2);
+}
+
+#[tokio::test]
+async fn opencode_keeps_live_gateway_launches_gated() {
+    let d = Demo::with_demo(false).await;
+    let mut template = d.get("/templates").await[0].clone();
+    let provider = d
+        .post(
+            "/providers",
+            json!({
+                "name":"Test provider", "url":"https://provider.example.org/v1", "enabled":true,
+                "key":"test-provider-key"
+            }),
+        )
+        .await;
+    let model = d.post("/models", json!({
+        "name":"Team model", "upstream":"provider/native-model", "provider_id":provider["id"]
+    })).await;
+    template["models"] = json!([model["id"]]);
+    d.ok("PUT", "/templates/opencode", template).await;
+    let (status, error) = d
+        .call(
+            "POST",
+            "/sandboxes",
+            json!({"name":"workspace","template_id":"opencode"}),
+        )
+        .await;
+    assert_eq!(status, 503);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("live proof approval")
+    );
+    assert_eq!(d.get("/sandboxes").await, json!([]));
 }
