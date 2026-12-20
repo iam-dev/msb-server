@@ -54,7 +54,7 @@ print.
 | Job | Runs |
 |---|---|
 | `verify` | Dashboard tests and build, SDK import boundary, locked Rust workspace tests, embedded server and CLI build, demo smoke tests and Playwright |
-| `build` | Release workspace builds on Ubuntu x86_64, Ubuntu arm64 and macOS 15. Uploads `msb-server`, `msbctl` and `msb-proofs` together for each runner |
+| `build` | Release builds on Linux x86_64, Linux arm64 and macOS arm64. Each runner extracts its archive outside the checkout, starts `msb-proofs --help` and runs both demo modes with the packaged server and CLI before upload. The smoke test fetches the JavaScript and CSS referenced by the embedded dashboard and verifies their content types. |
 
 A successful CI run covers the software checks. Live guest behavior still needs
 the [hardware campaign](../user-guide/getting-started.md).

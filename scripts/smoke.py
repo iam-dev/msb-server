@@ -1,6 +1,7 @@
 """Exercise the built dashboard and CLI on disposable team and local instances."""
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -10,12 +11,26 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-binaries = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug').resolve()
-server = binaries / 'msb-server'
-client = binaries / 'msbctl'
+
+def check_dashboard(origin):
+    with urlopen(origin + '/', timeout=10) as res:
+        assert res.headers.get_content_type() == 'text/html'
+        page = res.read().decode('utf-8')
+    assert 'id="root"' in page
+    # Match the entry files emitted by Vite. Check the actual hashed paths in
+    # the packaged HTML, independent of any build directory on this machine.
+    entries = re.findall(r'(?:src|href)="(/assets/[^"/]+[.](?:js|css))"', page)
+    expected = {'.js': {'application/javascript', 'text/javascript'}, '.css': {'text/css'}}
+    assert {Path(entry).suffix for entry in entries} == set(expected), entries
+    for entry in entries:
+        with urlopen(origin + entry, timeout=10) as res:
+            assert res.headers.get_content_type() in expected[Path(entry).suffix], entry
+            assert res.read().strip(), entry
 
 
-def run(directory, mode):
+def run(directory, mode, binaries):
+    server = binaries / 'msb-server'
+    client = binaries / 'msbctl'
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -57,8 +72,7 @@ def run(directory, mode):
                 time.sleep(.1)
         else:
             raise TimeoutError('no API response')
-        with urlopen(url + '/') as res:
-            assert b'id="root"' in res.read()
+        check_dashboard(url)
         cli('instance', mode, url)
         if mode == 'local':
             token = process.stdout.readline().strip().split('#token=')[1]
@@ -164,6 +178,7 @@ def run(directory, mode):
 
 
 if __name__ == '__main__':
+    binaries = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug').resolve()
     with tempfile.TemporaryDirectory() as tmp:
         for mode in ('local', 'serve'):
-            run(Path(tmp), mode)
+            run(Path(tmp), mode, binaries)

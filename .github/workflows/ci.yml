@@ -50,6 +50,13 @@ jobs:
         working-directory: web
       - run: MSB_REQUIRE_DASHBOARD=1 cargo build --release --workspace --locked
       - run: tar -C target/release -czf "$GITHUB_WORKSPACE/msb.tar.gz" msb-proofs msb-server msbctl
+      - name: Test the packaged binaries outside the checkout
+        run: |
+          package=$(mktemp -d "$RUNNER_TEMP/msb-package.XXXXXX")
+          tar -xzf "$GITHUB_WORKSPACE/msb.tar.gz" -C "$package"
+          cd "$package"
+          ./msb-proofs --help
+          python3 "$GITHUB_WORKSPACE/scripts/smoke.py" "$package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: msb-${{ matrix.runner }}
