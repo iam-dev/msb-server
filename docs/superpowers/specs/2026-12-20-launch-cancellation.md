@@ -11,3 +11,7 @@
 ## Invariants
 
 Persist Stopping with an unconfirmed stop without waiting for the runtime operation lock. Audit the actor and target using the revocation fallback. The activation transaction must observe the cancellation and refuse activation. Never release a reservation or port early, delete a workspace, or interrupt SDK work by dropping its future. Roll back proven pre-dispatch failures. If creation returns a VM, stop it and clear bindings through the existing cleanup path. Preserve quarantine on unknown outcomes. Gateway requests require a running sandbox. A stale cancel must never affect a replacement listener. Keep external workloads, live launch gates and ordinary Stop semantics unchanged.
+
+## Inventory availability
+
+Pending attempts must remain discoverable even if a different sandbox has unusually large usage. SQLite integer sums can overflow across multiple provider observations. Sum each sandbox's prompt and completion counts independently using saturating unsigned arithmetic, matching model and session counters. Preserve the existing request window and owner checks.
