@@ -33,7 +33,7 @@ Accepted cancellation prevents the launch from becoming active. While runtime wo
 
 `GET /models` returns the caller's rolling 24-hour usage for each granted model, including when the caller is an admin. The server counts admitted calls in `requests_used` and charged tokens in `used`. A pending call counts as one request and reserves its token budget. The corresponding per-user caps are `request_limit` and `daily_limit`. Zero means unlimited. The server omits private configuration and grant lists for regular users.
 
-`GET /gateway` reports admitted calls started in the past 60 seconds in `requests_last_minute`. The `requests` and `errors` counters cover the past 24 hours. Pending calls count toward requests and successful calls never count as errors. A refusal before admission does not increment either counter. Admins see instance totals and other callers see only their own activity. After a clock rollback the 24-hour totals still include later timestamps to match quota enforcement. The minute count excludes future timestamps.
+`GET /gateway` reports admitted calls started in the past 60 seconds in `requests_last_minute`. The `requests` and `errors` counters cover the past 24 hours. Pending calls count toward requests. Interrupted calls count toward both requests and errors. Successful calls never count as errors. A refusal before admission does not increment either counter. Admins see instance totals and other callers see only their own activity. After a clock rollback the 24-hour totals still include later timestamps to match quota enforcement. The minute count excludes future timestamps.
 
 ## Sandbox logs
 
@@ -58,6 +58,23 @@ Only administrators of a team instance can use these endpoints. Local mode has n
 - `GET /quotas` returns `{"users":{},"groups":{}}` with explicit limits keyed by user or group ID in the corresponding object.
 - `PUT /quotas/users/{id}` and `PUT /quotas/groups/{id}` replace all explicit limits for one subject. For example, `{"count":3,"memory_mb":4096}` sets two limits and clears any prior CPU and disk overrides. An empty object clears all overrides. The response is the saved limits object.
 - The allowed keys are `count`, `cpu`, `memory_mb` and `disk_mb`. Values are integers from 1 to 1,000,000,000. For each resource the server uses the owner's explicit limit, then the largest applicable group limit, then the per-user default. Host ceilings still apply. Group limits apply to each member separately.
+
+## Audit retention settings
+
+Administrators in both modes can read and update `/settings`. The response includes the capacity fields, an integer `version` and the following effective policy.
+
+| Field | Default | Scope |
+| --- | --- | --- |
+| `audit_retention_days` | 180 | General audit events, including refused launches and gateway refusals |
+| `gateway_audit_retention_days` | 30 | `gateway.call` events and settled gateway accounting records |
+| `audit_retention_locked` | false | The host sets the general window for this process |
+| `gateway_audit_retention_locked` | false | The host sets the gateway window for this process |
+
+Read the current version with `GET /settings`. Send only the changed day counts and that version in `PUT /settings`. For example, if version 7 is current, `{"version":7,"gateway_audit_retention_days":45}` changes only gateway retention. A successful response includes the new version. Capacity-only updates remain valid without a version.
+
+Each day count must be an integer between 1 and 4,294,967,295 inclusive. Invalid counts return HTTP 400. A missing or stale retention version or an attempt to write a locked field returns HTTP 409. Fetch the latest policy and review it before resubmitting. Shorter windows can permanently remove older records at the next maintenance cycle.
+
+The worker uses the event time for audit events and the request start time for gateway accounting. It deletes only records strictly older than the applicable window. Active reservations remain intact. Startup counts unfinished calls from the previous process as interrupted at their original time and charge.
 
 ## Audit history and token management
 

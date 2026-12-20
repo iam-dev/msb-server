@@ -47,7 +47,7 @@ that each test starts from an empty instance.
 | Test under `web/journeys/` | What the browser verifies |
 | --- | --- |
 | `local.spec.ts` | Local launch link, cookie isolation, policy and template creation, terminal and logs, file editing across a stop and restart, deletion and sign-out |
-| `admin.spec.ts` | Admin and member sign-in in separate browser contexts, membership, capacity refusal, template grants, policy history, stopping another user's sandbox, account disablement and audit |
+| `admin.spec.ts` | Admin and member sign-in in separate browser contexts, membership, retention confirmation and reload, capacity refusal, template grants, policy history, stopping another user's sandbox, account disablement and audit |
 | `gateway.spec.ts` | Write-only provider credentials, model limits, template selection, active sessions, revocation, stopping the sandbox and disabling the provider |
 
 Each test starts its own loopback `msb-server --demo` process with a

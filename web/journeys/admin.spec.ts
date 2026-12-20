@@ -44,6 +44,24 @@ test('a team administrator grants access, enforces capacity, and reviews activit
     return page.url()
   })
 
+  await test.step('Review a shorter retention window and verify the saved policy after reload', async () => {
+    await adminNav.getByRole('link', { name: 'Settings', exact: true }).click()
+    const general = page.getByLabel('General audit retention (days)')
+    const gateway = page.getByLabel('Gateway audit retention (days)')
+    await expect(general).toHaveValue('180')
+    await expect(gateway).toHaveValue('30')
+    await general.fill('120')
+    await page.getByRole('button', { name: 'Save audit retention' }).click()
+    const confirm = page.getByRole('dialog', { name: 'Shorten audit retention?' })
+    await confirm.getByRole('button', { name: 'Shorten and save' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Audit retention saved' })).toBeVisible()
+    await expect(confirm).toBeHidden()
+    await page.reload()
+    await expect(general).toHaveValue('120')
+    await expect(gateway).toHaveValue('30')
+    await adminNav.getByRole('link', { name: 'Users' }).click()
+  })
+
   await test.step('Limit the group to one active sandbox', async () => {
     const editCapacity = groupRow.getByRole('button', { name: `Edit capacity for ${group}` })
     await editCapacity.click()
@@ -70,6 +88,7 @@ test('a team administrator grants access, enforces capacity, and reviews activit
       await signIn(memberPage, member)
       await expect(memberNav.getByRole('link', { name: 'Users', exact: true })).toHaveCount(0)
       await expect(memberNav.getByRole('link', { name: 'Audit', exact: true })).toHaveCount(0)
+      await expect(memberNav.getByRole('link', { name: 'Settings', exact: true })).toHaveCount(0)
       await memberPage.goto(usersUrl)
       await expect(memberPage.getByText('Page unavailable', { exact: true })).toBeVisible()
       await memberPage.getByRole('link', { name: 'Back to overview' }).click()
@@ -163,6 +182,14 @@ test('a team administrator grants access, enforces capacity, and reviews activit
       const audit = page.getByRole('table', { name: 'Audit event log' })
       const search = page.getByRole('searchbox', { name: 'Search audit events' })
       const submit = page.getByRole('button', { name: 'Search', exact: true })
+      await search.fill('settings.update')
+      await submit.click()
+      const retention = audit.getByRole('row').filter({
+        has: page.getByRole('cell', { name: 'settings.update', exact: true }),
+      })
+      await expect(retention.getByRole('cell', { name: team.username, exact: true })).toBeVisible()
+      await expect(retention.getByRole('listitem').filter({ hasText: 'audit_retention_days' })).toContainText('120')
+
       const stopRecord = audit.getByRole('row').filter({
         has: page.getByRole('cell', { name: 'sandbox.stop', exact: true }),
       })

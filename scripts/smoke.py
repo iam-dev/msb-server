@@ -47,7 +47,7 @@ def run(directory, mode, binaries):
     master.chmod(0o600)
     args = [*base, mode, '--listen', addr, '--demo', '--master-key-file', master]
     if mode == 'local':
-        args.append('--no-open')
+        args.extend(['--no-open', '--audit-retention-days', '210'])
     process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
     env = dict(os.environ, XDG_CONFIG_HOME=str(directory / 'client'))
 
@@ -83,6 +83,21 @@ def run(directory, mode, binaries):
         else:
             cli('login', 'admin', '--stdin', stdin=password)
         assert json.loads(cli('overview'))['runtime'] == 'demo'
+        settings = json.loads(cli('api', 'GET', 'settings'))
+        assert settings['audit_retention_days'] == (210 if mode == 'local' else 180)
+        assert settings['audit_retention_locked'] == (mode == 'local')
+        assert settings['gateway_audit_retention_days'] == 30
+        assert settings['gateway_audit_retention_locked'] is False
+        if mode == 'local':
+            locked = dict(version=settings['version'], audit_retention_days=180)
+            cli('api', 'PUT', 'settings', '--json', json.dumps(locked), fail=409)
+        update = dict(version=settings['version'], gateway_audit_retention_days=45)
+        cli('api', 'PUT', 'settings', '--json', json.dumps(update))
+        cli('api', 'PUT', 'settings', '--json', json.dumps(update), fail=409)
+        saved = json.loads(cli('api', 'GET', 'settings'))
+        assert saved['gateway_audit_retention_days'] == 45
+        assert saved['audit_retention_days'] == settings['audit_retention_days']
+        assert saved['version'] == settings['version'] + 1
         # A disabled synthetic provider keeps package verification fully offline.
         provider = post('providers', dict(name='offline', url='https://provider.example.org/v1',
                                           enabled=False, key=secrets.token_urlsafe(32)))
@@ -156,6 +171,8 @@ def run(directory, mode, binaries):
             cli('sandbox', 'create', 'guestother', template['id'], fail=409)
             cli('api', 'PUT', user_limit, '--json', '{"count":2}', fail=403)
             cli('api', 'GET', 'audit?q=sandbox', fail=403)
+            cli('api', 'GET', 'settings', fail=403)
+            cli('api', 'PUT', 'settings', '--json', json.dumps(update), fail=403)
             cli('instance', mode)
             cli('api', 'PUT', user_limit, '--json', '{"count":2}')
             tokens = json.loads(cli('api', 'GET', 'tokens?user_id=' + user['id']))

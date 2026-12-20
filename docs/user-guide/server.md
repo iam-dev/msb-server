@@ -123,6 +123,30 @@ retention removes a page boundary, return to the newest events and repeat
 the search. The CLI accepts the same filters, for example
 `msbctl api GET 'audit?q=sandbox.start&limit=25'`.
 
+### Audit retention
+
+Open **Settings** and find **Audit retention**. The general window defaults
+to 180 days and covers sign-ins, administrative actions and refusals. The
+gateway window defaults to 30 days and covers gateway call events and
+accounting records. The shortest window is one day so usage for the rolling
+24-hour allowance remains available.
+
+**Shortening a window can permanently delete history.** Review the proposed
+change before confirming it. Maintenance runs at startup and every 30
+seconds, even on an idle instance. Increasing a window later cannot recover
+deleted records. If another administrator changes Settings first, review
+the updated values before trying again.
+
+A host operator can pin either value for the current process with
+`--audit-retention-days` or `--gateway-audit-retention-days` on `serve`
+or `local`. A pinned window is read-only in Settings. Restart without
+the flag to return to the saved value or the default. Removing an override can
+shorten retention on the next startup.
+
+Use `msbctl api GET settings` to inspect the effective policy, lock flags
+and settings version. See [retention updates](../api.md#audit-retention-settings)
+for the version check and request body.
+
 ### Providers and secrets
 
 To store provider keys or secrets, supply `--master-key-file PATH` on startup.
@@ -155,7 +179,9 @@ Open **Models** to compare your requests and tokens with each model's
 limits. The window moves with the clock. A call stops counting after 24
 hours, so there is no midnight reset. A pending request reserves tokens.
 Reported usage replaces the reservation when available. Without a usage
-report the full reservation stays charged.
+report the full reservation stays charged. When the service restarts, it
+counts unfinished requests as interrupted. They count toward the error
+total and keep their original charge until the 24-hour window expires.
 
 Admins can use **Gateway** to compare the last minute of traffic with
 instance-wide request and error totals over 24 hours. See **Logs** on the
