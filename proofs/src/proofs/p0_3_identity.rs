@@ -613,8 +613,12 @@ async fn restart_and_reuse(
         .await
         .context("rebinding A's port after restart")?;
     record_lan(lan, "a-restart", &restarted).await;
+    let ctx = host::local_ctx(&cx.home(ID))?;
     let a_sb = host::timed("restart A", PULL_LIMIT, async {
-        a_sb.start().await.map_err(|e| anyhow::anyhow!("{e}"))
+        Sandbox::ctx(&ctx)
+            .start(&cx.name(ID, "a"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
     })
     .await?;
     let old = auth(gw, &a_sb, &restarted, &a.token, "restart-old", 401)
