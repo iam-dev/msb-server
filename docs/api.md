@@ -10,8 +10,8 @@ The built-in template has ID `opencode` and initially uses policy `opencode-egre
 policies {rules:[{action:"allow"|"deny",host:string,port:number}],default:"allow"|"deny"}
 secrets {hosts:string[],value:write-only string,env:string}
 providers {url,key:write-only string,enabled:boolean}
-models {provider_id,upstream,users:string[],groups:string[],public:boolean,used:number,daily_limit:number} 0=unlimited.
-GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}.
+models {provider_id,upstream,users:string[],groups:string[],public:boolean,used:number,daily_limit:number,requests_used:number,request_limit:number} 0=unlimited for limits.
+GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,requests_last_minute:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}.
 
 ## Session and resource behavior
 
@@ -20,6 +20,12 @@ GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,h
 - Keep environment names beginning with `MSB_`, plus `SANDBOX_GATEWAY_URL`, `SANDBOX_GATEWAY_TOKEN` and `OPENCODE_GATEWAY_TOKEN`, out of template and secret configuration. Each secret needs a permitted HTTPS destination.
 - Outside demo mode, creating a model on an enabled provider triggers an authenticated conformance check that can incur charges. A failed check still returns the created model with `enforceable: false` and a safe `probe_reason`. Use `POST /models/{id}/probe` for a manual check. Create the model without a hard cap, verify conformance and then set its limit. An upstream usage overrun invalidates previous conformance.
 - To disable a provider without the master key, keep its name and URL unchanged, omit the key and set `enabled` to false. The encrypted credential is preserved. Re-enabling requires a working key.
+
+## Gateway usage
+
+`GET /models` returns the caller's rolling 24-hour usage for each granted model, including when the caller is an admin. The server counts admitted calls in `requests_used` and charged tokens in `used`. A pending call counts as one request and reserves its token budget. The corresponding per-user caps are `request_limit` and `daily_limit`. Zero means unlimited. The server omits private configuration and grant lists for regular users.
+
+`GET /gateway` reports admitted calls started in the past 60 seconds in `requests_last_minute`. The `requests` and `errors` counters cover the past 24 hours. Pending calls count toward requests and successful calls never count as errors. A refusal before admission does not increment either counter. Admins see instance totals and other callers see only their own activity. After a clock rollback the 24-hour totals still include later timestamps to match quota enforcement. The minute count excludes future timestamps.
 
 ## Sandbox logs
 

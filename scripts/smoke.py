@@ -42,7 +42,10 @@ def run(directory, mode, binaries):
     if mode == 'serve':
         subprocess.run([*base, 'init-admin', 'admin', '--password-stdin'],
                        input=password, text=True, check=True)
-    args = [*base, mode, '--listen', addr, '--demo']
+    master = directory / f'{mode}.key'
+    master.write_bytes(secrets.token_bytes(32))
+    master.chmod(0o600)
+    args = [*base, mode, '--listen', addr, '--demo', '--master-key-file', master]
     if mode == 'local':
         args.append('--no-open')
     process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
@@ -80,6 +83,16 @@ def run(directory, mode, binaries):
         else:
             cli('login', 'admin', '--stdin', stdin=password)
         assert json.loads(cli('overview'))['runtime'] == 'demo'
+        # A disabled synthetic provider keeps package verification fully offline.
+        provider = post('providers', dict(name='offline', url='https://provider.example.org/v1',
+                                          enabled=False, key=secrets.token_urlsafe(32)))
+        post('models', dict(name='sample', provider_id=provider['id'], upstream='upstream',
+                            public=True, request_limit=7))
+        [model] = json.loads(cli('models'))
+        assert model['request_limit'] == 7 and model['requests_used'] == 0
+        assert model['daily_limit'] == model['used'] == 0
+        gateway = json.loads(cli('api', 'GET', 'gateway'))
+        assert gateway['requests_last_minute'] == gateway['requests'] == gateway['errors'] == 0
         policy = post('policies', dict(name='private', default='deny', rules=[]))
         template = post('templates', dict(name='alpine', image='alpine:latest', cpu=1,
                                           memory_mb=256, policy_id=policy['id'], public=True))
@@ -118,6 +131,9 @@ def run(directory, mode, binaries):
             cli('instance', 'guest', url)
             cli('login', 'guest', '--stdin', stdin=password)
             assert json.loads(cli('sandbox', 'list')) == []
+            [granted] = json.loads(cli('models'))
+            assert granted['requests_used'] == 0 and granted['request_limit'] == 7
+            assert not {'provider_id', 'upstream', 'users', 'groups'} & granted.keys()
             for suffix in ['', '/logs', '/files?path=/']:
                 cli('api', 'GET', 'sandboxes/' + box + suffix, fail=404)
             # Exercise the WebSocket handshake directly with the peer's bearer.

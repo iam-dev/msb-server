@@ -130,6 +130,19 @@ The SDK can remove configuration entries, but erasure of stored credential
 material still requires verification on supported hosts. The demo runtime
 tracks only the presence of bindings.
 
+### Reading gateway usage
+
+Open **Models** to compare your requests and tokens with each model's
+limits. The window moves with the clock. A call stops counting after 24
+hours, so there is no midnight reset. A pending request reserves tokens.
+Reported usage replaces the reservation when available. Without a usage
+report the full reservation stays charged.
+
+Admins can use **Gateway** to compare the last minute of traffic with
+instance-wide request and error totals over 24 hours. See **Logs** on the
+individual sandbox for requests refused before admission. The CLI exposes
+the same counters with `msbctl models` and `msbctl api GET gateway`.
+
 ## Built-in OpenCode template
 
 The server installs **OpenCode** and its **OpenCode Egress** policy on first
