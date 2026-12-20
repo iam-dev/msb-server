@@ -19,7 +19,9 @@ use tokio::{net::TcpListener, sync::watch, task::AbortHandle};
 mod accounting;
 #[path = "gateway/upstream.rs"]
 mod upstream;
-use accounting::{Binding, Meter, Reservation, reserve, save_probe, settle, since};
+use accounting::{
+    Binding, Meter, Reservation, invalidate_probe, reserve, save_probe, settle, since,
+};
 pub(super) use accounting::{migrate, usage};
 #[cfg(test)]
 use upstream::Frames;
@@ -312,11 +314,10 @@ impl Charge {
         if let Some(meter) = meter {
             self.meter = Some(self.meter.map_or(meter, |previous| previous.merge(meter)));
         }
-        if self.scope.factor.is_some()
-            && self
-                .meter
-                .is_some_and(|meter| self.reservation.drift(meter))
-        {
+        if self.meter.is_some_and(|meter| {
+            meter.completion > self.reservation.output
+                || (self.scope.factor.is_some() && self.reservation.drift(meter))
+        }) {
             self.outcome = "drift";
             return false;
         }
@@ -340,7 +341,7 @@ impl Drop for Charge {
         let result = self.control.app.store.write(|tx| -> rusqlite::Result<()> {
             settle(tx, &self.reservation, self.meter, self.outcome)?;
             if drift {
-                save_probe(tx, &self.scope.binding, None)?;
+                invalidate_probe(tx, &self.scope.binding)?;
             }
             Ok(())
         });
@@ -350,7 +351,7 @@ impl Drop for Charge {
                 .control
                 .app
                 .store
-                .write(|tx| save_probe(tx, &self.scope.binding, None));
+                .write(|tx| invalidate_probe(tx, &self.scope.binding));
         }
         let reason = match self.outcome {
             "drift" => "provider usage exceeded the enforced bound",
@@ -549,29 +550,36 @@ fn stream_response(
 
 pub(super) async fn probe(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Path(id): Path<String>,
 ) -> Reply {
-    admin(&p)?;
+    probe_model(&c, &cred, &id).await
+}
+
+pub(super) async fn probe_model(c: &C, cred: &Credential, id: &str) -> Reply {
     let client = c
         .gateway
         .client
         .as_ref()
         .ok_or_else(|| Fault::unavailable("gateway unavailable"))?;
-    let (binding, endpoint) = c.app.store.read(|db| -> Result<_> {
-        let model = get(db, "models", &id)?;
-        let provider = get(db, "providers", text(&model, "provider_id"))?;
+    let (binding, revision, endpoint, actor) = c.app.store.write(|tx| -> Result<_> {
+        let principal = recheck(c, tx, cred)?;
+        admin(&principal)?;
+        let model = get(tx, "models", id)?;
+        let provider = get(tx, "providers", text(&model, "provider_id"))?;
         if provider["enabled"] != true {
             return Err(Fault::unavailable("provider unavailable"));
         }
         let binding = Binding::new(&model, &provider);
-        let key = c.vault.reveal(db, "providers", &binding.provider)?;
+        let revision = binding.revision(tx)?;
+        let key = c.vault.reveal(tx, "providers", &binding.provider)?;
         let endpoint = Endpoint::new(text(&provider, "url"), key)?;
-        Ok((binding, endpoint))
+        record(
+            tx,
+            &AuditEvent::new(&principal.id, "gateway.probe", id, "started", ""),
+        )?;
+        Ok((binding, revision, endpoint, principal.id))
     })?;
-    c.app
-        .store
-        .audit(&AuditEvent::new(&p.id, "gateway.probe", &id, "started", ""))?;
     let result = tokio::time::timeout(
         Duration::from_secs(60),
         conformance(client, &endpoint, &binding.upstream),
@@ -580,12 +588,15 @@ pub(super) async fn probe(
     .unwrap_or(Err(UpstreamProblem::Unavailable));
     let factor = result.as_ref().ok().copied();
     c.app.store.write(|tx| -> Result<()> {
-        let current = get(tx, "models", &id)?;
+        admin(&recheck(c, tx, cred)?)?;
+        let current = get(tx, "models", id)?;
         let provider = get(tx, "providers", text(&current, "provider_id"))?;
         if binding != Binding::new(&current, &provider) || provider["enabled"] != true {
             return Err(Fault::conflict("provider or model changed during probe"));
         }
-        save_probe(tx, &binding, factor)?;
+        if !save_probe(tx, &binding, revision, factor)? {
+            return Err(Fault::conflict("provider usage drifted during probe"));
+        }
         Ok(())
     })?;
     let (outcome, reason) = match &result {
@@ -593,9 +604,9 @@ pub(super) async fn probe(
         Err(problem) => ("failed", problem.reason()),
     };
     c.app.store.audit_safety(&AuditEvent::new(
-        &p.id,
+        &actor,
         "gateway.probe",
-        &id,
+        id,
         outcome,
         reason,
     ));
@@ -653,7 +664,10 @@ async fn conformance(
                 Meter::read(&endpoint.json_response(response).await?)
             }
             .ok_or(UpstreamProblem::Invalid)?;
-            if meter.completion > output || meter.total > meter.prompt.saturating_add(output) {
+            if !meter.complete
+                || meter.completion > output
+                || meter.total > meter.prompt.saturating_add(output)
+            {
                 return Err(UpstreamProblem::Invalid);
             }
             let candidate = meter

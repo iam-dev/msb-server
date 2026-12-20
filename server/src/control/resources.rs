@@ -69,7 +69,22 @@ async fn add(
     Extension(Kind(k)): Extension<Kind>,
     Json(v): Json<Value>,
 ) -> Reply {
-    change(&c, &cred, k, None, Some(v)).await
+    let Json(mut created) = change(&c, &cred, k, None, Some(v)).await?;
+    if k == "models" {
+        created["enforceable"] = json!(false);
+        if !c.demo {
+            match gateway::probe_model(&c, &cred, text(&created, "id")).await {
+                Ok(Json(result)) => {
+                    created["enforceable"] = result["enforceable"].clone();
+                    if result["enforceable"] == false {
+                        created["probe_reason"] = result["reason"].clone();
+                    }
+                }
+                Err(fault) => created["probe_reason"] = json!(fault.1),
+            }
+        }
+    }
+    Ok(Json(created))
 }
 async fn update(
     Extension(c): Extension<C>,
