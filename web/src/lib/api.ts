@@ -1,0 +1,137 @@
+export type Mode = 'server' | 'local'
+export type User = { id: string; username: string; admin: boolean; active?: boolean }
+export type Session = User & { csrf: string; groups: string[] }
+export type Login = { user: User; csrf: string }
+export type Group = { id: string; name: string; members?: string[] }
+export type Token = { id: string; name: string; token?: string; expires_at?: string | number; revoked_at?: number | null }
+export type AuditEvent = {
+  id?: string | number; time?: string | number; username?: string; actor?: string
+  action?: string; target?: string; outcome?: string; detail?: string; [key: string]: unknown
+}
+export type Overview = {
+  runtime: 'demo' | 'microsandbox'
+  inventory_trusted?: boolean
+  reserved_disk_mb?: number
+  gateway: boolean
+  running: number
+  reserved_cpu: number
+  reserved_memory_mb: number
+  cpu_percent: number | null
+  memory_used_mb: number | null
+  memory_total_mb: number | null
+  cpu_total: number | null
+  refusals: { username: string; reason: string; time: string | number }[]
+}
+export type Settings = {
+  max_sandboxes: number
+  max_cpu: number
+  max_memory_mb: number
+  max_per_user: number
+}
+export type Rule = { action: 'allow' | 'deny'; host: string; port?: number; protocol?: '' | 'tcp' | 'udp' }
+export type PolicyDraft = { name: string; rules: Rule[]; default: 'allow' | 'deny' }
+export type Versioned = { id: string; name: string; version: number }
+export type Policy = Versioned & PolicyDraft
+export type Template = Versioned & {
+  image: string; cpu: number; memory_mb: number; policy_id: string
+  secret_ids: string[]; models: string[]; users: string[]; groups: string[]
+  public: boolean; env: Record<string, string>; disk_mb?: number; command?: string[]
+  idle_seconds?: number; lifetime_seconds?: number; allow_broad_internet?: boolean
+}
+export type Secret = Versioned & { hosts: string[]; env: string }
+export type Provider = Versioned & { url: string; enabled: boolean }
+export type Model = Versioned & {
+  provider_id: string; upstream: string; users: string[]; groups: string[]
+  public: boolean; used: number; daily_limit: number; enforceable?: boolean
+  request_limit?: number; minimum_output?: number
+}
+export type Sandbox = {
+  id: string; name: string; owner: string; username: string; state: SandboxState
+  template: string; template_id: string; image: string; model?: string | null
+  policy_version: number; cpu: number; memory_mb: number; outdated: boolean
+  external: boolean; rules?: Rule[]
+  [key: string]: unknown
+}
+export type SandboxState = 'running' | 'stopped' | 'starting' | 'stopping' | 'quarantined' | 'external' | 'error' | 'failed' | 'deleting'
+export type NewSandbox = {
+  name: string; template_id: string; model?: string; cpu?: number; memory_mb?: number
+  mounts?: { host: string; guest: string }[]
+}
+export type FileEntry = { name: string; size: number; directory: boolean }
+export type Image = {
+  reference: string; digest: string; size: number; architecture: string
+  sandboxes: string[]
+}
+export type Gateway = {
+  healthy: boolean
+  models_with_drift?: string[]
+  requests: number
+  errors: number
+  sessions: { id: string; sandbox: string; model: string; used: number }[]
+}
+
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+type RequestOptions = {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  json?: unknown
+  body?: BodyInit
+  response?: 'text' | 'blob'
+  signal?: AbortSignal
+}
+
+const prefix = '/api/v1'
+const unauthenticated = new Set(['/status', '/login', '/local/session', '/me'])
+
+export class Api {
+  private lifetime = new AbortController()
+
+  constructor(private readonly csrf?: string, private readonly sessionExpired?: () => void) {}
+
+  close() {
+    this.lifetime.abort()
+  }
+
+  async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const { method = 'GET', json, body, response, signal } = options
+    const headers = new Headers()
+    if (method !== 'GET' && this.csrf) headers.set('X-CSRF-Token', this.csrf)
+    if (json !== undefined) headers.set('Content-Type', 'application/json')
+    const result = await fetch(prefix + path, {
+      method,
+      headers,
+      body: json === undefined ? body : JSON.stringify(json),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
+    })
+    if (!result.ok) {
+      if (result.status === 401 && !unauthenticated.has(path)) this.sessionExpired?.()
+      const reason = await result.json().catch(() => undefined)
+      throw new ApiError(result.status, reason?.error ?? (result.statusText || 'Request failed'))
+    }
+    if (response === 'text') return await result.text() as T
+    if (response === 'blob') return await result.blob() as T
+    const content = await result.text()
+    return content ? JSON.parse(content) as T : undefined as T
+  }
+
+  terminal(path: string) {
+    const url = new URL(prefix + path, window.location.origin)
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+    return new WebSocket(url, ['csrf.' + this.csrf])
+  }
+}
+
+export const identifier = (value: string) => encodeURIComponent(value)
+export const fileRoute = (sandbox: string, path: string, download = false) => {
+  const params = new URLSearchParams({ path })
+  if (download) params.set('download', 'true')
+  return '/sandboxes/' + identifier(sandbox) + '/files?' + params
+}
