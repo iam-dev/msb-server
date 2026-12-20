@@ -41,17 +41,22 @@ fn record_access(
     record(tx, &event(p, action, id))?;
     Ok(())
 }
-fn authorize_read(c: &C, cred: &Credential, original: &Value) -> Result<()> {
-    c.app.store.read(|db| {
-        let p = recheck(c, db, cred)?;
-        let current = sandbox(db, text(original, "id"))?;
-        if current["generation"] != original["generation"]
-            || current["runtime_id"] != original["runtime_id"]
-        {
-            return Err(Fault::deny());
-        }
-        authorize(&p, &current)
-    })
+fn authorize_read(
+    c: &C,
+    db: &Connection,
+    cred: &Credential,
+    original: &Value,
+) -> Result<Principal> {
+    let p = recheck(c, db, cred)?;
+    let current = sandbox(db, text(original, "id"))?;
+    if current["generation"] != original["generation"]
+        || current["runtime_id"] != original["runtime_id"]
+        || current["owner"] != original["owner"]
+    {
+        return Err(Fault::deny());
+    }
+    authorize(&p, &current)?;
+    Ok(p)
 }
 pub(super) async fn logs(
     Extension(c): Extension<C>,
@@ -59,11 +64,10 @@ pub(super) async fn logs(
     Path(id): Path<String>,
 ) -> Result<String> {
     ready(&c)?;
-    let b = c.app.store.write(|tx| -> Result<_> {
-        let p = recheck(&c, tx, &credential)?;
-        let b = sandbox(tx, &id)?;
+    let b = c.app.store.read(|db| -> Result<_> {
+        let p = recheck(&c, db, &credential)?;
+        let b = sandbox(db, &id)?;
         authorize(&p, &b)?;
-        record_access(tx, &p, &b, &id, "sandbox.logs")?;
         Ok(b)
     })?;
     let mut stream =
@@ -79,7 +83,12 @@ pub(super) async fn logs(
         buf.extend(entry.data);
         buf.push(b'\n');
     }
-    authorize_read(&c, &credential, &b)?;
+    // Record a successful read only once the output is buffered. Keep the
+    // response private until the final access check and audit both commit.
+    c.app.store.write(|tx| {
+        let p = authorize_read(&c, tx, &credential, &b)?;
+        record_access(tx, &p, &b, &id, "sandbox.logs")
+    })?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -126,7 +135,9 @@ pub(super) async fn files(
     let rid = text(&b, "runtime_id");
     if q.download {
         let data = c.rt.read_file(rid, &q.path).await.map_err(runtime_error)?;
-        authorize_read(&c, &credential, &b)?;
+        c.app
+            .store
+            .read(|db| authorize_read(&c, db, &credential, &b))?;
         return Ok((
             [
                 ("content-type", "application/octet-stream"),
@@ -138,7 +149,9 @@ pub(super) async fn files(
             .into_response());
     }
     let list = c.rt.list_files(rid, &q.path).await.map_err(runtime_error)?;
-    authorize_read(&c, &credential, &b)?;
+    c.app
+        .store
+        .read(|db| authorize_read(&c, db, &credential, &b))?;
     Ok(Json(list.into_iter().map(|f|json!({"name":f.name,"size":f.size_bytes,"directory":f.kind==msb_runtime::FileKind::Directory})).collect::<Vec<_>>()).into_response())
 }
 pub(super) async fn upload(

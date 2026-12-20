@@ -1591,6 +1591,60 @@ async fn sandbox_logs_admin_access_is_visible_and_audited_without_guest_activity
 }
 
 #[tokio::test]
+async fn sandbox_logs_stop_response_includes_concurrent_admin_access() {
+    let d = SandboxLogs::new().await;
+    let (entered, resume) = d.runtime.pause_next_stop().await;
+    let stop_path = format!("{}/stop", d.path);
+    let read = async {
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let response = send(
+            &d.router,
+            "GET",
+            &format!("{}/logs", d.path),
+            Value::Null,
+            Some(&d.admin),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        resume.send(()).unwrap();
+    };
+    let ((_, stopped), ()) = tokio::join!(
+        request(&d.router, "POST", &stop_path, Value::Null, Some(&d.owner)),
+        read
+    );
+    let current = d.detail().await;
+    assert_eq!(current["last_admin_access"]["action"], "sandbox.logs");
+    assert_eq!(stopped["last_admin_access"], current["last_admin_access"]);
+}
+
+#[tokio::test]
+async fn sandbox_logs_failed_read_does_not_claim_successful_admin_access() {
+    let d = SandboxLogs::new().await;
+    let (_, sandbox) = request(&d.router, "GET", &d.path, Value::Null, Some(&d.admin)).await;
+    use msb_runtime::Runtime;
+    let id = sandbox["runtime_id"].as_str().unwrap();
+    d.runtime.stop(id).await.unwrap();
+    d.runtime.delete(id).await.unwrap();
+    let response = send(
+        &d.router,
+        "GET",
+        &format!("{}/logs", d.path),
+        Value::Null,
+        Some(&d.admin),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(d.detail().await["last_admin_access"].is_null());
+    let accesses: i64 = d.state.store.read(|db| {
+        db.query_row("SELECT count(*) FROM audit_events WHERE action='sandbox.logs' AND outcome='success'", [], |row| row.get(0))
+    }).unwrap();
+    assert_eq!(accesses, 0);
+}
+
+#[tokio::test]
 async fn image_associations_follow_template_grants_and_sandbox_ownership() {
     let tmp = tempfile::tempdir().unwrap();
     let state = AppState::open(tmp.path().join("db"), Mode::Server, "localhost".into()).unwrap();

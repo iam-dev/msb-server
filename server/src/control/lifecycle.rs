@@ -625,12 +625,13 @@ pub(super) async fn stop(
     let p = cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     let b = c.app.store.read(|db| sandbox(db, &id))?;
     authorize(&p, &b)?;
-    let stopped = if b["state"] == "stopped" {
-        b
-    } else {
-        halt(&c, &b, &p.id).await?
-    };
-    c.app.store.read(|db| visible(db, &p, stopped).map(Json))
+    if b["state"] != "stopped" {
+        halt(&c, &b, &p.id).await?;
+    }
+    c.app.store.read(|db| {
+        let current = recheck(&c, db, &cred)?;
+        visible(db, &current, sandbox(db, &id)?).map(Json)
+    })
 }
 pub(super) async fn revoke(
     Extension(c): Extension<C>,
