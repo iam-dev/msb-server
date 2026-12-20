@@ -1172,6 +1172,25 @@ fn finish_home(home: &Path, removed: Vec<String>, foreign: &[String]) -> Result<
     match kept_home_line(foreign) {
         // Stored secrets (file store) and run files live inside the home.
         None => {
+            #[cfg(target_os = "linux")]
+            if home
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("proof-p0-6-") && name.ends_with("-home"))
+            {
+                let remaining =
+                    crate::proofs::p0_6_orphan_recovery::processes(home).with_context(|| {
+                        format!(
+                            "checking for orphan VM processes before removing {}",
+                            home.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    remaining.is_empty(),
+                    "kept {}: live proof VM processes remain {remaining:?}",
+                    home.display()
+                );
+            }
             std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?
         }
         Some(line) => cleaned.kept.push(format!("{}: {line}", home.display())),
@@ -1454,6 +1473,35 @@ mod tests {
         let cleaned = finish_home(&home, Vec::new(), &[]).unwrap();
         assert!(cleaned.is_complete() && !home.exists());
         assert_eq!(cleaned.status(), CleanupStatus::Clean);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_cleanup_keeps_the_home_until_matching_processes_are_gone() {
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        let prefix = format!("proof-p0-6-{:08x}-", std::process::id());
+        let home = root.path().join(format!("{prefix}home"));
+        let journal = home.join("intent.log");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&journal, b"saved evidence").unwrap();
+        std::fs::write(root.path().join("machine"), b"IFS= read -r input\n").unwrap();
+        let mut runtime = Command::new("/bin/sh")
+            .args(["machine", "--name", &format!("{prefix}orphan")])
+            .current_dir(root.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let first = finish_home(&home, Vec::new(), &[]);
+        runtime.kill().unwrap();
+        runtime.wait().unwrap();
+
+        assert!(first.is_err(), "cleanup accepted a home with a live orphan");
+        assert_eq!(std::fs::read(journal).unwrap(), b"saved evidence");
+        assert!(finish_home(&home, Vec::new(), &[]).is_ok());
+        assert!(!home.exists());
     }
 
     #[test]

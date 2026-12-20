@@ -326,7 +326,33 @@ enum Request {
     ReflectCredential,
 }
 
-async fn request(sb: &Sandbox, endpoint: &Endpoint, kind: Request) -> Result<String> {
+// wget -S sends the response headers to stderr. Keep both streams private and compare
+// their bytes inside the worker. Only the result of that comparison belongs in reports.
+struct CapturedResponse {
+    body: Vec<u8>,
+    diagnostics: Vec<u8>,
+    accepted: bool,
+}
+
+impl CapturedResponse {
+    fn leaks(&self, value: &str) -> bool {
+        contains(&self.body, value.as_bytes()) || contains(&self.diagnostics, value.as_bytes())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn response_with_exact_success_body_can_still_leak_in_headers() {
+    let response = CapturedResponse {
+        body: br#"{"matched":true}"#.to_vec(),
+        diagnostics: b"HTTP/1.1 200 OK\r\nX-Leaked: proof-value\r\n".to_vec(),
+        accepted: true,
+    };
+    assert!(response.leaks("proof-value"));
+    assert!(!response.leaks("unrelated-value"));
+}
+
+async fn request(sb: &Sandbox, endpoint: &Endpoint, kind: Request) -> Result<CapturedResponse> {
     let (path, args) = match kind {
         Request::Credential | Request::OtherCredential => (
             "/check",
@@ -351,11 +377,11 @@ async fn request(sb: &Sandbox, endpoint: &Endpoint, kind: Request) -> Result<Str
             .map_err(|_| anyhow!("receiver command could not run"))?;
         let explicitly_denied = matches!(kind, Request::OtherCredential)
             && guest::parse_wget_status(&String::from_utf8_lossy(out.stderr_bytes())) == Some(403);
-        ensure!(
-            out.status().code == 0 || explicitly_denied,
-            "guest did not receive a successful or explicitly denied receiver response"
-        );
-        Ok(String::from_utf8_lossy(out.stdout_bytes()).into_owned())
+        Ok(CapturedResponse {
+            body: out.stdout_bytes().to_vec(),
+            diagnostics: out.stderr_bytes().to_vec(),
+            accepted: out.status().code == 0 || explicitly_denied,
+        })
     })
     .await
 }
@@ -373,17 +399,18 @@ async fn set(receiver: &(dyn ReceiverHandle + Sync), value: &str) -> Result<()> 
     .await
 }
 
-fn matched_once(before: &ReceiverLog, after: &ReceiverLog, response: &str) -> bool {
-    after.requests.checked_sub(before.requests) == Some(1)
+fn matched_once(before: &ReceiverLog, after: &ReceiverLog, response: &CapturedResponse) -> bool {
+    response.accepted
+        && after.requests.checked_sub(before.requests) == Some(1)
         && after.matched.checked_sub(before.matched) == Some(1)
-        && response == MATCHED
+        && response.body == MATCHED.as_bytes()
 }
 
 async fn match_request(
     sb: &Sandbox,
     endpoint: &Endpoint,
     receiver: &(dyn ReceiverHandle + Sync),
-) -> Result<(bool, String)> {
+) -> Result<(bool, CapturedResponse)> {
     let before = log(receiver).await?;
     let response = request(sb, endpoint, Request::Credential).await?;
     let after = log(receiver).await?;
@@ -514,6 +541,22 @@ async fn execute(input: &WorkerInput, report: &mut ProofReport) -> Result<()> {
         Ok::<_, anyhow::Error>((sb, endpoint, remote, result))
     }
     .await;
+    let external_result = external_trial
+        .as_ref()
+        .ok()
+        .and_then(|trial| trial.3.as_ref());
+    let captures = local_match.as_ref().into_iter().chain(external_result);
+    let leaked = captures
+        .clone()
+        .any(|(_, response)| response.leaks(&input.old));
+    if leaked || captures.into_iter().any(|(matched, _)| *matched) {
+        report.on(None).require(
+            "response-does-not-carry-value",
+            "receiver response does not carry the secret",
+            !leaked,
+            "searched the captured response body and wget header output",
+        );
+    }
     let (sb, primary, receiver, before_result, distinct) = match external_trial {
         Ok((sb, endpoint, receiver, result))
             if !local_ok || result.as_ref().is_some_and(|(ok, _)| *ok) =>
@@ -631,28 +674,17 @@ async fn execute(input: &WorkerInput, report: &mut ProofReport) -> Result<()> {
             "one matched request and an exact success response",
         );
     }
-    if let Some((matched, response)) = before_result {
-        let leaked = contains(response.as_bytes(), input.old.as_bytes());
-        if matched || leaked {
-            scope.require(
-                "response-does-not-carry-value",
-                "receiver response does not carry the secret",
-                !leaked,
-                "searched the captured response",
-            );
-        }
-    }
-
     if substitution_worked {
         let scoped = request(&sb, &primary, Request::Scope).await;
         match scoped {
-            Ok(body) => scope.require(
+            Ok(response) if response.accepted || response.leaks(&input.old) => scope.require(
                 "header-scope",
                 "only Authorization is substituted",
-                scope_matches(&body, &input.old),
+                !response.leaks(&input.old)
+                    && scope_matches(&String::from_utf8_lossy(&response.body), &input.old),
                 "compared reflected header, query and body",
             ),
-            Err(_) => scope.skip(
+            _ => scope.skip(
                 "header-scope",
                 "only Authorization is substituted",
                 "could not copy a reflection response",
@@ -679,9 +711,11 @@ async fn execute(input: &WorkerInput, report: &mut ProofReport) -> Result<()> {
             .await
             .is_ok_and(|(matched, _)| matched);
             if reflection_matches
-                && let Ok(body) = request(&reflected_sb, &primary, Request::ReflectCredential).await
+                && let Ok(response) =
+                    request(&reflected_sb, &primary, Request::ReflectCredential).await
+                && (response.accepted || response.leaks(&input.reflection))
             {
-                let found = contains(body.as_bytes(), input.reflection.as_bytes());
+                let found = response.leaks(&input.reflection);
                 scope.known_limit(
                     "reflection-safe",
                     "a credential-reflecting receiver does not expose a test value",
@@ -826,14 +860,15 @@ async fn check_other(
         let reachable = log(receiver).await?;
         let response = request(sb, endpoint, Request::OtherCredential).await;
         let after = log(receiver).await?;
-        if response.is_err() && after.requests == reachable.requests {
+        if !response.is_ok_and(|response| response.accepted) && after.requests == reachable.requests
+        {
             return Ok(None);
         }
         Ok::<_, anyhow::Error>(destination_outcome(
             &before,
             &reachable,
             &after,
-            control.is_ok(),
+            control.is_ok_and(|response| response.accepted),
         ))
     }
     .await;
@@ -909,7 +944,8 @@ async fn rotate(
     let after = log(receiver).await?;
     Ok((
         matched
-            && response == MISMATCHED
+            && response.accepted
+            && response.body == MISMATCHED.as_bytes()
             && after.matched == before.matched
             && after.requests.checked_sub(before.requests) == Some(1)
             && after.mismatched.checked_sub(before.mismatched) == Some(1),
