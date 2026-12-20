@@ -137,3 +137,32 @@ fn legacy_sandbox_records_cannot_be_reconciled_against_an_unverified_home() {
     assert!(error.to_string().contains("legacy"), "{error}");
     assert!(!home.exists());
 }
+
+#[cfg(feature = "sdk")]
+#[test]
+fn live_server_rejects_a_mismatched_home_before_opening_the_sdk_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let original = open(root.path(), "server");
+    original
+        .bind_server_catalog(root.path().join("runtime"))
+        .unwrap();
+    drop(original);
+    let other = root.path().join("other-runtime");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("config.json"), "not JSON").unwrap();
+
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_msb-server"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(root.path().join("server"))
+        .arg("--runtime-home")
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("database belongs to a different runtime catalog"),
+        "{error}"
+    );
+    assert!(!other.join("db").exists());
+}
