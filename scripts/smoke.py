@@ -98,6 +98,13 @@ def run(directory, mode, binaries):
         assert saved['gateway_audit_retention_days'] == 45
         assert saved['audit_retention_days'] == settings['audit_retention_days']
         assert saved['version'] == settings['version'] + 1
+        capacity = dict(version=settings['version'], max_cpu=27)
+        cli('api', 'PUT', 'settings', '--json', json.dumps(capacity), fail=409)
+        assert json.loads(cli('api', 'GET', 'settings')) == saved
+        capacity['version'] = saved['version']
+        applied = json.loads(cli('api', 'PUT', 'settings', '--json', json.dumps(capacity)))
+        assert applied['max_cpu'] == 27 and applied['version'] == saved['version'] + 1
+        assert applied['gateway_audit_retention_days'] == 45
         # A disabled synthetic provider keeps package verification fully offline.
         provider = post('providers', dict(name='offline', url='https://provider.example.org/v1',
                                           enabled=False, key=secrets.token_urlsafe(32)))
