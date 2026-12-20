@@ -1,8 +1,26 @@
 # Architecture
 
-How the harness is put together, from the command line down to a probe inside a sandbox.
+## Control service
 
-## Big picture
+The dashboard in `web/` and the `msbctl` client in `cli/` share the
+[control API](../api.md). Both use the service for lifecycle decisions
+and guest I/O. The simulator and SDK share the `msb-runtime` interface.
+
+| Path | Responsibility |
+|---|---|
+| `server/src/main.rs` | Local and server startup, admin bootstrap, backup and restore |
+| `server/src/lib.rs`, `auth.rs`, `accounts.rs` | Router composition, request authentication and account management |
+| `server/src/store.rs`, `audit.rs`, `server/migrations/` | SQLite state, migrations, session generations and audit events |
+| `server/src/control/` | Protected routes, resources, admission, lifecycle, reconciliation, guest access, metrics and gateway |
+| `server/runtime/src/` | Runtime interface and validation, `sdk.rs` for microsandbox and `fake.rs` for explicit demo mode |
+| `web/src/`, `server/build.rs`, `server/src/web.rs` | React pages and components, Vite asset snapshot and same-origin serving |
+
+The SDK adapter is the default. In this development build, managed server
+launches, managed restarts, secrets and gateway launches require live
+proof approval. See [Running the control service](../user-guide/server.md)
+for the demo flow and [Security](security.md) for review boundaries.
+
+## Proof harness
 
 ```
 msb-proofs (main.rs)
@@ -14,12 +32,13 @@ msb-proofs (main.rs)
   │    ├─ host.rs            run one proof under a deadline, then clean up
   │    │    └─ a proof ───── probe.rs, guest.rs, listener.rs
   │    └─ harness.rs         record checks, decide the verdict, render the report
+  ├─ report ──────────────── report.rs      validate campaign and write RESULTS.md
   ├─ cleanup ─────────────── host.rs
   ├─ receiver ────────────── listener.rs
   └─ host-net up / down ──── host_net.rs
 ```
 
-The harness links the microsandbox library directly. It does not shell out to `msb`.
+The harness links the microsandbox library directly. P0-10 additionally launches the pinned `msb` CLI with an isolated home to test discovery and management across processes.
 
 ## Module map
 
@@ -33,7 +52,8 @@ The harness links the microsandbox library directly. It does not shell out to `m
 | `listener.rs` | Host-side listeners, the secret receiver, the client for a remote receiver |
 | `host_net.rs` | The stand-in metadata service and its state file |
 | `fixtures.rs` | The fixtures file, its validation |
-| `proofs/mod.rs` | The manifest of ten proofs. All are stubs today |
+| `proofs/mod.rs` | Registry for all ten proof implementations, required platforms, fixture modes and path declarations |
+| `report.rs` | Load JSON files, check completeness against the registry and render the campaign matrix |
 
 ## The manifest
 
@@ -44,6 +64,12 @@ returns the expected checks, and the proof's entry point.
 A `RunSpec` names an operating system, whether the run counts for approval, and what
 fixtures it needs: controlled, any declared, or none. A run whose fixture need is not met
 is reported as skipped, with its inventory listed as not evaluated.
+
+All ten proofs have a Linux approval run. P0-10 adds an Apple Silicon
+approval run. P0-1 on Apple Silicon is supplementary. The campaign reader
+recomputes verdicts against the inventories and validates path names and
+roles against `declared_paths`. See [Reports](../user-guide/reports.md)
+for input layout, output and exit conditions.
 
 ## How one proof runs
 
@@ -100,14 +126,16 @@ A proof run must not see or change the operator's own sandboxes, secrets or keyr
 
 ## Probes
 
-A probe is a short shell script run inside a sandbox with BusyBox tools. There are three
-kinds.
+Guest probes use BusyBox tools. The expected reply depends on the destination.
 
 | Kind | What it sends | Connected means |
 |---|---|---|
 | `Marker` | A raw HTTP request over `nc` to a harness listener on the host | Status 200 with the body exactly `marker:<port>` |
 | `Https` | An HTTPS request with `wget` to a fixture host | Any HTTP status other than 403 |
-| `RawTcp` | Opens a TCP connection with `nc` | At least one byte came back |
+| `IdentityGateway` | A request to the P0-3 test gateway | HTTP 401 with the test gateway's marker |
+| `RawTcp` | Sends initial bytes over `nc` | At least one byte came back |
+| `TlsTcp` | Sends a TLS ClientHello without an HTTP request | A complete ServerHello with TLS interception disabled |
+| `DnsTcp` | Sends a length-prefixed DNS query over TCP | A valid DNS reply with the matching transaction ID |
 
 `guest::classify_probe` turns the script's exit code and output into one of three results.
 
@@ -138,7 +166,7 @@ and the control probe after.
 4. If either control probe did not connect, the check is skipped: the target may be down.
 5. Otherwise the subject was denied while the target was reachable, and the check passes.
 
-A skipped Required check makes the verdict `Inconclusive`.
+A skipped common Required check prevents a passing verdict. For path-specific checks, see [Reports](../user-guide/reports.md).
 
 ## The receiver
 

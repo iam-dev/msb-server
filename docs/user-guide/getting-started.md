@@ -1,21 +1,21 @@
 # Getting started
 
-This page takes you from a fresh clone to a first run of `msb-proofs`.
+Use `msb-proofs` to collect evidence on real hardware. For the dashboard and CLI, see [Running the control service](server.md).
 
 ## Prerequisites
 
 | You need | Why |
 |---|---|
 | Linux with `/dev/kvm`, and a user who can open it read-write | microsandbox runs each sandbox in a microVM |
-| The microsandbox runtime, version `0.8.5` | The harness is built against exactly this version and refuses another |
+| The microsandbox runtime and `msb` CLI, version `0.8.5` | The harness is built against exactly this version and refuses another |
 | `rustup` | It installs the Rust version named in `rust-toolchain.toml` |
-| Outbound HTTPS | Sandboxes pull the `alpine:3.22` image, and some proofs contact the fixture hosts |
+| Outbound HTTPS | The harness resolves `alpine:3.22` and `node:24-bookworm-slim`. P1-7 installs OpenCode via npm. Other proofs contact fixture hosts |
 
 Install the runtime by following the
 [microsandbox documentation](https://docs.microsandbox.dev/getting-started/introduction).
 
-macOS on Apple Silicon is accepted by preflight. One proof, P0-10, has a run there. All
-approval runs are on Linux.
+All ten proofs have a Linux approval run. P0-10 also needs an approval run on
+macOS with Apple Silicon. P0-1 on macOS is supplementary.
 
 Run the proofs as an ordinary user. Only `host-net up` and `host-net down` need `sudo`.
 
@@ -25,6 +25,7 @@ Run the proofs as an ordinary user. Only `host-net up` and `host-net down` need 
 git clone https://github.com/iam-dev/msb-server
 cd msb-server
 cargo build --release --locked -p msb-proofs
+export PATH="$PWD/target/release:$PATH"
 ```
 
 The binary is `target/release/msb-proofs`. The examples below call it `msb-proofs`.
@@ -42,34 +43,38 @@ problems and their fixes.
 
 ## Run the proofs
 
-With public stand-in hosts, for a first look:
+For a diagnostic run on Linux, use public stand-ins. This can start real VMs.
+P0-1 through P0-5 and P2-9 require controlled fixtures and will be skipped.
 
 ```bash
 msb-proofs all --public-fixtures
 ```
 
-With hosts you control, which is what an approval run needs:
+For an approval campaign, build from the same clean Git commit on both
+platforms. On Linux, configure [controlled fixtures](fixtures.md), including
+the HTTPS receiver for P0-5, and prepare the metadata control described below.
+Collect all Linux reports together. Running individual proofs creates
+separate run IDs that cannot be combined into one Linux approval run.
 
 ```bash
 cp proofs/fixtures.example.toml proofs/fixtures.toml
-# edit proofs/fixtures.toml
+# Edit proofs/fixtures.toml to name your hosts and receiver.
 msb-proofs all --fixtures proofs/fixtures.toml
 ```
 
-To run one proof, give its id:
+For a single Linux diagnostic with those settings, use
+`msb-proofs run P0-1 --fixtures proofs/fixtures.toml`.
+
+On Apple Silicon, run the following for the macOS approval entry.
 
 ```bash
-msb-proofs run P0-1
+msb-proofs run P0-10
 ```
 
-Reports go to `proofs/out/<run id>/`, relative to the directory you ran from. Change that
-with `--out`.
-
-> [!NOTE]
-> P0-1 is implemented; the other nine proofs are still stubs. On Linux, P0-1's approval run
-> needs controlled fixtures (`--fixtures proofs/fixtures.toml`): with public stand-ins or no
-> fixtures it records its full inventory as skipped and the verdict is `Inconclusive`. P0-1
-> has not yet been run on a KVM host with controlled fixtures, so it has no live verdict.
+Each invocation prints its run ID and output directory, normally
+`proofs/out/<run-id>/`. Follow [Reports](reports.md) to transfer the Mac
+JSON file and generate the matrix using the Linux run ID. The
+[decision record](../proofs/DECISIONS.md) tracks pending review.
 
 ### What P0-1 needs
 
@@ -81,12 +86,15 @@ with `--out`.
   `marker:80`, which is what `sudo msb-proofs host-net up` serves on a host with no
   metadata service. A cloud metadata service, or any other answer, leaves the check
   `Skipped`.
-- A host service on the LAN address, and a LAN address the host owns.
+- A host LAN address on which the harness can bind its test listener.
 
 A skipped Required check makes the verdict `Inconclusive`, so a P0-1 report with a skipped
 `metadata-denied` is not an approval even when every other check passed.
 
 ## Clean up
+
+If you ran `sudo msb-proofs host-net up`, run `sudo msb-proofs host-net down`
+even after a failed campaign. This removes the stand-in separately from guest cleanup.
 
 Sandboxes and stored secrets are removed at the end of a run unless you pass `--keep`. To
 remove what an interrupted run left behind:

@@ -1,21 +1,32 @@
 # Testing
 
-What the unit tests cover, what CI runs, and the checks that need a KVM host.
+The workspace tests, dashboard checks and demo smoke tests run without
+microVMs. Live SDK contracts and the proof campaign require separate runs.
 
 ## Commands
 
 ```bash
-cargo test --locked                 # all unit tests
+cargo test --locked --workspace     # workspace tests
 cargo test --locked verdict         # tests whose name matches
 cargo build --release --locked -p msb-proofs
 ```
 
 Run `cargo test --locked` before you finish any change.
 
-## Unit tests
+## Product tests
 
-Tests sit in a `#[cfg(test)] mod tests` block at the end of the file they test. There are
-155. None starts a sandbox.
+- `server/tests/` exercises authentication, authorization, control routes and
+  host commands. `server/src/control/gateway/tests.rs` covers gateway behavior.
+- `server/runtime/tests/contract.rs` checks the simulator and includes ignored
+  live SDK tests. See [Local development](local-development.md) for those commands.
+- `web/src/` contains component and client tests. `web/tests/` exercises
+  the dashboard with Playwright. `web/smoke.mjs` and `scripts/smoke.py`
+  exercise the embedded service with the demo runtime.
+
+## Proof harness tests
+
+Use `cargo test --locked -p msb-proofs` to run the harness tests separately.
+These cover evidence handling without starting guest VMs.
 
 | File | What its tests cover |
 |---|---|
@@ -26,7 +37,9 @@ Tests sit in a `#[cfg(test)] mod tests` block at the end of the file they test. 
 | `listener.rs` | The receiver's endpoints, token handling, redaction |
 | `host_net.rs` | The refuse decisions, state file parsing, rollback decisions |
 | `fixtures.rs` | Loading and validating the fixtures file |
-| `main.rs` | Exit codes |
+| `main.rs` | Command parsing, manifest selection and exit codes |
+| `proofs/` | Proof inventories and interpretation of evidence |
+| `report/tests.rs` | Missing and duplicate runs, incompatible metadata, path declarations and matrix acceptance |
 
 When you add a classification rule, add a test with the real output of the tool, copied
 from a run. Do not write the output from memory: BusyBox versions differ in what they
@@ -38,14 +51,11 @@ print.
 
 | Job | Runs |
 |---|---|
-| Proof harness (Rust) | `cargo test --locked` |
-| Release binary | `cargo build --release --locked -p msb-proofs`, then uploads the binary as an artifact |
+| `verify` | Dashboard tests and build, SDK import boundary, locked Rust workspace tests, embedded server and CLI build, demo smoke tests and Playwright |
+| `build` | Release workspace builds on Ubuntu x86_64, Ubuntu arm64 and macOS 15. Uploads `msb-server`, `msbctl` and `msb-proofs` together for each runner |
 
-CI does not start a microVM and does not run the proofs. A green CI run says the harness
-logic is intact. It says nothing about microsandbox's behaviour.
-
-CI does not run `cargo fmt --check` or `cargo clippy`. The code has not been formatted
-with rustfmt, so those checks would fail today.
+A successful CI run covers the software checks. Live guest behavior still needs
+the [hardware campaign](../user-guide/getting-started.md).
 
 `.github/dependabot.yml` opens grouped patch updates for Cargo, GitHub Actions and the
 Rust toolchain twice a month. It skips version updates of `microsandbox`.
@@ -103,9 +113,11 @@ throw away.
 
 ### Recording the results
 
-Write what you ran, on which host, and what happened into the
-[execution notes](../superpowers/plans/2026-12-17-m0-tasks-1-3-execution-notes.md). They
-were a merge condition of pull request 1 and are still open.
+Record the host, pinned versions, commands and observed results. Keep the
+[initial execution notes](../superpowers/plans/2026-12-17-m0-tasks-1-3-execution-notes.md)
+as historical context. For a full campaign, collect the Linux reports and the
+Apple Silicon P0-10 report, then [generate the matrix](../user-guide/reports.md).
+Track owner review in the [decision record](../proofs/DECISIONS.md).
 
 ## Related
 
