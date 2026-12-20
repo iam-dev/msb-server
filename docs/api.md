@@ -21,6 +21,21 @@ GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,requests_last_m
 - Outside demo mode, creating a model on an enabled provider triggers an authenticated conformance check that can incur charges. A failed check still returns the created model with `enforceable: false` and a safe `probe_reason`. Use `POST /models/{id}/probe` for a manual check. Create the model without a hard cap, verify conformance and then set its limit. An upstream usage overrun invalidates previous conformance.
 - To disable a provider without the master key, keep its name and URL unchanged, omit the key and set `enabled` to false. The encrypted credential is preserved. Re-enabling requires a working key.
 
+## Image cache operations
+
+Authenticated users can list images. Only administrators can change the cache. Use an OCI reference such as `registry.example.org/workspace:stable`. Encode the complete reference as a single query parameter for removal.
+
+| Method and path | Request | Successful response |
+| --- | --- | --- |
+| `GET /images` | No body | Array of cached images with visible template and sandbox associations |
+| `POST /images` | `{"reference":"registry.example.org/workspace:stable"}` | Runtime metadata including the normalized `reference` and `digest` |
+| `DELETE /images?reference=registry.example.org%2Fworkspace%3Astable` | No body | `{}` |
+| `POST /images/prune` | No body | Array of removed references, or `[]` if nothing was removed |
+
+The server checks usage again before removal. Invalid references return HTTP 400, missing images 404, protected references 409 and runtime failures 503. If a change fails, refresh the list before trying again. A runtime may have made partial changes.
+
+Use `GET /audit?q=image.` to inspect cache operations. For dispatched changes, match the `started` and `success` or `error` events by their shared `versions.operation` ID. A start without a result means the final state is unknown. A rejected request to remove a protected image has no runtime dispatch. Audit events omit raw image references and backend diagnostics.
+
 ## Cancel a pending launch
 
 `GET /sandboxes` and `GET /sandboxes/{id}` expose a `launch_id` while a managed sandbox is starting. The value identifies one attempt. A later start gets a new ID even when rollback restores a previous session generation.

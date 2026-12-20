@@ -73,6 +73,36 @@ untrusted, even when it resembles a server message. An empty refusal list
 does not establish that the guest made no blocked network requests or
 triggered no secret policy violations.
 
+## Managing cached images
+
+Select **Images** to inspect the instance cache. Administrators can use
+**Pull image** to cache an OCI image. The **Used by** column lists the
+templates and sandboxes that keep an image in use. A stopped sandbox
+can still depend on its image. Team members have read-only access.
+
+To remove one unused reference, choose its remove button and confirm the
+reference. **Prune cache** removes unused images across the instance.
+Check the reported count and remaining rows. The server checks known
+digests and aliases, so a different tag can also protect a cached image.
+If usage changes during the operation, review the refreshed list before
+retrying.
+
+Try the same actions from the CLI in a disposable demo instance.
+The example uses a reserved registry name and a separate temporary tag.
+
+```sh
+msbctl images
+msbctl images pull registry.example.org/cache:disposable
+msbctl images remove registry.example.org/cache:disposable
+msbctl images prune
+```
+
+The removal and prune commands take effect immediately. In demo mode
+the cache is simulated in memory. In live mode a pull may contact a
+registry. To investigate a failed change, search **Audit** for
+`image.pull`, `image.remove` or `image.prune` and match the
+[operation IDs](../api.md#image-cache-operations).
+
 ## Team mode
 
 Use a different directory and a fresh admin password. Run the server as an

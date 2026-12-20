@@ -48,6 +48,7 @@ that each test starts from an empty instance.
 | --- | --- |
 | `local.spec.ts` | Local launch link, cookie isolation, policy and template creation, terminal and logs, file editing across a stop and restart, deletion and sign-out |
 | `admin.spec.ts` | Admin and member sign-in in separate browser contexts, membership, retention confirmation and reload, capacity refusal, template grants, policy history, stopping another user's sandbox, account disablement and audit |
+| `images.spec.ts` | Pulling two tags, cancelling and confirming removal, pruning twice, retaining a stopped sandbox’s image and matching the audit result to its request |
 | `settings.spec.ts` | Two administrators editing capacity and retention concurrently, stale submissions, confirmation against the latest policy and a fresh save verified after reload |
 | `gateway.spec.ts` | Write-only provider credentials, model limits, template selection, active sessions, revocation, stopping the sandbox and disabling the provider |
 
