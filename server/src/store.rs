@@ -535,3 +535,9 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 fn sync_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
+
+pub(crate) fn stop_owned(tx: &Transaction<'_>, user: &str) -> rusqlite::Result<Vec<String>> {
+    tx.prepare("UPDATE instances SET body=json_set(body,'$.state','stopping')
+                WHERE json_extract(body,'$.owner')=? AND json_extract(body,'$.state') IN ('starting','running')
+                RETURNING id")?.query_map([user],|row|row.get(0))?.collect()
+}

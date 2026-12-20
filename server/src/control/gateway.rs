@@ -326,7 +326,7 @@ impl Charge {
         } else {
             "provider-error"
         };
-        Fault(StatusCode::BAD_GATEWAY, problem.reason())
+        Fault::new(StatusCode::BAD_GATEWAY, problem.reason())
     }
 }
 
@@ -375,7 +375,10 @@ async fn chat(
     body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response> {
     if !session.accepts(&headers) {
-        return Err(Fault(StatusCode::UNAUTHORIZED, "invalid gateway session"));
+        return Err(Fault::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid gateway session",
+        ));
     }
     let c = session
         .control
@@ -410,7 +413,7 @@ async fn chat(
                 scope.request_limit,
             )?;
             if reservation.output < scope.minimum_output {
-                return Err(Fault(
+                return Err(Fault::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "model allowance exhausted",
                 ));
@@ -462,7 +465,7 @@ async fn chat(
     match response {
         Some(Ok(value)) => {
             if !charge.meter(Meter::read(&value)) {
-                return Err(Fault(
+                return Err(Fault::new(
                     StatusCode::BAD_GATEWAY,
                     "provider usage exceeded bound",
                 ));

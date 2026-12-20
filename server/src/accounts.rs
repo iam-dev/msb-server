@@ -132,7 +132,7 @@ pub(crate) async fn update_user(
             "Set admin or active to update a user",
         ));
     }
-    let (user, fallback) = state.store.write::<_, ApiError>(|tx| {
+    let (user, fallback, stop) = state.store.write::<_, ApiError>(|tx| {
         let actor = current_admin(&credential, &state, tx)?;
         let mut user = tx
             .query_row(
@@ -181,8 +181,20 @@ pub(crate) async fn update_user(
         user.admin = admin;
         user.active = active;
         user.load_groups(tx)?;
-        Ok((user, fallback))
+        // Persist the stop intent alongside credential revocation. A later re-enable
+        // must never resurrect the original gateway lease or launch.
+        let stop = if !active && state.on_disable.get().is_some() {
+            store::stop_owned(tx, &user.id)?
+        } else {
+            Vec::new()
+        };
+        Ok((user, fallback, stop))
     })?;
+    if let Some(notify) = state.on_disable.get()
+        && !stop.is_empty()
+    {
+        notify(&stop)
+    }
     if let Some(event) = fallback {
         state.store.audit_safety(&event);
     }

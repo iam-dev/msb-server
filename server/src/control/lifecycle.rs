@@ -344,7 +344,13 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
     if !b["model_id"].is_null() {
         let session = gateway::launch(c, id).await?;
         b["gateway_port"] = json!(session.port);
-        c.app.store.write(|tx| save(tx, &b))?;
+        c.app.store.write(|tx| {
+            if sandbox(tx, id)?["state"] != "starting" {
+                gateway::cancel(c, id);
+                return Err(Fault::deny());
+            }
+            save(tx, &b)
+        })?;
         cfg.gateway = Some(session);
     }
     let existing = text(&old, "runtime_id");
@@ -362,6 +368,9 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
             let result = c.app.store.write(|tx| {
                 let p = &recheck(c, tx, cred)?;
                 authorize(p, &b)?;
+                if sandbox(tx, id)?["state"] != "starting" {
+                    return Err(Fault::deny());
+                }
                 let user = owner(tx, c, p, text(&b, "owner"))?;
                 let template = get(tx, "templates", text(&b, "template_id"))?;
                 if outdated(tx, &b)? || !grant(&user, &template) {
@@ -395,6 +404,7 @@ async fn halt(c: &C, b: &Value, actor: &str) -> Result<Value> {
     let id = text(&b, "id").to_owned();
     gateway::cancel(c, &id);
     b["state"] = json!("stopping");
+    b["confirmed_stopped"] = json!(false);
     c.app.store.audit_safety(&AuditEvent::new(
         actor,
         "sandbox.stop",
@@ -411,7 +421,12 @@ async fn halt(c: &C, b: &Value, actor: &str) -> Result<Value> {
 }
 fn confirmed(c: &C, b: &mut Value) -> Result<()> {
     gateway::release(c, text(b, "id"));
-    b["state"] = json!("stopped");
+    b["state"] = if b["quarantined"] == true {
+        json!("quarantined")
+    } else {
+        json!("stopped")
+    };
+    b["confirmed_stopped"] = json!(true);
     b["gateway_port"] = Value::Null;
     c.app.store.write(|tx| save(tx, b))
 }
@@ -465,7 +480,9 @@ pub(super) async fn remove(
     let b = c.app.store.read(|db| sandbox(db, &id))?;
     authorize(&p, &b)?;
     ready(&c)?;
-    if !matches!(text(&b, "state"), "stopped" | "error") {
+    if !matches!(text(&b, "state"), "stopped" | "error")
+        && !(p.admin && b["quarantined"] == true && b["confirmed_stopped"] == true)
+    {
         return Err(Fault::conflict("stop before deleting"));
     }
     c.app.store.audit(&event(&p, "sandbox.delete", &id))?;
@@ -529,7 +546,8 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         let rid = text(&b, "runtime_id");
         let index = inventory.iter().position(|i| {
             if rid.is_empty() {
-                i.name == text(&b, "runtime_name")
+                matches!(text(&b, "state"), "starting" | "quarantined")
+                    && i.name == text(&b, "runtime_name")
             } else {
                 i.id == rid
             }
@@ -556,10 +574,11 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                 trusted = false;
                 gateway::cancel(c, &id);
                 b["state"] = json!("quarantined");
+                b["confirmed_stopped"] = json!(false);
                 c.app.store.write(|tx| save(tx, &b))?;
             }
             SandboxState::Stopped => {
-                if b["state"] != "stopped" {
+                if b["state"] != "stopped" && b["confirmed_stopped"] != true {
                     gateway::cancel(c, &id);
                     confirmed(c, &mut b)?;
                 }
@@ -596,7 +615,7 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         } else {
             "quarantined"
         };
-        let b = json!({"id":id,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"owner":"local","username":"local","state":state,"external":c.local,"outdated":false});
+        let b = json!({"id":id,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"owner":"local","username":"local","state":state,"external":c.local,"quarantined":!c.local,"outdated":false});
         c.app.store.write(|tx| save(tx, &b))?;
         if !c.local {
             c.app.store.audit_safety(&AuditEvent::new(

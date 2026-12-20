@@ -21,7 +21,7 @@ fn simultaneous_requests_can_only_reserve_one_remaining_allowance() {
                     tx.commit().unwrap();
                     match admission {
                         Ok(_) => true,
-                        Err(Fault(code, _)) => {
+                        Err(Fault(code, ..)) => {
                             assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
                             false
                         }

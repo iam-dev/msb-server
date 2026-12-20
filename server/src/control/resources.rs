@@ -149,12 +149,19 @@ fn change(
             }
             if k == "providers" && v["enabled"] == true {
                 let host = provider_host(&v)?;
-                let affected = boxes(tx)?.iter().any(|b| {
-                    !matches!(text(b, "state"), "stopped" | "error") && !definitely_denied(b, &host)
-                });
-                if affected {
-                    return Err(Fault::conflict(
+                let affected: Vec<String> = boxes(tx)?
+                    .iter()
+                    .filter(|b| {
+                        !matches!(text(b, "state"), "stopped" | "error")
+                            && !definitely_denied(b, &host)
+                    })
+                    .map(|b| text(b, "id").to_owned())
+                    .collect();
+                if !affected.is_empty() {
+                    return Err(Fault(
+                        StatusCode::CONFLICT,
                         "stop incompatible sandboxes before enabling this provider",
+                        affected,
                     ));
                 }
             }

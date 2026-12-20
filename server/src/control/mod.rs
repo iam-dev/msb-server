@@ -31,25 +31,29 @@ use resources::*;
 use store::*;
 
 #[derive(Debug)]
-struct Fault(StatusCode, &'static str);
+struct Fault(StatusCode, &'static str, Vec<String>);
 impl Fault {
+    fn new(status: StatusCode, message: &'static str) -> Self {
+        Self(status, message, Vec::new())
+    }
+
     fn bad(s: &'static str) -> Self {
-        Self(StatusCode::BAD_REQUEST, s)
+        Self::new(StatusCode::BAD_REQUEST, s)
     }
     fn deny() -> Self {
-        Self(StatusCode::FORBIDDEN, "access denied")
+        Self::new(StatusCode::FORBIDDEN, "access denied")
     }
     fn missing() -> Self {
-        Self(StatusCode::NOT_FOUND, "not found")
+        Self::new(StatusCode::NOT_FOUND, "not found")
     }
     fn internal() -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, "state unavailable")
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "state unavailable")
     }
     fn conflict(s: &'static str) -> Self {
-        Self(StatusCode::CONFLICT, s)
+        Self::new(StatusCode::CONFLICT, s)
     }
     fn unavailable(s: &'static str) -> Self {
-        Self(StatusCode::SERVICE_UNAVAILABLE, s)
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, s)
     }
 }
 impl From<rusqlite::Error> for Fault {
@@ -59,7 +63,12 @@ impl From<rusqlite::Error> for Fault {
 }
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error":self.1}))).into_response()
+        let body = if self.2.is_empty() {
+            json!({"error":self.1})
+        } else {
+            json!({"error":format!("{} ({})",self.1,self.2.join(", ")),"affected":self.2})
+        };
+        (self.0, Json(body)).into_response()
     }
 }
 type Result<T> = std::result::Result<T, Fault>;
@@ -142,10 +151,28 @@ pub async fn routes(
     if let Err(e) = reconcile(&c).await {
         tracing::warn!("initial inventory unavailable: {}", e.1);
     }
+    anyhow::ensure!(
+        !c.app.store.needs_restore_reconciliation()?,
+        "restore reconciliation is incomplete; check the runtime inventory"
+    );
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let wake = signal.clone();
+    let control = Arc::downgrade(&c);
+    c.app
+        .on_disable
+        .set(Box::new(move |ids| {
+            if let Some(c) = control.upgrade() {
+                for id in ids {
+                    gateway::cancel(&c, id);
+                }
+                wake.notify_one();
+            }
+        }))
+        .map_err(|_| anyhow::anyhow!("control routes already registered"))?;
     let bg = Arc::downgrade(&c);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::select! { _=tokio::time::sleep(std::time::Duration::from_secs(2))=>(), _=signal.notified()=>() }
             let Some(bg) = bg.upgrade() else { break };
             if let Err(e) = reconcile(&bg).await {
                 bg.trusted.store(false, Ordering::Release);

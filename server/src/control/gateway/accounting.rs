@@ -108,7 +108,7 @@ pub(super) fn reserve(
     token_limit: u64,
     request_limit: u64,
 ) -> Result<Reservation> {
-    let denied = || Fault(StatusCode::TOO_MANY_REQUESTS, "model allowance exhausted");
+    let denied = || Fault::new(StatusCode::TOO_MANY_REQUESTS, "model allowance exhausted");
     if request_limit > 0 {
         let requests: u64 = db.query_row(
             "SELECT count(*) FROM gateway_calls WHERE user=? AND model=? AND started>=?",

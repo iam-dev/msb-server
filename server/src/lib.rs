@@ -58,6 +58,7 @@ pub struct AppState {
     pub store: Store,
     pub mode: Mode,
     security: Arc<Security>,
+    on_disable: Arc<std::sync::OnceLock<Box<dyn Fn(&[String]) + Send + Sync>>>,
 }
 
 struct Security {
@@ -106,6 +107,7 @@ impl AppState {
             store,
             mode,
             security,
+            on_disable: Default::default(),
         })
     }
 
