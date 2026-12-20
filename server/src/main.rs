@@ -194,6 +194,7 @@ async fn run(
         options.gateway_audit_retention_days,
     );
     let router = application(state.clone(), &options, data_dir).await?;
+    msb_server::control::recover_interrupted_calls(&state.store)?;
     let worker_state = state.clone();
     let maintenance = tokio::spawn(async move {
         let mut tick = time::interval(Duration::from_secs(30));

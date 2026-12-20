@@ -107,6 +107,7 @@ async fn retention_startup_recovers_pending_calls_at_their_original_charge_and_t
             .unwrap();
     }
 
+    let _lease = crate::store::InstanceLease::acquire(&path).unwrap();
     let app = AppState::open(&path, crate::Mode::Local, "http://127.0.0.1".into()).unwrap();
     let _routes = routes(
         app.clone(),
@@ -117,6 +118,7 @@ async fn retention_startup_recovers_pending_calls_at_their_original_charge_and_t
     )
     .await
     .unwrap();
+    recover_interrupted_calls(&app.store).unwrap();
 
     app.store
         .read(|db| -> rusqlite::Result<()> {
@@ -143,14 +145,11 @@ async fn retention_startup_recovers_pending_calls_at_their_original_charge_and_t
 }
 
 #[tokio::test]
-async fn retention_rejects_reinitializing_control_without_recovering_live_calls() {
+async fn retention_opening_other_control_routes_leaves_live_calls_pending() {
     let dir = tempfile::tempdir().unwrap();
-    let app = AppState::open(
-        dir.path().join("gateway.sqlite"),
-        crate::Mode::Local,
-        "http://127.0.0.1".into(),
-    )
-    .unwrap();
+    let path = dir.path().join("gateway.sqlite");
+    let _lease = crate::store::InstanceLease::acquire(&path).unwrap();
+    let app = AppState::open(&path, crate::Mode::Local, "http://127.0.0.1".into()).unwrap();
     let rt = Arc::new(msb_runtime::FakeRuntime::default());
     let _routes = routes(app.clone(), rt.clone(), true, true, None)
         .await
@@ -159,7 +158,8 @@ async fn retention_rejects_reinitializing_control_without_recovering_live_calls(
         .write(|tx| reserve(tx, "user", "box", "model", 12, 8, 0, 0))
         .unwrap();
 
-    assert!(routes(app.clone(), rt, true, true, None).await.is_err());
+    let other = AppState::open(&path, crate::Mode::Local, "http://127.0.0.1".into()).unwrap();
+    let _other_routes = routes(other, rt, true, true, None).await.unwrap();
 
     let outcome: String = app
         .store

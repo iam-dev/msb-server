@@ -125,6 +125,14 @@ fn event(p: &Principal, action: &'static str, id: &str) -> AuditEvent {
 fn runtime_error<E>(_: E) -> Fault {
     Fault::unavailable("runtime operation failed; check host readiness")
 }
+
+/// Recover orphaned gateway reservations during service startup.
+/// Call after initializing the control routes, while holding the database's exclusive
+/// instance lease and before serving requests.
+pub fn recover_interrupted_calls(store: &crate::store::Store) -> rusqlite::Result<()> {
+    store.write(gateway::recover_interrupted)
+}
+
 pub async fn routes(
     app: AppState,
     rt: Arc<dyn Runtime>,
@@ -179,8 +187,6 @@ pub async fn routes(
             }
         }))
         .map_err(|_| anyhow::anyhow!("control routes already registered"))?;
-    // Recover old reservations after the one-time registration, before requests can arrive.
-    c.app.store.write(gateway::recover_interrupted)?;
     let bg = Arc::downgrade(&c);
     tokio::spawn(async move {
         loop {
