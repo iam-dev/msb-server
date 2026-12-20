@@ -119,6 +119,24 @@ def run(directory, mode, binaries):
         template = post('templates', dict(name='alpine', image='alpine:latest', cpu=1,
                                           memory_mb=256, policy_id=policy['id'], public=True))
         box = json.loads(cli('sandbox', 'create', 'alice', template['id']))['id']
+        # The demo cache is private to this process and never contacts a registry.
+        disposable = 'registry.example.org/cache:disposable'
+        unused = 'registry.example.org/cache:unused'
+        for ref in [disposable, unused]:
+            assert json.loads(cli('images', 'pull', ref))['reference'] == ref
+        cli('images', 'remove', 'alpine:latest', fail=409)
+        cli('images', 'remove', disposable)
+        cli('images', 'remove', disposable, fail=404)
+        removals = json.loads(cli('api', 'GET', 'audit?q=image.remove'))
+        assert [row['outcome'] for row in removals] == ['error', 'started', 'success', 'started', 'denied']
+        for result, intent in [(removals[0], removals[1]), (removals[2], removals[3])]:
+            assert result['versions']['operation'] == intent['versions']['operation']
+        assert disposable not in json.dumps(removals)
+        assert json.loads(cli('images', 'prune')) == [unused]
+        assert json.loads(cli('images', 'prune')) == []
+        [protected] = json.loads(cli('images'))
+        assert protected['reference'] == 'docker.io/library/alpine:latest'
+        assert protected['templates'] == ['alpine'] and protected['sandboxes'] == ['alice']
         # A stale launch request must never stop an active sandbox.
         stale_launch = 'aed2485c-d8cf-4bbf-9f32-f1fa83193aaa'
         cli('sandbox', 'cancel', box, stale_launch, fail=409)
@@ -157,6 +175,11 @@ def run(directory, mode, binaries):
             cli('instance', 'guest', url)
             cli('login', 'guest', '--stdin', stdin=password)
             assert json.loads(cli('sandbox', 'list')) == []
+            [visible] = json.loads(cli('images'))
+            assert visible['sandboxes'] == [] and visible['templates'] == ['alpine']
+            cli('images', 'pull', disposable, fail=403)
+            cli('images', 'remove', 'alpine:latest', fail=403)
+            cli('images', 'prune', fail=403)
             [granted] = json.loads(cli('models'))
             assert granted['requests_used'] == 0 and granted['request_limit'] == 7
             assert not {'provider_id', 'upstream', 'users', 'groups'} & granted.keys()
