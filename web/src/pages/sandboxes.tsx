@@ -1,0 +1,192 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArrowLeft, Box, Clock, Folder, Play, Plus, Search, ShieldCheck, Square, Terminal as TerminalIcon, Trash2 } from 'lucide-react'
+import { lazy, Suspense, useState } from 'react'
+import { type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
+import { granted, Link, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
+import { memory, number } from '@/lib/utils'
+import { SandboxFiles } from '@/components/files'
+import { SandboxForm } from '@/components/sandbox-form'
+import { SandboxState, SandboxTable } from '@/components/sandbox-table'
+import { Button } from '@/components/ui/button'
+import { Badge, Empty, ErrorMessage, Loading, PageHeading, Panel } from '@/components/ui/display'
+import { Modal } from '@/components/ui/dialog'
+import { Input, Select } from '@/components/ui/form'
+import { RuntimeNotice } from './overview'
+
+const Terminal = lazy(() => import('@/components/terminal'))
+
+export function Sandboxes() {
+  const { api, mode, user, path, navigate } = useDashboard()
+  const cache = useQueryClient()
+  const [search, setSearch] = useState('')
+  const [state, setState] = useState('')
+  const isCreate = path.includes('?create=1')
+  const rows = useResource<Sandbox[]>('/sandboxes', { interval: 5000 })
+  const overview = useResource<Overview>('/overview', { interval: 8000 })
+  const templates = useResource<Template[]>('/templates', { enabled: isCreate })
+  const models = useResource<Model[]>('/models', { enabled: isCreate })
+  const create = useMutation({
+    mutationFn: (value: NewSandbox) => api.request<Sandbox>('/sandboxes', { method: 'POST', json: value }),
+    onSuccess: (sandbox) => {
+      void cache.invalidateQueries({ queryKey: ['/sandboxes'] })
+      void cache.invalidateQueries({ queryKey: ['/overview'] })
+      navigate(sandbox?.id ? '/sandboxes/' + identifier(sandbox.id) : '/sandboxes')
+    },
+  })
+  const restart = useMutation({
+    mutationFn: () => api.request('/sandboxes/restart-outdated', { method: 'POST' }),
+    onSuccess: () => void cache.invalidateQueries({ queryKey: ['/sandboxes'] }),
+  })
+  const list = visibleSandboxes(rows.data ?? [], user)
+  const filtered = list.filter((entry) => {
+    const searchText = [entry.name, entry.image, entry.template, entry.model, user.admin ? entry.username : ''].join(' ').toLowerCase()
+    return (!state || entry.state === state) && searchText.includes(search.trim().toLowerCase())
+  })
+
+  return <div className="page-stack">
+    <PageHeading title="Sandboxes" description="Create, inspect, and operate isolated workspaces."
+      actions={<>
+        {user.admin && list.some((item) => item.outdated) && <Button variant="secondary" disabled={restart.isPending} onClick={() => restart.mutate()}>Restart out-of-date</Button>}
+        <Button onClick={() => { create.reset(); navigate('/sandboxes?create=1') }}><Plus size={16} /> New sandbox</Button>
+      </>} />
+    {overview.data?.runtime === 'demo' && <p className="callout">Demo simulator. Sandbox operations use an in-memory runtime.</p>}
+    {overview.data && <RuntimeNotice data={overview.data} local={mode === 'local'} />}
+    <ErrorMessage error={restart.error} />
+    <Panel title="Sandbox inventory" icon={<Box size={17} />} action={<Badge>{number.format(list.length)} total</Badge>}>
+      <div className="filter-bar">
+        <label className="search-field"><Search size={16} /><Input aria-label="Filter sandboxes" placeholder="Filter sandboxes…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+        <Select className="filter-select" aria-label="Filter by sandbox state" value={state} onChange={(event) => setState(event.target.value)}>
+          <option value="">All states</option>
+          {[...new Set(list.map((item) => item.state))].map((value) => <option key={value} value={value}>{value}</option>)}
+        </Select>
+      </div>
+      <ErrorMessage error={rows.error} retry={() => void rows.refetch()} />
+      {rows.isPending ? <Loading /> : rows.data && <SandboxTable data={filtered} showOwner={mode === 'server' && user.admin} />}
+    </Panel>
+    <Modal open={isCreate} onOpenChange={(open) => { if (!open) navigate('/sandboxes') }}
+      title="Create sandbox" description="Start an isolated workspace from a granted template.">
+      <ErrorMessage error={create.error || templates.error || models.error} />
+      {templates.isPending ? <Loading /> : <SandboxForm
+        local={mode === 'local'} templates={granted(templates.data ?? [], user)} models={granted(models.data ?? [], user)}
+        busy={create.isPending} onSubmit={(value) => create.mutate(value)}
+      />}
+    </Modal>
+  </div>
+}
+
+const detailViews = [
+  { label: 'Details', icon: Box },
+  { label: 'Terminal', icon: TerminalIcon },
+  { label: 'Files', icon: Folder },
+  { label: 'Logs', icon: Clock },
+  { label: 'Policy', icon: ShieldCheck },
+  { label: 'Usage', icon: undefined },
+] as const
+
+export function SandboxDetail({ id }: { id: string }) {
+  const { api, navigate, user, mode } = useDashboard()
+  const cache = useQueryClient()
+  const [tab, setTab] = useState<(typeof detailViews)[number]['label']>('Details')
+  const [deleting, setDeleting] = useState(false)
+  const endpoint = '/sandboxes/' + identifier(id)
+  const result = useResource<Sandbox>(endpoint, { interval: 5000 })
+  const change = useMutation({
+    mutationFn: (action: 'start' | 'stop' | 'delete') => action === 'delete'
+      ? api.request(endpoint, { method: 'DELETE' })
+      : api.request(endpoint + '/' + action, { method: 'POST' }),
+    onSuccess: (_, action) => {
+      void Promise.all([
+        cache.invalidateQueries({ queryKey: [endpoint] }),
+        cache.invalidateQueries({ queryKey: ['/sandboxes'] }),
+        cache.invalidateQueries({ queryKey: ['/overview'] }),
+      ])
+      if (action === 'delete') navigate('/sandboxes')
+    },
+  })
+  const sandbox = result.data && visibleSandboxes([result.data], user)[0]
+  if (!sandbox) return <div className="page-stack">
+    <Button asChild size="sm" variant="ghost"><Link href="/sandboxes"><ArrowLeft size={16} /> Sandboxes</Link></Button>
+    {result.isPending ? <Loading /> : result.error ? <ErrorMessage error={result.error} retry={() => void result.refetch()} />
+      : <Empty title="Sandbox unavailable" />}
+  </div>
+
+  const running = sandbox.state === 'running'
+  const startable = ['stopped', 'error', 'failed', 'external'].includes(sandbox.state)
+  const removable = startable || sandbox.state === 'quarantined'
+
+  return <div className="page-stack">
+    <div><Button asChild size="sm" variant="ghost"><Link href="/sandboxes"><ArrowLeft size={16} /> Sandboxes</Link></Button></div>
+    <PageHeading title={sandbox.name} description={[sandbox.template, sandbox.image].filter(Boolean).join(' · ') || 'Sandbox details'}
+      actions={<>
+        {startable && <Button disabled={change.isPending} onClick={() => change.mutate('start')}><Play size={16} /> Start sandbox</Button>}
+        {running && <Button variant="secondary" disabled={change.isPending} onClick={() => change.mutate('stop')}><Square size={15} /> Stop sandbox</Button>}
+        {removable && <Button variant="secondary" disabled={change.isPending} onClick={() => { change.reset(); setDeleting(true) }}><Trash2 size={15} /> Delete sandbox</Button>}
+      </>} />
+    <div className="actions"><SandboxState state={sandbox.state} />
+      {sandbox.outdated && <Badge tone="amber">Out of date</Badge>}
+      {sandbox.external && <Badge>External</Badge>}
+    </div>
+    {!deleting && <ErrorMessage error={change.error || result.error} />}
+    <div className="detail-tabs" aria-label="Sandbox views" role="group">
+      {detailViews.map(({ label, icon: Icon }) => <button key={label} type="button" aria-pressed={tab === label} onClick={() => setTab(label)}>{Icon && <Icon size={16} />}{label}</button>)}
+    </div>
+    {tab === 'Details' && <Panel title="Launch details"><dl className="details-grid">
+      <Detail term="Sandbox ID" value={sandbox.id} />
+      {mode === 'server' && <Detail term="Owner" value={sandbox.username || sandbox.owner} />}
+      <Detail term="Template" value={sandbox.template} />
+      <Detail term="Template version" value={sandbox.template_version} />
+      <Detail term="Policy version" value={sandbox.policy_version} />
+      <Detail term="Image" value={sandbox.image} />
+      <Detail term="Image digest" value={sandbox.image_digest} />
+      <Detail term="Session generation" value={sandbox.session_generation ?? sandbox.generation} />
+      <Detail term="Runtime version" value={sandbox.runtime_version ?? sandbox.microsandbox_version} />
+      <Detail term="Admission decision" value={sandbox.admission_decision} />
+      <Detail term="CPU" value={number.format(sandbox.cpu) + ' vCPU'} />
+      <Detail term="Memory" value={memory(sandbox.memory_mb)} />
+      <Detail term="Disk reservation" value={typeof sandbox.disk_mb === 'number' ? memory(sandbox.disk_mb) : undefined} />
+    </dl></Panel>}
+    {tab === 'Terminal' && (running
+      ? <Suspense fallback={<Loading />}><Terminal endpoint={endpoint + '/terminal'} /></Suspense>
+      : <Panel title="Terminal"><Empty title="Start the sandbox to open a terminal" /></Panel>)}
+    {tab === 'Files' && <SandboxFiles sandbox={id} writable={running} />}
+    {tab === 'Logs' && <SandboxLogs endpoint={endpoint} />}
+    {tab === 'Policy' && <Panel title="Effective network rules"><RuleList rules={sandbox.rules ?? []} /></Panel>}
+    {tab === 'Usage' && <Panel title="Sandbox usage"><dl className="details-grid">
+      <Detail term="Active model" value={sandbox.model} />
+      <Detail term="Gateway requests" value={sandbox.requests ?? sandbox.gateway_requests} />
+      <Detail term="Input tokens" value={sandbox.input_tokens} />
+      <Detail term="Output tokens" value={sandbox.output_tokens} />
+      <Detail term="Reserved CPU" value={number.format(sandbox.cpu) + ' vCPU'} />
+      <Detail term="Reserved memory" value={memory(sandbox.memory_mb)} />
+    </dl></Panel>}
+    <Modal open={deleting} onOpenChange={setDeleting} title="Delete sandbox"
+      description={'Permanently remove ' + sandbox.name + ' and its files?'}>
+      <ErrorMessage error={change.error} />
+      <div className="form-footer"><Button variant="danger" disabled={change.isPending} onClick={() => change.mutate('delete')}>Delete sandbox</Button></div>
+    </Modal>
+  </div>
+}
+
+function Detail({ term, value }: { term: string; value: unknown }) {
+  return <div><dt>{term}</dt><dd>{typeof value === 'string' || typeof value === 'number' ? value || (value === 0 ? '0' : '—') : '—'}</dd></div>
+}
+
+function SandboxLogs({ endpoint }: { endpoint: string }) {
+  const { api } = useDashboard()
+  const [follow, setFollow] = useState(true)
+  const route = endpoint + '/logs'
+  const logs = useQuery({ queryKey: [route], queryFn: ({ signal }) =>
+    api.request<string>(route, { response: 'text', signal }), refetchInterval: follow ? 3000 : false })
+  return <Panel title="Sandbox logs" action={<Button variant="secondary" size="sm" onClick={() => setFollow(!follow)}>{follow ? 'Pause refresh' : 'Resume refresh'}</Button>}>
+    <ErrorMessage error={logs.error} retry={() => void logs.refetch()} />
+    {logs.isPending ? <Loading /> : logs.data ? <pre className="log-output">{logs.data}</pre> : !logs.error && <Empty title="No log output" />}
+  </Panel>
+}
+
+export function RuleList({ rules }: { rules: Rule[] }) {
+  if (!rules.length) return <Empty title="No rules available" />
+  return <ol className="rule-list-display">{rules.map((rule, index) => <li key={index}>
+    <Badge tone={rule.action === 'allow' ? 'green' : 'amber'}>{rule.action}</Badge>
+    <code>{rule.host}</code><code>{rule.protocol?.toUpperCase() || 'Any protocol'}</code><code>{rule.port || 'Any port'}</code>
+  </li>)}</ol>
+}
