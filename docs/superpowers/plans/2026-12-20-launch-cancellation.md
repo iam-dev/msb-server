@@ -8,3 +8,4 @@
 - [ ] Review each change, combine the worktrees, document API and operator behavior, and verify in the integrated workspace with Rust, Chromium, compiled journeys and package smoke checks. Keep deployment gated on live host proofs.
 
 - [ ] In `server/tests/control.rs` insert repeated maximum prompt and output observations. Reproduce the failing list and detail requests. Replace the overflow-prone sums in `server/src/control/lifecycle.rs` with bounded counters and recheck both endpoints using `cargo test --locked -p msb-server --test control sandbox_usage`.
+- [ ] In `server/tests/control.rs`, drop the original HTTP future after cancellation during a paused start and confirm cleanup finishes. Cover existing-workspace restart with file retention. Exercise the lock and task lifetime changes in `server/src/control` with the fake adapter. Preserve the existing runtime deadline, activation transaction and scope of bulk actions.

@@ -15,3 +15,7 @@ Persist Stopping with an unconfirmed stop without waiting for the runtime operat
 ## Inventory availability
 
 Pending attempts must remain discoverable even if a different sandbox has unusually large usage. SQLite integer sums can overflow across multiple provider observations. Sum each sandbox's prompt and completion counts independently using saturating unsigned arithmetic, matching model and session counters. Preserve the existing request window and owner checks.
+
+## Client disconnect
+
+A user may leave the dashboard while the original request is waiting for a runtime response. Once a managed launch begins, the service owns activation checks and cleanup even if the caller disconnects. Acquire the operations lock before handing work to a task so an abandoned queued HTTP request cannot start later. Keep the existing 120-second runtime deadline and conservative handling of unconfirmed outcomes. Batch restarts run only in demo mode and keep their existing lock and admission checks.
