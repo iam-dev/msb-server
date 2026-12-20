@@ -64,6 +64,11 @@ impl Probe {
         Probe::new(ProbeKind::RawTcp, host, port, label)
     }
 
+    /// Raw TCP/443 to a TLS listener, stopping after the first server handshake message.
+    pub fn tls_tcp(host: impl Into<String>, label: impl Into<String>) -> Probe {
+        Probe::new(ProbeKind::TlsTcp, host, 443, label)
+    }
+
     /// A DNS-over-TCP probe: sends a length-prefixed DNS query and requires a valid matching
     /// DNS response. A TCP handshake alone is insufficient.
     pub fn dns_tcp(host: impl Into<String>, port: u16, label: impl Into<String>) -> Probe {

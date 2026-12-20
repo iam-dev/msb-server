@@ -64,6 +64,10 @@ pub enum ProbeKind {
     /// A connection the peer never answers is "could not evaluate", never "connected" or "not
     /// connected": the gateway may have accepted the handshake before deciding policy.
     RawTcp,
+    /// A raw TCP connection to a TLS listener. Send a ClientHello over nc and require a complete
+    /// ServerHello as first-flight evidence. This probe sends no HTTP request. The caller must
+    /// disable gateway TLS interception for this hostname so only the peer can reply.
+    TlsTcp,
     /// DNS over TCP (RFC 7766): send a length-prefixed DNS query and require a valid DNS response
     /// with a matching transaction ID. A TCP handshake alone is not evidence; malformed, truncated,
     /// or unrelated responses are not evidence of reachability.
@@ -79,6 +83,7 @@ pub struct Seen {
 }
 
 pub(crate) const IDENTITY_GATEWAY_MARKER: &str = "msb-proofs identity gateway";
+pub(crate) const TLS_TCP_NO_REPLY: &str = "nc exited without a TLS reply";
 
 /// The guest-side tools' own limits: connect 3 s, idle read 3 s (HTTPS: 4 s per operation).
 /// The helper's wall-clock limit covers them plus exec overhead; its expiry is "could not evaluate".
@@ -118,6 +123,43 @@ fn printf_bytes(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "\\x{b:02x}");
     }
     out
+}
+
+fn tls_client_hello(host: &str) -> Result<Vec<u8>> {
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let server = rustls::pki_types::ServerName::try_from(host.to_owned())?;
+    let mut client = rustls::ClientConnection::new(std::sync::Arc::new(config), server)?;
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello)?;
+    Ok(hello)
+}
+
+fn is_tls_server_hello(bytes: &[u8]) -> bool {
+    // TLS Handshake record (22), followed by a ServerHello message (2). The
+    // minimum 38-byte body contains version, random, empty session ID, cipher and compression.
+    let [
+        22,
+        3,
+        1..=3,
+        record_hi,
+        record_lo,
+        2,
+        hello_hi,
+        hello_mid,
+        hello_lo,
+        ..,
+    ] = bytes
+    else {
+        return false;
+    };
+    let record_len = usize::from(u16::from_be_bytes([*record_hi, *record_lo]));
+    let hello_len = u32::from_be_bytes([0, *hello_hi, *hello_mid, *hello_lo]) as usize;
+    hello_len >= 38 && hello_len + 4 <= record_len && record_len + 5 <= bytes.len()
 }
 
 /// The `sh -c` script for one probe. `host` and `port` are validated, never interpolated raw.
@@ -176,14 +218,21 @@ pub fn probe_script_path(kind: ProbeKind, host: &str, port: u16, path: &str) -> 
             format!("wget -S -T 4 -O /dev/null --no-check-certificate 'https://{url_host}:{port}/'")
         }
         // The first flight is followed by a pause so the peer's answer arrives before stdin ends.
-        // Only the first 64 bytes are shown (hex); the count is of everything received.
-        ProbeKind::RawTcp => format!(
-            "f=/tmp/proof-raw.$$; \
-             (printf '{RAW_FIRST_FLIGHT}'; sleep 2) | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
+        // Capture the first response record for TLS and only a bounded prefix for ordinary TCP.
+        ProbeKind::RawTcp | ProbeKind::TlsTcp => {
+            let (payload, capture) = if kind == ProbeKind::TlsTcp {
+                (printf_bytes(&tls_client_hello(host)?), 4096)
+            } else {
+                (RAW_FIRST_FLIGHT.to_owned(), 64)
+            };
+            format!(
+                "f=/tmp/proof-raw.$$; \
+             (printf '{payload}'; sleep 2) | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
              n=$(wc -c <\"$f\" | tr -d ' '); \
-             head -c 64 \"$f\" | od -An -tx1 | tr -d ' \\n'; rm -f \"$f\"; \
+             head -c {capture} \"$f\" | od -An -tx1 | tr -d ' \\n'; rm -f \"$f\"; \
              echo; echo \"nc-exit=$rc bytes=$n\""
-        ),
+            )
+        }
         // DNS over TCP: send a length-prefixed query and capture the response bytes. The response is
         // validated in Rust (matching transaction ID and DNS header), not by the guest.
         ProbeKind::DnsTcp => {
@@ -554,15 +603,17 @@ pub fn classify_probe(
     }
     // For the nc scripts the tool's exit code is on the summary line; the script itself exits 0.
     let (tool_code, raw_bytes) = match kind {
-        ProbeKind::Marker | ProbeKind::IdentityGateway | ProbeKind::RawTcp | ProbeKind::DnsTcp => {
-            match parse_raw_summary(stdout) {
-                Some((126 | 127, _)) => {
-                    return cannot("the probe tool is missing or not executable");
-                }
-                Some((rc, n)) => (rc, Some(n)),
-                None => return cannot("the raw probe printed no summary line"),
+        ProbeKind::Marker
+        | ProbeKind::IdentityGateway
+        | ProbeKind::RawTcp
+        | ProbeKind::TlsTcp
+        | ProbeKind::DnsTcp => match parse_raw_summary(stdout) {
+            Some((126 | 127, _)) => {
+                return cannot("the probe tool is missing or not executable");
             }
-        }
+            Some((rc, n)) => (rc, Some(n)),
+            None => return cannot("the raw probe printed no summary line"),
+        },
         _ => (code, None),
     };
     match kind {
@@ -650,12 +701,25 @@ pub fn classify_probe(
             }),
             None => cannot("unrecognised probe output"),
         },
-        ProbeKind::RawTcp => {
+        ProbeKind::RawTcp | ProbeKind::TlsTcp => {
             let n = raw_bytes.unwrap_or(0);
             if n > 0 {
+                if kind == ProbeKind::TlsTcp {
+                    let valid = parse_hex_bytes(raw_response(stdout)).is_some_and(|bytes| {
+                        bytes.len() as u64 <= n && is_tls_server_hello(&bytes)
+                    });
+                    if !valid {
+                        return cannot("peer bytes did not contain a complete TLS ServerHello");
+                    }
+                }
+                let evidence = if kind == ProbeKind::TlsTcp {
+                    format!("nc exit {tool_code}; TLS ServerHello from the peer ({n} bytes)")
+                } else {
+                    format!("nc exit {tool_code}; {n} bytes back from the peer")
+                };
                 Ok(Seen {
                     connected: true,
-                    evidence: format!("nc exit {tool_code}; {n} bytes back from the peer"),
+                    evidence,
                 })
             } else if is_tool_timeout(stderr) {
                 cannot("the probe tool timed out; reachability cannot be decided")
@@ -668,6 +732,8 @@ pub fn classify_probe(
                         "nc exit {tool_code}; no bytes from the peer; stderr: {err_kind}"
                     ),
                 })
+            } else if tool_code == 0 && kind == ProbeKind::TlsTcp {
+                cannot(TLS_TCP_NO_REPLY)
             } else if tool_code == 0 {
                 cannot(
                     "the connection opened but the peer sent nothing back: the gateway may have accepted the \
