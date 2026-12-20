@@ -159,6 +159,18 @@ async fn server_bootstrap_manages_users_groups_tokens_and_audits_changes() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
+        call(
+            &router,
+            "GET",
+            "/audit?q=user&limit=1",
+            Value::Null,
+            &operator_csrf,
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
         call(&router, "DELETE", &member_route, Value::Null, &browser)
             .await
             .0,
@@ -256,6 +268,141 @@ async fn server_bootstrap_manages_users_groups_tokens_and_audits_changes() {
     }
     assert!(!events.to_string().contains(secret));
     assert!(!events.to_string().contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn audit_searches_and_pages_retained_history() {
+    let (_dir, state, router) = setup(Mode::Server);
+    let (cookie, csrf) = login(&router).await;
+    let browser = browser(&cookie, &csrf);
+    let older = "00000000000000000000000000000001";
+    let first_tie = "0000000000000000000000000000000f";
+    let second_tie = "00000000000000000000000000000002";
+    state
+        .store
+        .write::<_, rusqlite::Error>(|db| {
+            let mut insert = db.prepare(
+                "INSERT INTO audit_events (event_id,time,actor,action,target,outcome,reason,versions)
+                 VALUES (?1,?2,'system','template.update',?3,'allow','updated',?4)",
+            )?;
+            let versions = r#"{"template":"RÉLEASE_%"}"#;
+            insert.execute(rusqlite::params![first_tie, 2, "first", versions])?;
+            insert.execute(rusqlite::params![second_tie, 2, "second", versions])?;
+            insert.execute(rusqlite::params![older, 1, "older", versions])?;
+            for index in 0..1000 {
+                insert.execute(rusqlite::params![
+                    format!("filler-{index}"),
+                    3,
+                    "filler",
+                    r#"{"template":"RÉLEASE22"}"#,
+                ])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let (status, _, default) = call(&router, "GET", "/audit", Value::Null, &browser).await;
+    assert_eq!(status, StatusCode::OK);
+    let default = default.as_array().unwrap();
+    assert_eq!(default.len(), 1000);
+    assert!(default.iter().all(|event| event["id"] != second_tie));
+
+    let (status, _, found) = call(
+        &router,
+        "GET",
+        "/audit?q=+r%C3%A9lease_%25+&limit=1",
+        Value::Null,
+        &browser,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    assert_eq!(found[0]["id"], second_tie);
+    assert_eq!(found[0]["versions"], json!({"template":"RÉLEASE_%"}));
+
+    let (status, _, page) = call(
+        &router,
+        "GET",
+        &format!("/audit?q=r%C3%A9lease_%25&before={second_tie}&limit=2"),
+        Value::Null,
+        &browser,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page.as_array().unwrap().len(), 2);
+    assert_eq!(page[0]["id"], first_tie);
+    assert_eq!(page[1]["id"], older);
+
+    let (status, _, page) = call(
+        &router,
+        "GET",
+        &format!("/audit?q={older}&before={first_tie}"),
+        Value::Null,
+        &browser,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], older);
+
+    let (status, _, page) = call(
+        &router,
+        "GET",
+        &format!("/audit?before={older}"),
+        Value::Null,
+        &browser,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page, json!([]));
+
+    state.store.prune_audit(1, 1).unwrap();
+    assert_eq!(
+        call(
+            &router,
+            "GET",
+            &format!("/audit?before={older}"),
+            Value::Null,
+            &browser,
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn audit_rejects_invalid_query_values() {
+    let (_dir, _state, router) = setup(Mode::Server);
+    let (cookie, csrf) = login(&router).await;
+    let browser = browser(&cookie, &csrf);
+    let long_query = format!("q={}", "x".repeat(257));
+    for query in [
+        "limit=0",
+        "limit=1001",
+        "limit=-1",
+        "limit=one",
+        "limit=1&limit=2",
+        "before=",
+        "before=unknown",
+        &long_query,
+    ] {
+        let (status, _, body) = call(
+            &router,
+            "GET",
+            &format!("/audit?{query}"),
+            Value::Null,
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(body["error"].is_string(), "{query}: {body}");
+    }
+
+    let query_at_limit = format!("/audit?q=+{}+", "%C3%A9".repeat(256));
+    let (status, _, body) = call(&router, "GET", &query_at_limit, Value::Null, &browser).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
 }
 
 #[tokio::test]

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{now, uuid};
 
+pub(crate) const MAX_AUDIT_PAGE_SIZE: usize = 1000;
+
 /// Record only known actions and reasons, generated resource IDs, and version references.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AuditEvent {
@@ -76,6 +78,30 @@ impl AuditEvent {
             reason: row.get(6)?,
             versions,
         })
+    }
+
+    pub(crate) fn row_matches(row: &rusqlite::Row<'_>, query: &str) -> rusqlite::Result<bool> {
+        // SQLite's built-in lower() only handles ASCII. Match the retained text as Unicode.
+        for column in [0, 2, 3, 4, 5, 6, 7] {
+            let value = row.get_ref(column)?;
+            let text = value.as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    value.data_type(),
+                    Box::new(error),
+                )
+            })?;
+            if text.contains(query)
+                || text
+                    .bytes()
+                    .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
+                    && text.to_lowercase().contains(query)
+            {
+                return Ok(true);
+            }
+        }
+        let time: i64 = row.get(1)?;
+        Ok(time.to_string().contains(query))
     }
 }
 

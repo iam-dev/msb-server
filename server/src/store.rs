@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use axum::http::StatusCode;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
     backup::{Backup, StepResult},
@@ -14,8 +15,8 @@ use rusqlite::{
 };
 
 use crate::{
-    Mode, Principal,
-    audit::{self, AuditEvent},
+    ApiError, Mode, Principal,
+    audit::{self, AuditEvent, MAX_AUDIT_PAGE_SIZE},
     now, password, uuid,
 };
 
@@ -256,13 +257,37 @@ impl Store {
     }
 
     pub fn audit_events(&self) -> rusqlite::Result<Vec<AuditEvent>> {
-        self.read(|db| {
-            let mut query = db.prepare(
-                "SELECT event_id,time,actor,action,target,outcome,reason,versions
-                FROM audit_events ORDER BY time DESC, sequence DESC LIMIT 1000",
-            )?;
-            query.query_map([], AuditEvent::from_row)?.collect()
-        })
+        self.read(|db| load_audit_events(db, None, None, MAX_AUDIT_PAGE_SIZE))
+    }
+
+    pub(crate) fn audit_event_page(
+        &self,
+        search: Option<&str>,
+        before: Option<&str>,
+        limit: usize,
+        check_access: impl FnOnce(&Transaction<'_>) -> Result<(), ApiError>,
+    ) -> Result<Option<Vec<AuditEvent>>, ApiError> {
+        let mut db = readonly(self.path()).map_err(|error| {
+            tracing::error!(%error, "audit database open failed");
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Audit query failed")
+        })?;
+        // Check access, look up the cursor and read the page from one SQLite snapshot.
+        let tx = db.transaction()?;
+        check_access(&tx)?;
+        let Some(before) = before else {
+            return Ok(Some(load_audit_events(&tx, search, None, limit)?));
+        };
+        let cursor = tx
+            .query_row(
+                "SELECT time,sequence FROM audit_events WHERE event_id = ?1",
+                [before],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+        Ok(Some(load_audit_events(&tx, search, Some(cursor), limit)?))
     }
 
     /// Use after a safety action has succeeded. Audit failures never undo that action.
@@ -429,6 +454,40 @@ impl Store {
         copy_database(&prepared, &mut destination)?;
         Ok(())
     }
+}
+
+fn load_audit_events(
+    db: &Connection,
+    search: Option<&str>,
+    cursor: Option<(i64, i64)>,
+    limit: usize,
+) -> rusqlite::Result<Vec<AuditEvent>> {
+    let bound = if cursor.is_some() {
+        "WHERE (time, sequence) < (?1, ?2)"
+    } else {
+        ""
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT event_id,time,actor,action,target,outcome,reason,versions
+         FROM audit_events {bound} ORDER BY time DESC, sequence DESC"
+    ))?;
+    let mut rows = match cursor {
+        Some((time, sequence)) => statement.query(params![time, sequence])?,
+        None => statement.query([])?,
+    };
+    let mut events = Vec::new();
+    while events.len() < limit {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        if let Some(search) = search
+            && !AuditEvent::row_matches(row, search)?
+        {
+            continue;
+        }
+        events.push(AuditEvent::from_row(row)?);
+    }
+    Ok(events)
 }
 
 fn parent_dir(path: &Path) -> &Path {

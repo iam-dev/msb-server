@@ -67,6 +67,7 @@ struct Security {
     cookie_name: String,
     local: Option<LocalCredentials>,
     password_slots: Arc<Semaphore>,
+    audit_search_slots: Arc<Semaphore>,
     dummy_password: String,
 }
 
@@ -101,6 +102,7 @@ impl AppState {
             cookie_name: format!("__Host-msb-{instance_id}"),
             local,
             password_slots: Arc::new(Semaphore::new(4)),
+            audit_search_slots: Arc::new(Semaphore::new(2)),
             dummy_password: password::hash(&auth::new_token())?,
         });
         Ok(Self {

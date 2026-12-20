@@ -1,6 +1,6 @@
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ApiError, ApiJson, AppState, Credential, Principal,
-    audit::{self, AuditEvent},
+    audit::{self, AuditEvent, MAX_AUDIT_PAGE_SIZE},
     auth::{self, current_admin, require_admin},
     authz, now, password, store, uuid,
 };
@@ -526,12 +526,63 @@ pub(crate) async fn revoke_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuditQuery {
+    q: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
 pub(crate) async fn audit(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
+    query: Result<Query<AuditQuery>, QueryRejection>,
 ) -> Result<Json<Vec<AuditEvent>>, ApiError> {
     require_admin(&principal)?;
-    Ok(Json(state.store.audit_events()?))
+    let Query(query) = query.map_err(|_| ApiError::bad_request("Invalid audit query"))?;
+    let limit = query.limit.unwrap_or(MAX_AUDIT_PAGE_SIZE);
+    if !(1..=MAX_AUDIT_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError::bad_request("Audit limit must be from 1 to 1000"));
+    }
+    let text = query.q.as_deref().unwrap_or_default().trim();
+    if text.chars().count() > 256 {
+        return Err(ApiError::bad_request("Audit query exceeds 256 characters"));
+    }
+    let search = (!text.is_empty()).then(|| text.to_lowercase());
+    let permit = if search.is_some() {
+        Some(
+            state
+                .security
+                .audit_search_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many concurrent audit searches",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let page = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        state
+            .store
+            .audit_event_page(search.as_deref(), query.before.as_deref(), limit, |tx| {
+                current_admin(&credential, &state, tx).map(|_| ())
+            })
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "audit query failed");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Audit query failed")
+    })??
+    .ok_or_else(|| ApiError::bad_request("Invalid or expired audit cursor"))?;
+    Ok(Json(page))
 }
 
 fn allowed(
@@ -541,4 +592,106 @@ fn allowed(
     reason: &'static str,
 ) -> AuditEvent {
     AuditEvent::new(&actor.username, action, target, "allow", reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, header},
+        middleware::{self, Next},
+        routing::get,
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn local_state() -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::open(
+            directory.path().join("db.sqlite3"),
+            crate::Mode::Local,
+            "control.example".into(),
+        )
+        .unwrap();
+        (directory, state)
+    }
+
+    fn audit_request(state: &AppState, uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header(header::HOST, "control.example")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", state.local_token().unwrap()),
+            )
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn saturated_audit_search_keeps_unfiltered_pages_available() {
+        let (_directory, state) = local_state();
+        let router = crate::app(state.clone(), Router::new());
+
+        let slots = &state.security.audit_search_slots;
+        let occupied = slots
+            .try_acquire_many(slots.available_permits().try_into().unwrap())
+            .unwrap();
+        for (uri, status) in [
+            ("/api/v1/audit?q=event", StatusCode::TOO_MANY_REQUESTS),
+            ("/api/v1/audit", StatusCode::OK),
+            ("/api/v1/audit?q=+&limit=1", StatusCode::OK),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(audit_request(&state, uri))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{uri}");
+        }
+
+        drop(occupied);
+        let response = router
+            .oneshot(audit_request(&state, "/api/v1/audit?q=event"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn audit_rechecks_access_before_reading_the_page() {
+        for (update, status) in [
+            ("UPDATE users SET admin = 0", StatusCode::FORBIDDEN),
+            (
+                "UPDATE instance SET credential_generation = credential_generation + 1",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let (_directory, state) = local_state();
+            let router = Router::new()
+                .route("/api/v1/audit", get(audit))
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    move |State(state): State<AppState>, request: Request<Body>, next: Next| async move {
+                        state
+                            .store
+                            .write::<_, rusqlite::Error>(|db| db.execute(update, []))
+                            .unwrap();
+                        next.run(request).await
+                    },
+                ))
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    auth::authenticate,
+                ))
+                .with_state(state.clone());
+            let response = router
+                .oneshot(audit_request(&state, "/api/v1/audit?q=event"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
 }
