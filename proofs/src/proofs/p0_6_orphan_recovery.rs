@@ -307,7 +307,7 @@ fn runtime_name(cmdline: &[u8]) -> Option<&str> {
 }
 
 #[cfg(target_os = "linux")]
-fn processes(home: &Path) -> Result<Vec<(u32, String)>> {
+pub(crate) fn processes(home: &Path) -> Result<Vec<(u32, String)>> {
     use std::os::unix::fs::MetadataExt;
     let home_name = home
         .file_name()
@@ -329,13 +329,15 @@ fn processes(home: &Path) -> Result<Vec<(u32, String)>> {
                     result.push((pid, name.to_owned()));
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
-                if e.kind() == ErrorKind::PermissionDenied
-                    && entry.metadata().is_ok_and(|m| m.uid() == uid)
-                {
-                    return Err(e.into());
-                }
-            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => match entry.metadata() {
+                Ok(metadata) if metadata.uid() != uid => {}
+                Ok(_) => return Err(e.into()),
+                Err(meta_error)
+                    if meta_error.kind() == ErrorKind::NotFound
+                        || meta_error.raw_os_error() == Some(3) => {}
+                Err(meta_error) => return Err(meta_error.into()),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) if e.raw_os_error() == Some(3) => {} // Process exited while reading.
             Err(e) => return Err(e.into()),
         }
@@ -682,11 +684,11 @@ async fn sample(
     cx: &ProofCx,
     home: &Path,
     group: &Group,
+    name: &str,
     n: usize,
     durations: Option<(Duration, Duration, bool)>,
-) -> Result<Sample> {
-    let name = cx.name(PROOF, &format!("{}-{n}", group.name));
-    let mut launch = Launcher::start(cx, home, group.mode, &name).await?;
+) -> Result<Option<Sample>> {
+    let mut launch = Launcher::start(cx, home, group.mode, name).await?;
     launch.wait("intent", LIFECYCLE_LIMIT).await?;
     let recorded = std::fs::read_to_string(home.join("intent.log"))?
         .lines()
@@ -726,30 +728,30 @@ async fn sample(
     }
     launch.kill().await?;
 
-    let first = inventory(home).await;
-    let ps = processes(home);
-    let mut result = Sample::default();
-    if phase_correct {
-        result.intent = Some(recorded);
-        result.record_inventory(&first, ps.as_deref().ok(), &name);
-    }
+    let mut evidence = if phase_correct {
+        let first = inventory(home).await;
+        let ps = processes(home);
+        let mut sample = Sample {
+            intent: Some(recorded),
+            ..Sample::default()
+        };
+        sample.record_inventory(&first, ps.as_deref().ok(), name);
+        Some(sample)
+    } else {
+        None
+    };
     let recovered = timed(
         "confirm sandbox absence within thirty seconds",
         RECONCILE_LIMIT,
-        async { Ok(reconcile(home, std::slice::from_ref(&name)).await) },
+        async { Ok(reconcile(home, &[name.to_owned()]).await) },
     )
     .await;
-    if phase_correct {
-        result.absent = recovered.ok().map(|r| r.confirmed.contains(&name));
+    if let Some(sample) = &mut evidence {
+        sample.absent = recovered
+            .ok()
+            .map(|r| r.confirmed.iter().any(|candidate| candidate == name));
     }
-    if group.workspace.is_some() || group.workspace_state.is_some() {
-        let (volume_present, readable) = workspace(cx, home, &name, n, group)
-            .await
-            .unwrap_or_default();
-        result.workspace = if phase_correct { readable } else { None };
-        result.volume_present = if phase_correct { volume_present } else { None };
-    }
-    Ok(result)
+    Ok(evidence)
 }
 
 async fn workspace(
@@ -934,7 +936,43 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
         };
         let mut trials = Vec::new();
         for n in 0..count {
-            let evidence = sample(cx, &home, &group, n, warm).await.unwrap_or_default();
+            let name = cx.name(PROOF, &format!("{}-{n}", group.name));
+            let evidence = sample(cx, &home, &group, &name, n, warm)
+                .await
+                .ok()
+                .flatten();
+            if group.point == Point::DuringCreate {
+                let absent = evidence.as_ref().is_some_and(|s| s.absent == Some(true));
+                in_flight_valid &= absent;
+                if absent {
+                    // Begin observing before a fresh VM mounts the recovered workspace.
+                    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+                    let first_seen = processes(&home)
+                        .map(|ps| ps.iter().any(|(_, candidate)| candidate == &name));
+                    let home = home.clone();
+                    let watched = name.clone();
+                    followups.spawn(async move {
+                        if first_seen? {
+                            return Ok::<_, anyhow::Error>(false);
+                        }
+                        while tokio::time::Instant::now() < end {
+                            let next = tokio::time::Instant::now() + Duration::from_secs(1);
+                            tokio::time::sleep_until(next.min(end)).await;
+                            if processes(&home)?.iter().any(|(_, name)| name == &watched) {
+                                return Ok(false);
+                            }
+                        }
+                        let fresh = inventory(&home).await;
+                        ensure!(fresh.trusted, "follow-up inventory was untrusted");
+                        Ok(confirmed(&fresh, &processes(&home)?, &watched))
+                    });
+                }
+                during_create.push(name.clone());
+            }
+            let Some(mut evidence) = evidence else {
+                trials.push(Sample::default());
+                continue;
+            };
             if evidence.missing_live_entry {
                 report.note(format!(
                     "{} trial {}: process inventory found a live VM missing from the SDK catalog",
@@ -942,26 +980,11 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
                     n + 1
                 ));
             }
-            if group.point == Point::DuringCreate {
-                in_flight_valid &= evidence.absent == Some(true);
-                let name = cx.name(PROOF, &format!("{}-{n}", group.name));
-                if evidence.absent == Some(true) {
-                    let home = home.clone();
-                    let watched = name.clone();
-                    followups.spawn(async move {
-                        let end = tokio::time::Instant::now() + Duration::from_secs(60);
-                        while tokio::time::Instant::now() < end {
-                            if processes(&home)?.iter().any(|(_, name)| name == &watched) {
-                                return Ok::<_, anyhow::Error>(false);
-                            }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                        let fresh = inventory(&home).await;
-                        ensure!(fresh.trusted, "follow-up inventory was untrusted");
-                        Ok(confirmed(&fresh, &processes(&home)?, &watched))
-                    });
-                }
-                during_create.push(name);
+            if group.workspace.is_some() || group.workspace_state.is_some() {
+                (evidence.volume_present, evidence.workspace) =
+                    workspace(cx, &home, &name, n, &group)
+                        .await
+                        .unwrap_or_default();
             }
             trials.push(evidence);
         }
