@@ -4,7 +4,9 @@ This is a development build. Start with a separate demo data directory. The expl
 `--demo` runtime simulates guest operations in memory. Guest disks and image data
 disappear when this process exits. It never executes a submitted command on the host.
 The normal adapter uses microsandbox 0.8.5. Deployment of managed server workloads
-still needs the hardware campaign and owner review in the [roadmap](../superpowers/plans/2026-12-17-msb-server-roadmap.md).
+still needs [live acceptance](../developer-guide/live-acceptance.md) and
+[owner review](../proofs/DECISIONS.md). For a smaller build without the SDK,
+follow the [demo quickstart](../../README.md#try-the-dashboard-without-a-vm).
 
 ## Dashboard preview
 

@@ -20,6 +20,7 @@ hold on live hosts.
 | [Architecture](architecture.md) | The module map, how a proof runs, probes, isolation of proof state |
 | [Security](security.md) | The invariants, where each is enforced, a review checklist |
 | [Testing](testing.md) | Unit tests, what CI runs, the checks that need a KVM host |
+| [Live acceptance](live-acceptance.md) | Linux/KVM runner, Apple Silicon P0-10, evidence assembly and review |
 | [Writing a proof](writing-a-proof.md) | Registering a proof, defining expected checks and selecting probes |
 
 ## Ground rules

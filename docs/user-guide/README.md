@@ -7,7 +7,9 @@ Start with [Running the control service](server.md) for the dashboard,
 ## Live proof campaign
 
 The separate `msb-proofs` program checks microsandbox behavior. Follow
-[Getting started](getting-started.md) on Linux/KVM and Apple Silicon, then
+[Getting started](getting-started.md) for host setup and the
+[live acceptance guide](../developer-guide/live-acceptance.md) for the
+Linux/KVM campaign and Apple Silicon P0-10 run. Then
 [assemble the reports](reports.md) for review. The [results matrix](../proofs/RESULTS.md)
 and [decision record](../proofs/DECISIONS.md) track live acceptance.
 

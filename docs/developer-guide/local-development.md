@@ -91,12 +91,14 @@ build. From the repository root run
 cargo test --locked --no-default-features -p msb-server -p msbctl -p msb-runtime
 MSB_REQUIRE_DASHBOARD=1 cargo build --locked --no-default-features -p msb-server -p msbctl
 python3 scripts/smoke.py target/debug
-(cd web && npx playwright install chromium && npx playwright test --workers=1 && node smoke.mjs)
+(cd web && npx playwright install chromium && npx playwright test --workers=1 && npm run test:journeys && node smoke.mjs)
 ```
 
 Set `CHROMIUM_PATH` to an installed Chromium executable to skip the install.
 The component suite checks the forms. Playwright runs the interaction and
-accessibility scenarios against isolated API fixtures. The final browser
+accessibility scenarios against isolated API fixtures. The
+[five user journeys](testing.md#playwright-user-journeys) use the compiled
+server with its demo runtime and a fresh database for each test. The final browser
 script launches the actual embedded service in demo mode and opens a terminal.
 The Python smoke test creates disposable local and team databases and uses
 the CLI to exercise access control, binary copy and account revocation.

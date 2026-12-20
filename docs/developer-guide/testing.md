@@ -91,7 +91,7 @@ print.
 | `build` | Release builds on Linux x86_64, Linux arm64 and macOS arm64. Each runner extracts its archive outside the checkout, starts `msb-proofs --help` and runs both demo modes with the packaged server and CLI before upload. The smoke test fetches the JavaScript and CSS referenced by the embedded dashboard and verifies their content types. |
 
 A successful CI run covers the software checks. Live guest behavior still needs
-the [hardware campaign](../user-guide/getting-started.md).
+the [hardware campaign](live-acceptance.md).
 
 `.github/dependabot.yml` opens grouped patch updates for Cargo, GitHub Actions and the
 Rust toolchain twice a month. It skips version updates of `microsandbox`.

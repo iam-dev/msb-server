@@ -1,73 +1,69 @@
 # msb-server
 
-A self-hosted control server and dashboard for
-[microsandbox](https://github.com/superradcompany/microsandbox), modelled on NVIDIA
-OpenShell's gateway and the community OpenShell WebUI.
+Run a self-hosted dashboard and control service for
+[microsandbox](https://github.com/superradcompany/microsandbox). Use the
+embedded React dashboard or `msbctl` to manage sandboxes, images, network
+policies and team access through the same Rust service.
 
-## Development build
+**Development build.** You can try the full dashboard with simulated guests.
+Live managed server launches, managed restarts, and guest secret or gateway
+injection remain disabled pending [live acceptance](docs/developer-guide/live-acceptance.md)
+and [owner review](docs/proofs/DECISIONS.md).
 
-The workspace contains the Rust control service, embedded React dashboard,
-`msbctl` client and `msb-proofs` harness. The simulator lets you exercise the
-control plane without KVM. Production use requires [live proof acceptance](docs/superpowers/plans/2026-12-17-msb-server-roadmap.md).
-Real managed server starts, gateway and secret launches remain gated.
+[Documentation](docs/README.md) · [Team setup](docs/user-guide/server.md#team-mode) ·
+[CLI](docs/user-guide/server.md#cli) · [API](docs/api.md) · [Validation status](docs/proofs/RESULTS.md)
+
+![Dashboard showing host usage, sandbox reservations and recent refusals with sample data](docs/user-guide/assets/overview-desktop.png)
+
+## Try the dashboard without a VM
+
+Install Git, rustup, a C toolchain, Node.js 24 and npm. The repository pins
+Rust in `rust-toolchain.toml`. Build the dashboard first so Cargo can embed
+it in the server.
 
 ```sh
-(cd web && npm ci && npm run build)
-cargo run --locked -p msb-server -- local --demo --no-open
-```
-
-[Dashboard, CLI and operations](docs/user-guide/server.md) · [API](docs/api.md) ·
-[Design](docs/superpowers/specs/2026-12-17-msb-server-design.md) ·
-[Integration plan](docs/superpowers/plans/2026-12-20-integration.md)
-
-## Proof harness
-
-You need Rust (the version in `rust-toolchain.toml` is installed for you by `rustup`) and,
-to do more than run the unit tests, a Linux host with `/dev/kvm` and the microsandbox
-runtime at the pinned version.
-
-```bash
-git clone https://github.com/iam-dev/msb-server
+git clone https://github.com/iam-dev/msb-server.git
 cd msb-server
-cargo test --locked          # the harness's unit tests; no VM needed
-cargo run -p msb-proofs -- preflight
+(cd web && npm ci && npm run build)
+MSB_REQUIRE_DASHBOARD=1 cargo build --locked --no-default-features -p msb-server -p msbctl
+./target/debug/msb-server --data-dir "$HOME/.local/state/msb-demo-local" local --demo --no-open
 ```
 
-`preflight` prints what it found and exits `0` when the host can run microVMs, or `2` with
-one `problem:` line per thing that is missing.
+Open the printed URL in a browser on the same machine. **Keep the URL private.**
+Its token grants control of the local instance.
 
-On a host that passes preflight:
+1. In **Policies**, create a default-deny policy with no rules.
+2. In **Templates**, create an Alpine template using `docker.io/library/alpine:latest`
+   and that policy. Leave credentials and models empty.
+3. In **Sandboxes**, launch the template. Try the terminal, upload a file
+   under `/tmp`, then stop and start the sandbox and reopen the file.
 
-```bash
-cargo run -p msb-proofs -- all --public-fixtures
-```
+Press Ctrl+C to stop the service. Demo guest files and images live in memory
+and disappear when the process exits. Keep the demo data directory separate
+from live data. The build above omits the SDK and requires `--demo`.
 
-Public fixtures can help diagnose a host. Approval requires controlled fixtures,
-complete observations and owner review. An inconclusive run exits with code 3.
+## Choose a workflow
 
-P0-1's `metadata-denied` check also needs a positive control: the metadata address must
-answer with the dedicated stand-in's marker (`sudo msb-proofs host-net up` on a host with no
-metadata service). On a host with an existing metadata service that does not answer the
-marker, the check is skipped and P0-1 stays `Inconclusive`.
-[Getting started](docs/user-guide/getting-started.md) covers the rest.
+| Goal | Guide |
+| --- | --- |
+| Run a personal workspace or administer users, quotas, providers and backups | [Service operations](docs/user-guide/server.md) |
+| Build with the microsandbox 0.8.5 SDK or work on the dashboard | [Local development](docs/developer-guide/local-development.md) |
+| Run Rust tests, Chromium scenarios and the five embedded demo journeys | [Testing](docs/developer-guide/testing.md) |
+| Check a proof host or diagnose a failed preflight | [Proof harness setup](docs/user-guide/getting-started.md) and [troubleshooting](docs/user-guide/troubleshooting.md) |
+| Understand the service boundaries and planned milestones | [Integration design](docs/superpowers/specs/2026-12-20-integration-design.md) and [roadmap](docs/superpowers/plans/2026-12-17-msb-server-roadmap.md) |
 
-## Development
+## What remains before live deployment
 
-```bash
-cargo build                  # debug build
-cargo test --locked          # unit tests
-cargo build --release --locked -p msb-proofs   # the binary you copy to a KVM host
-```
+CI checks the software and simulated workflows. Live VM behavior still
+requires evidence from two platforms at the same Git revision.
 
-The workspace includes `proofs/`, `server/`, `server/runtime/` and `cli/`. See the
-[developer guide](docs/developer-guide/README.md) for the module map, the rules a proof
-must follow and what CI runs.
+- **Linux/KVM** — run the SDK contract tests, 30-minute idle terminal check
+  and all ten proofs with controlled fixtures.
+- **Apple Silicon** — run P0-10 and combine its report with the Linux results.
+- **Owner review** — review required checks and known limits, then record
+  decisions for each capability before enabling it.
 
-## Docs
-
-| Guide | For |
-|---|---|
-| [User guide](docs/user-guide/README.md) | Running `msb-proofs` on a KVM host and reading its reports |
-| [Developer guide](docs/developer-guide/README.md) | Working on the proof harness |
-| [Design](docs/superpowers/specs/2026-12-17-msb-server-design.md) | What msb-server is meant to be, and why |
-| [Roadmap](docs/superpowers/plans/2026-12-17-msb-server-roadmap.md) | The ten milestones and what gates each one |
+Follow the [live acceptance guide](docs/developer-guide/live-acceptance.md).
+Public fixtures are useful for diagnosis only. Track evidence in the
+[results matrix](docs/proofs/RESULTS.md) and decisions in the
+[decision record](docs/proofs/DECISIONS.md).
