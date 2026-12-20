@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test, type BrowserContext } from '@playwright/test'
+import { expect, test, type BrowserContext, type Request } from '@playwright/test'
 
 const alice = { id: 'alice', username: 'alice', admin: false }
 const administrator = { id: 'admin', username: 'administrator', admin: true }
@@ -16,7 +16,12 @@ const ownSandbox = {
   last_admin_access: { by: 'support-operator', time: 1773915600, action: 'terminal.open' },
 }
 
-async function isolateApi(context: BrowserContext, role = alice, mode: 'local' | 'server' = 'server') {
+async function isolateApi(
+  context: BrowserContext,
+  role = alice,
+  mode: 'local' | 'server' = 'server',
+  secondInstance?: { overview: typeof overview; sandbox: typeof ownSandbox },
+) {
   const active = new Set<number>(role.admin && mode === 'server' ? [4173] : [])
   let sandbox = { ...ownSandbox }
   await context.route('**/api/v1/**', async (route) => {
@@ -26,6 +31,13 @@ async function isolateApi(context: BrowserContext, role = alice, mode: 'local' |
     const endpoint = url.pathname.replace('/api/v1', '')
     const method = request.method()
     const json = (body: unknown, status = 200) => route.fulfill({ json: body, status })
+    const second = port === 4174 ? secondInstance : undefined
+    const csrf = second ? 'session-for-second-origin' : 'session-local-to-origin'
+
+    if (second) {
+      expect(request.headers().authorization).toBeUndefined()
+      expect(request.headers()['x-csrf-token']).not.toBe('session-local-to-origin')
+    }
 
     if (endpoint === '/status') return json({ mode })
     if (endpoint === '/login' || endpoint === '/local/session') {
@@ -34,15 +46,15 @@ async function isolateApi(context: BrowserContext, role = alice, mode: 'local' |
         ? { username: 'alice', password: 'test-password' }
         : { token: 'local-test-token' })
       active.add(port)
-      return json({ user: role, csrf: 'session-local-to-origin' })
+      return json({ user: role, csrf })
     }
     if (!active.has(port)) return json({ error: 'Sign in required' }, 401)
-    if (endpoint === '/me') return json({ ...role, csrf: 'session-local-to-origin', groups: [] })
-    expect(request.headers()['x-csrf-token']).toBe('session-local-to-origin')
+    if (endpoint === '/me') return json({ ...role, csrf, groups: [] })
+    expect(request.headers()['x-csrf-token']).toBe(csrf)
 
     switch (endpoint) {
-      case '/overview': return json(overview)
-      case '/sandboxes': return json([sandbox])
+      case '/overview': return json(second?.overview ?? overview)
+      case '/sandboxes': return json([second?.sandbox ?? sandbox])
       case '/sandboxes/workspace': return json(sandbox)
       case '/sandboxes/workspace/start':
         sandbox = { ...sandbox, state: 'running' }
@@ -69,6 +81,8 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
     socket.send('Terminal ready\r\n')
   })
   await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
   await page.getByLabel('Username').fill('alice')
   await page.getByLabel('Password').fill('test-password')
   await page.getByRole('button', { name: 'Sign in' }).click()
@@ -101,53 +115,125 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
   await expect.poll(() => resize ? JSON.parse(String(resize)).cols : 0).toBeGreaterThan(0)
 })
 
-test('switching origins requires a separate sign-in before displaying data', async ({ context, page }) => {
-  await isolateApi(context, administrator)
-  let terminalOpen = false
+test('switching origins cancels a late overview and closes the old terminal', async ({ context, page }) => {
+  const secondOrigin = 'http://127.0.0.1:4174'
+  const refusal = overview.refusals[0]
+  await isolateApi(context, administrator, 'server', {
+    overview: { ...overview, refusals: [{ ...refusal, reason: 'Second team refusal' }] },
+    sandbox: { ...ownSandbox, id: 'second', name: 'second-workspace', state: 'running' },
+  })
+  let holdOverview = false
+  let pendingOverview: Request | undefined
+  let overviewCancelled = false
+  let responseReleased = false
+  let releaseOverview!: () => void
+  const heldOverview = new Promise<void>((resolve) => { releaseOverview = resolve })
+  await page.route('http://127.0.0.1:4173/api/v1/overview', async (route) => {
+    if (!holdOverview) return route.fallback()
+    pendingOverview = route.request()
+    expect(pendingOverview.headers()['x-csrf-token']).toBe('session-local-to-origin')
+    await heldOverview
+    await route.fulfill({ json: { ...overview, refusals: [{ ...refusal, reason: 'Late first team refusal' }] } })
+    responseReleased = true
+  })
+  page.on('requestfailed', (request) => {
+    if (request === pendingOverview) overviewCancelled = true
+  })
   let terminalClosed = false
-  await page.routeWebSocket('**/api/v1/sandboxes/workspace/terminal', (socket) => {
-    terminalOpen = true
+  await page.routeWebSocket('ws://127.0.0.1:4173/api/v1/sandboxes/workspace/terminal', (socket) => {
     socket.onClose(() => { terminalClosed = true })
   })
-  await page.goto('/sandboxes/workspace')
-  await page.getByRole('button', { name: 'Start sandbox' }).click()
-  await expect(page.getByRole('button', { name: 'Stop sandbox' })).toBeVisible()
-  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
-  await expect.poll(() => terminalOpen).toBe(true)
-  await page.getByRole('button', { name: 'Switch instance' }).click()
-  await page.getByRole('button', { name: 'Add instance' }).click()
-  await page.getByLabel('Instance name').fill('Second team')
-  await page.getByLabel('Instance address').fill('http://127.0.0.1:4174')
-  await page.getByRole('button', { name: 'Save instance' }).click()
-  await page.getByRole('button', { name: 'Second team http://127.0.0.1:4174', exact: true }).click()
-  await expect(page).toHaveURL('http://127.0.0.1:4174/')
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
-  await expect(page.getByText('my-workspace')).toHaveCount(0)
-  await expect.poll(() => terminalClosed).toBe(true)
+
+  try {
+    await page.goto('/sandboxes/workspace')
+    const start = page.getByRole('button', { name: 'Start sandbox' })
+    await expect(start).toBeVisible()
+    holdOverview = true
+    await start.click()
+    await expect(page.getByRole('button', { name: 'Stop sandbox' })).toBeVisible()
+    await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible()
+    await expect.poll(() => pendingOverview?.url()).toBe('http://127.0.0.1:4173/api/v1/overview')
+
+    await page.getByRole('button', { name: 'Switch instance' }).click()
+    await page.getByRole('button', { name: 'Add instance' }).click()
+    await page.getByLabel('Instance name').fill('Second team')
+    await page.getByLabel('Instance address').fill(secondOrigin)
+    await page.getByRole('button', { name: 'Save instance' }).click()
+    await page.getByRole('button', { name: `Second team ${secondOrigin}`, exact: true }).click()
+    await expect(page).toHaveURL(`${secondOrigin}/`)
+    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+    await expect(page.getByRole('table')).toHaveCount(0)
+    await expect.poll(() => terminalClosed).toBe(true)
+    await expect.poll(() => overviewCancelled).toBe(true)
+
+    await page.getByLabel('Username').fill('alice')
+    await page.getByLabel('Password').fill('test-password')
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page.getByRole('row', { name: /second-workspace/ })).toBeVisible()
+    await expect(page.getByText('Second team refusal', { exact: true })).toBeVisible()
+    releaseOverview()
+    await expect.poll(() => responseReleased).toBe(true)
+    await expect(page.getByRole('row', { name: /second-workspace/ })).toBeVisible()
+    await expect(page.getByRole('row', { name: /my-workspace/ })).toHaveCount(0)
+    await expect(page.getByText('Second team refusal', { exact: true })).toBeVisible()
+    await expect(page.getByText('Late first team refusal', { exact: true })).toHaveCount(0)
+  } finally {
+    releaseOverview()
+  }
 })
 
-test('local session consumes its launch token and hides multi-user pages', async ({ context, page }) => {
+test('local session consumes its launch token and can start and attach to a sandbox', async ({ context, page }) => {
   await isolateApi(context, { ...administrator, username: 'local' }, 'local')
+  let resize: string | Buffer | undefined
+  await page.routeWebSocket('**/api/v1/sandboxes/workspace/terminal', (socket) => {
+    socket.onMessage((data) => { resize = data })
+  })
+  await page.goto('/sandboxes')
+  await expect(page.getByRole('heading', { name: 'Open local session' })).toBeVisible()
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
   await page.goto('/#token=local-test-token')
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
   await expect(page).toHaveURL('http://127.0.0.1:4173/')
   await expect(page.getByRole('link', { name: 'Users', exact: true })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Sandboxes', exact: true }).click()
+  await page.getByRole('link', { name: 'my-workspace' }).click()
+  await page.getByRole('button', { name: 'Start sandbox' }).click()
+  await expect(page.getByRole('button', { name: 'Stop sandbox' })).toBeVisible()
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible()
+  await expect.poll(() => resize ? JSON.parse(String(resize)).cols : 0).toBeGreaterThan(0)
 })
 
-test('each dashboard page passes an accessibility scan', async ({ context, page }) => {
-  test.setTimeout(180000)
-  await isolateApi(context, administrator)
-  await page.goto('/')
-  for (const name of [
-    'Overview', 'Sandboxes', 'Images', 'Models', 'Gateway', 'Templates',
-    'Policies', 'Secrets', 'Users', 'Audit', 'Settings',
-  ]) {
-    if (name !== 'Overview') await page.getByRole('link', { name, exact: true }).click()
-    await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
-    const results = await new AxeBuilder({ page }).analyze()
-    expect(results.violations, name).toEqual([])
-  }
-})
+for (const mode of ['server', 'local'] as const) {
+  test(`the ${mode} dashboard persists its theme and passes accessibility scans`, async ({ context, page }) => {
+    test.setTimeout(180000)
+    await isolateApi(context, administrator, mode)
+    await page.goto(mode === 'local' ? '/#token=local-test-token' : '/')
+    const heading = page.getByRole('heading', { name: 'Overview', exact: true })
+    const root = page.locator('html')
+    await expect(heading).toBeVisible()
+    await expect(root).toHaveClass(/\bdark\b/)
+    await page.getByRole('button', { name: 'Enable light mode' }).click()
+    await expect(root).not.toHaveClass(/\bdark\b/)
+    await page.reload()
+    await expect(heading).toBeVisible()
+    await expect(root).not.toHaveClass(/\bdark\b/)
+    expect((await new AxeBuilder({ page }).analyze()).violations, 'Light Overview').toEqual([])
+    await page.getByRole('button', { name: 'Enable dark mode' }).click()
+    await expect(root).toHaveClass(/\bdark\b/)
+
+    for (const name of [
+      'Overview', 'Sandboxes', 'Images', 'Models', 'Gateway', 'Templates',
+      'Policies', 'Secrets', ...(mode === 'server' ? ['Users'] : []), 'Audit', 'Settings',
+    ]) {
+      if (name !== 'Overview') await page.getByRole('link', { name, exact: true }).click()
+      await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+      const results = await new AxeBuilder({ page }).analyze()
+      expect(results.violations, `Dark ${name}`).toEqual([])
+    }
+  })
+}
 
 test('administrators confirm account stops and resource-scoped restarts', async ({ context, page }) => {
   await isolateApi(context, administrator)
