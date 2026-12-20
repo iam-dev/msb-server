@@ -38,7 +38,7 @@ async function isolateApi(context: BrowserContext, role = alice, mode: 'local' |
     }
     if (!active.has(port)) return json({ error: 'Sign in required' }, 401)
     if (endpoint === '/me') return json({ ...role, csrf: 'session-local-to-origin', groups: [] })
-    if (method !== 'GET') expect(request.headers()['x-csrf-token']).toBe('session-local-to-origin')
+    expect(request.headers()['x-csrf-token']).toBe('session-local-to-origin')
 
     switch (endpoint) {
       case '/overview': return json(overview)
@@ -285,4 +285,81 @@ test('a partial restart reports the failure and refreshes changed sandboxes', as
   await expect(dialog).toContainText('Completed 1. Failed to complete 1.')
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(page.getByRole('row', { name: /my-workspace stopped/ })).toBeVisible()
+})
+
+test('same-origin sign-in and sign-out clear peer sessions and close their terminals', async ({ context, page }) => {
+  const bob = { id: 'bob', username: 'bob', admin: true }
+  let activeUser: typeof alice | undefined
+  let pendingRead = false
+  let abortedRead = false
+  let blockReads = false
+  let releaseRead!: () => void
+  const blockedRead = new Promise<void>((resolve) => { releaseRead = resolve })
+  const authenticatedReads: string[] = []
+  const peer = await context.newPage()
+  let open = false
+  let closed = false
+  await page.routeWebSocket('**/api/v1/sandboxes/workspace/terminal', (socket) => {
+    open = true
+    socket.onClose(() => { closed = true })
+  })
+  page.on('requestfailed', (request) => {
+    if (pendingRead && request.url().endsWith('/api/v1/sandboxes/workspace')) abortedRead = true
+  })
+  await context.route('**/api/v1/**', async (route) => {
+    const { pathname } = new URL(route.request().url())
+    const headers = route.request().headers()
+    if (pathname === '/api/v1/status') return route.fulfill({ json: { mode: 'server' } })
+    if (pathname === '/api/v1/login') {
+      activeUser = route.request().postDataJSON().username === 'alice' ? alice : bob
+      return route.fulfill({ json: { user: activeUser, csrf: 'session-' + activeUser.id } })
+    }
+    if (!activeUser) return route.fulfill({ status: 401, json: { error: 'Sign in required' } })
+    if (pathname === '/api/v1/logout') {
+      activeUser = undefined
+      return route.fulfill({ status: 204 })
+    }
+    if (pathname === '/api/v1/me') return route.fulfill({ json: { ...activeUser, csrf: 'session-' + activeUser.id, groups: [] } })
+    if (pathname === '/api/v1/overview') return route.fulfill({ json: overview })
+    if (pathname === '/api/v1/sandboxes/workspace') {
+      authenticatedReads.push(headers['x-csrf-token'] ?? '')
+      if (blockReads) {
+        pendingRead = true
+        await blockedRead
+      }
+      return route.fulfill({ json: { ...ownSandbox, state: 'running' } }).catch(() => undefined)
+    }
+    return route.fulfill({ json: [] })
+  })
+
+  try {
+    await Promise.all([page.goto('/sandboxes/workspace'), peer.goto('/')])
+    await expect(peer.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+    await page.getByLabel('Username').fill('alice')
+    await page.getByLabel('Password').fill('test-password')
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+    await expect.poll(() => open).toBe(true)
+    blockReads = true
+    await expect.poll(() => pendingRead, { timeout: 15000 }).toBe(true)
+
+    await peer.getByLabel('Username').fill('bob')
+    await peer.getByLabel('Password').fill('test-password')
+    await peer.getByRole('button', { name: 'Sign in' }).click()
+    await expect(peer.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+    await expect(page.getByText('my-workspace')).toHaveCount(0)
+    await expect.poll(() => closed).toBe(true)
+    await expect.poll(() => abortedRead).toBe(true)
+    expect(authenticatedReads).toContain('session-alice')
+
+    blockReads = false
+    releaseRead()
+    await page.goto('/')
+    await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
+    await peer.getByRole('button', { name: 'Sign out' }).click()
+    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+  } finally {
+    releaseRead()
+  }
 })

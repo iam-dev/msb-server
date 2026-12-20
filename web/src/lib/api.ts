@@ -90,6 +90,7 @@ type RequestOptions = {
   body?: BodyInit
   response?: 'text' | 'blob'
   signal?: AbortSignal
+  csrf?: string
 }
 
 const prefix = '/api/v1'
@@ -97,17 +98,20 @@ const unauthenticated = new Set(['/status', '/login', '/local/session', '/me'])
 
 export class Api {
   private lifetime = new AbortController()
+  private sockets = new Set<WebSocket>()
 
   constructor(private readonly csrf?: string, private readonly sessionExpired?: () => void) {}
 
   close() {
     this.lifetime.abort()
+    for (const socket of this.sockets) socket.close()
+    this.sockets.clear()
   }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-    const { method = 'GET', json, body, response, signal } = options
+    const { method = 'GET', json, body, response, signal, csrf = this.csrf } = options
     const headers = new Headers()
-    if (method !== 'GET' && this.csrf) headers.set('X-CSRF-Token', this.csrf)
+    if (csrf) headers.set('X-CSRF-Token', csrf)
     if (json !== undefined) headers.set('Content-Type', 'application/json')
     const result = await fetch(prefix + path, {
       method,
@@ -119,7 +123,10 @@ export class Api {
       signal: signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
     })
     if (!result.ok) {
-      if (result.status === 401 && !unauthenticated.has(path)) this.sessionExpired?.()
+      if (result.status === 401 && !unauthenticated.has(path)) {
+        this.close()
+        this.sessionExpired?.()
+      }
       const reason = await result.json().catch(() => undefined)
       const batch = Array.isArray(reason?.completed) && Array.isArray(reason?.affected)
         ? { completed: reason.completed, affected: reason.affected }
@@ -135,7 +142,11 @@ export class Api {
   terminal(path: string) {
     const url = new URL(prefix + path, window.location.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    return new WebSocket(url, ['csrf.' + this.csrf])
+    if (this.lifetime.signal.aborted) return null
+    const socket = new WebSocket(url, ['csrf.' + this.csrf])
+    this.sockets.add(socket)
+    socket.addEventListener('close', () => this.sockets.delete(socket), { once: true })
+    return socket
   }
 }
 

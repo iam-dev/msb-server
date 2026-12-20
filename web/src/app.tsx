@@ -18,7 +18,6 @@ import { SandboxDetail, Sandboxes } from '@/pages/sandboxes'
 
 const start = startupContext()
 const currentPath = () => location.pathname.replace(/\/$/, '') + location.search || '/'
-const publicApi = new Api()
 window.addEventListener("pageshow", (event) => { if (event.persisted) location.reload() })
 
 function App() {
@@ -36,15 +35,27 @@ function App() {
     }, mutations: { gcTime: 0 } },
   }))
   const launchToken = useRef(start.launchToken)
+  const authApi = useRef(new Api())
+  const activeApi = useRef<Api | null>(null)
+  const sessionChannel = useRef<BroadcastChannel | null>(null)
   const theme = useTheme()
   const clearSession = useCallback(() => {
+    activeApi.current?.close()
     void client.cancelQueries()
     client.clear()
     setSession(null)
   }, [client])
-  const api = useMemo(() => new Api(session?.csrf, clearSession), [session?.csrf, clearSession])
+  const api = useMemo(() => {
+    const scoped = new Api(session?.csrf, () => {
+      if (activeApi.current === scoped) clearSession()
+    })
+    return scoped
+  }, [session?.csrf, clearSession])
 
-  useEffect(() => () => api.close(), [api])
+  useEffect(() => {
+    activeApi.current = api
+    return () => api.close()
+  }, [api])
   useEffect(() => {
     const pop = () => setPath(currentPath())
     window.addEventListener('popstate', pop)
@@ -52,32 +63,53 @@ function App() {
   }, [])
   useEffect(() => saveDirectory(instances), [instances])
 
-  async function connect() {
+  async function connect(restoreSession = true) {
+    const request = authApi.current
     setBooting(true)
     setAuthenticationError(null)
     try {
-      const status = await publicApi.request<{ mode: Mode }>('/status')
+      const status = await request.request<{ mode: Mode }>('/status')
+      if (authApi.current !== request) return
       setMode(status.mode)
+      if (!restoreSession) return
+      let login: Login | undefined
       if (status.mode === 'local' && launchToken.current) {
         const token = launchToken.current
         launchToken.current = null
-        await publicApi.request<Login>('/local/session', { method: 'POST', json: { token } })
+        login = await request.request<Login>('/local/session', { method: 'POST', json: { token } })
+        if (authApi.current !== request) return
+        sessionChannel.current?.postMessage('changed')
       }
-      setSession(await publicApi.request<Session>('/me'))
+      const account = await request.request<Session>('/me', { csrf: login?.csrf })
+      if (authApi.current === request) setSession(account)
     } catch (problem) {
-      if (!(problem instanceof ApiError && problem.status === 401)) setAuthenticationError(problem)
+      if (authApi.current === request && !(problem instanceof ApiError && problem.status === 401)) {
+        setAuthenticationError(problem)
+      }
     } finally {
-      setBooting(false)
+      if (authApi.current === request) setBooting(false)
     }
   }
 
-  useEffect(() => { void connect() }, [])
+  useEffect(() => {
+    const channel = new BroadcastChannel('msb-session')
+    sessionChannel.current = channel
+    channel.onmessage = ({ data }) => {
+      if (data !== 'changed') return
+      authApi.current.close()
+      authApi.current = new Api()
+      clearSession()
+      void connect(false)
+    }
+    void connect()
+    return () => channel.close()
+  }, [clearSession])
 
   const switchProps = {
     instances,
     onChange: setInstances,
     onSwitch: (target: Instance) => {
-      publicApi.close()
+      authApi.current.close()
       api.close()
       clearSession()
       setSwitching(true)
@@ -96,6 +128,7 @@ function App() {
     setAuthenticationError(null)
     try {
       await api.request('/logout', { method: 'POST' })
+      sessionChannel.current?.postMessage('changed')
       clearSession()
     } catch (problem) {
       if (!(problem instanceof ApiError && problem.status === 401)) setAuthenticationError(problem)
@@ -107,8 +140,12 @@ function App() {
     error={authenticationError} onRetry={() => void connect()}
     onLogin={async (username, password) => {
       setAuthenticationError(null)
-      await publicApi.request<Login>('/login', { method: 'POST', json: { username, password } })
-      setSession(await publicApi.request<Session>('/me'))
+      const request = authApi.current
+      const login = await request.request<Login>('/login', { method: 'POST', json: { username, password } })
+      if (authApi.current !== request) return
+      sessionChannel.current?.postMessage('changed')
+      const account = await request.request<Session>('/me', { csrf: login.csrf })
+      if (authApi.current === request) setSession(account)
     }} />
 
   return <QueryClientProvider client={client}>
