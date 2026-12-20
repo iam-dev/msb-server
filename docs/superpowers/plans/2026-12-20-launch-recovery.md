@@ -12,10 +12,10 @@ Bulk actions recheck admin access, use the same per-workload safety operations, 
 
 ## Steps and checks
 
-- [ ] In the runtime and control tests, cover digest reporting, alias protection and owner-filtered image associations. Update the image API and dashboard.
-- [ ] Reject reserved credential variables, ambiguous startup commands, invalid timers and incompatible secret destinations. Validate the compiled SDK restrictions with synthetic values and keep the public live gate closed.
+- [x] In the runtime and control tests, cover digest reporting, alias protection and owner-filtered image associations. Update the image API and dashboard.
+- [x] Reject reserved credential variables, ambiguous startup commands, invalid timers and incompatible secret destinations. Validate the compiled SDK restrictions with synthetic values and keep the public live gate closed.
 - [ ] Exercise stop and crash recovery using the fake runtime's binding presence marker. Check that release follows cleanup and that a failed cleanup retries safely.
-- [ ] Test stop-all and scoped restarts, including permission checks and no-op selections. Add confirmation dialogs and show partial failures.
-- [ ] Supply an opt-in Linux acceptance runner. Test refusal on missing prerequisites and preserve the separate Apple Silicon evidence requirement.
+- [x] Test stop-all and scoped restarts, including permission checks and no-op selections. Add confirmation dialogs and show partial failures.
+- [x] Supply an opt-in Linux acceptance runner. Test refusal on missing prerequisites and preserve the separate Apple Silicon evidence requirement.
 - [ ] Run the Rust workspace, browser tests, CLI and embedded dashboard smoke checks. Review the integrated changes and publish them to the existing draft PR.
 - [ ] Run the controlled hardware campaign on eligible hosts and obtain owner decisions before any change to live gates.

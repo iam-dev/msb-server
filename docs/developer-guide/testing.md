@@ -126,3 +126,20 @@ Track owner review in the [decision record](../proofs/DECISIONS.md).
 - [Local development](local-development.md)
 - [Security](security.md)
 - [Commands](../user-guide/commands.md)
+
+## Release safety checks
+
+Use these tests to review the server-mode failure cases in [the design](../superpowers/specs/2026-12-17-msb-server-design.md#2-goals-non-goals-anti-goals). The simulator can check decisions and bookkeeping. Network isolation, guest-visible data and durable credential removal still require live evidence.
+
+| Risk | Repeatable software check | Required live evidence |
+| --- | --- | --- |
+| Credential exposure | `write_only_and_destination_validation`, `split_echo_is_blocked_at_each_transport_byte_offset`, `managed_bindings_cleanup_failure_retains_the_port_and_capacity_until_retry` | Verify authorization-only delivery, absence from the guest and host-store erasure after stop and crash. |
+| A user widens egress or mounts a server folder | The team flow in `scripts/smoke.py` supplies an allow rule and default allow to an isolated template, checks effective rules and requests a host mount. | Try the denied destination after a policy change and restart. |
+| Direct access to a gateway provider | `provider_during_start_checks_the_reserved_policy_before_publishing` | Verify mandatory denial at the guest network boundary. |
+| Cross-sandbox gateway use | `gateway_only_forwards_the_owning_token_and_resolves_the_model_alias` | Test the listener from a second VM with both tokens. |
+| Access after revocation | `revoking_a_live_gateway_stream_keeps_the_unreported_reservation_charged`, `disabling_provider_interrupts_a_probe_before_its_next_request`, team disable in `scripts/smoke.py` | Interrupt a tool-using OpenCode turn. Confirm the guest stops. |
+| A workload escapes control | `unrecognized_running_inventory_is_quarantined_only_on_the_server`, `interrupted_launch_retains_reservations_until_the_late_vm_is_stopped` | Kill the service mid-launch and verify recovery against the live catalog. |
+| A failed check permits a grant | `audit_failure_rolls_back_ordinary_changes_and_retries_revocation_event`, `audit_outage_allows_only_strict_resource_revocations`, `stale_conformance_never_selects_an_unusable_capped_model` | Repeat audit failure and recovery in the deployment. |
+
+The opt-in runner has offline fixture tests. Run them with
+`python3 -B -m unittest discover -s scripts -p 'test_*.py'`.

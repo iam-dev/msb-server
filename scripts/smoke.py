@@ -102,10 +102,24 @@ def run(directory, mode):
                 cli('api', 'GET', 'sandboxes/' + box + suffix, fail=404)
             # Exercise the WebSocket handshake directly with the peer's bearer.
             cli('term', box, fail=404)
-            guest_id = json.loads(cli('sandbox', 'create', 'guestbox', template['id']))['id']
+            # Reject peer writes and host mounts. User input cannot widen policy.
+            for method in ('PUT', 'DELETE'):
+                cli('api', method, 'sandboxes/' + box + '/files?path=/tmp/sample', fail=404)
+            cli('api', 'POST', 'sandboxes', '--json', json.dumps(dict(
+                name='mount', template_id=template['id'], mounts=[dict(host='/', guest='/host')]
+            )), fail=403)
+            guest = post('sandboxes', dict(name='guestbox', template_id=template['id'],
+                                           default='allow', rules=[dict(action='allow', host='example.org')]))
+            assert guest['default'] == 'deny' and guest['rules'] == []
+            guest_id = guest['id']
             guest_other = json.loads(cli('sandbox', 'create', 'guestother', template['id']))['id']
             cli('api', 'POST', stop_user, fail=403)
             cli('api', 'POST', scope, fail=403)
+            cli('instance', mode)
+            cli('api', 'GET', 'sandboxes/' + guest_id + '/files?path=/')
+            cli('instance', 'guest')
+            access = json.loads(cli('sandbox', 'show', guest_id))['last_admin_access']
+            assert access['by'] == 'admin' and access['action'] == 'files.read'
             cli('instance', mode)
             assert sorted(post(stop_user, None)) == sorted([guest_id, guest_other])
             assert post(stop_user, None) == []
