@@ -33,13 +33,13 @@ def run(directory, mode):
     process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
     env = dict(os.environ, XDG_CONFIG_HOME=str(directory / 'client'))
 
-    def cli(*args, stdin='', fail=False):
+    def cli(*args, stdin='', fail=None):
         result = subprocess.run([client, *args], env=env, text=True, input=stdin,
                                 capture_output=True, timeout=30)
-        if fail:
-            assert result.returncode and '404' in result.stderr, result.stderr
-        else:
-            assert result.returncode == 0, result.stderr
+        if fail is not None:
+            assert result.returncode and str(fail) in result.stderr, result.stderr
+            return result.stderr.strip()
+        assert result.returncode == 0, result.stderr
         return result.stdout.strip()
 
     def post(path, body):
@@ -76,16 +76,45 @@ def run(directory, mode):
         cli('cp', str(source), remote)
         cli('cp', remote, str(copy))
         assert source.read_bytes() == copy.read_bytes()
+        unaffected_policy = post('policies', dict(name='separate', default='deny', rules=[]))
+        unaffected_template = post('templates', dict(name='separate', image='alpine:latest',
+                                                     cpu=1, memory_mb=256,
+                                                     policy_id=unaffected_policy['id']))
+        unaffected_box = json.loads(cli('sandbox', 'create', 'separate', unaffected_template['id']))['id']
+        for selected in (policy, unaffected_policy):
+            cli('api', 'PUT', 'policies/' + selected['id'], '--json', json.dumps(selected))
+        scope = 'sandboxes/restart-outdated?kind=policies&id=' + policy['id']
+        restarted = post(scope, None)
+        assert restarted == [box], restarted
+        assert json.loads(cli('sandbox', 'show', unaffected_box))['outdated'] is True
+        assert post(scope, None) == []
+        assert post('sandboxes/restart-outdated', None) == [unaffected_box]
+        cli('api', 'POST', 'sandboxes/restart-outdated?kind=policies', fail=400)
+        cli('sandbox', 'stop', unaffected_box)
+        cli('sandbox', 'delete', unaffected_box)
         if mode == 'serve':
             user = post('users', dict(username='guest', password=password))
+            stop_user = 'users/' + user['id'] + '/stop-sandboxes'
             cli('instance', 'guest', url)
             cli('login', 'guest', '--stdin', stdin=password)
             assert json.loads(cli('sandbox', 'list')) == []
             for suffix in ['', '/logs', '/files?path=/']:
-                cli('api', 'GET', 'sandboxes/' + box + suffix, fail=True)
+                cli('api', 'GET', 'sandboxes/' + box + suffix, fail=404)
             # Exercise the WebSocket handshake directly with the peer's bearer.
-            cli('term', box, fail=True)
+            cli('term', box, fail=404)
             guest_id = json.loads(cli('sandbox', 'create', 'guestbox', template['id']))['id']
+            guest_other = json.loads(cli('sandbox', 'create', 'guestother', template['id']))['id']
+            cli('api', 'POST', stop_user, fail=403)
+            cli('api', 'POST', scope, fail=403)
+            cli('instance', mode)
+            assert sorted(post(stop_user, None)) == sorted([guest_id, guest_other])
+            assert post(stop_user, None) == []
+            assert json.loads(cli('sandbox', 'show', box))['state'] == 'running'
+            assert any(event['action'] == 'user.stop_sandboxes' and event['target'] == user['id']
+                       for event in json.loads(cli('api', 'GET', 'audit')))
+            cli('instance', 'guest')
+            assert json.loads(cli('sandbox', 'show', guest_id))['state'] == 'stopped'
+            cli('sandbox', 'start', guest_id)
             cli('instance', mode)
             for value in [False, True]:
                 cli('api', 'PATCH', 'users/' + user['id'], '--json', json.dumps(dict(active=value)))
@@ -95,6 +124,16 @@ def run(directory, mode):
                 time.sleep(.1)
             else:
                 raise AssertionError('disabled workload survived')
+            cli('sandbox', 'start', guest_id)
+            restricted = dict(template, public=False)
+            cli('api', 'PUT', 'templates/' + template['id'], '--json', json.dumps(restricted))
+            partial = cli('api', 'POST', scope, fail=503)
+            outcome = json.loads(partial[partial.index('{'):])
+            assert outcome['completed'] == [box], outcome
+            assert outcome['affected'] == [guest_id], outcome
+            assert json.loads(cli('sandbox', 'show', guest_id))['state'] == 'stopped'
+        else:
+            cli('api', 'POST', 'users/local/stop-sandboxes', fail=404)
         cli('sandbox', 'stop', box)
         cli('sandbox', 'start', box)
         cli('sandbox', 'stop', box)

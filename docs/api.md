@@ -11,4 +11,10 @@ policies {rules:[{action:"allow"|"deny",host:string,port:number}],default:"allow
 secrets {hosts:string[],value:write-only string,env:string}
 providers {url,key:write-only string,enabled:boolean}
 models {provider_id,upstream,users:string[],groups:string[],public:boolean,used:number,daily_limit:number} 0=unlimited.
-GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}. POST /sandboxes/restart-outdated
+GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}.
+
+## Bulk sandbox operations
+
+- `POST /users/{id}/stop-sandboxes` is available to administrators in server mode. It requests stops for the user's active or unconfirmed managed sandboxes and cancels their gateway sessions. The account stays active if it was active before the request. Stopped sandboxes and their data are retained, and subsequent starts follow the usual admission checks. If a stop cannot be confirmed, the service keeps the stop intent and reconciles it with runtime inventory.
+- `POST /sandboxes/restart-outdated` is available to administrators in demo mode with trusted runtime inventory. Omit the query to restart all running outdated managed sandboxes. To limit the action, supply both `kind` and `id`, for example `?kind=policies&id=<id>`. Supported kinds are `policies`, `templates`, `secrets` and `providers`. The selected resource must exist. Matching uses the policy, template, bound secrets or model provider recorded at launch. For older sandboxes without a recorded provider, matching uses the model's current provider. An eligible sandbox is stopped before admission runs again against current grants and configuration for its owner. A failed admission leaves the sandbox stopped.
+- Both routes return an array of sandbox IDs completed, including an empty array when no sandbox needed the action. Each route continues past individual failures while it can safely do so. An error after some attempts includes `error`, `completed` for successful IDs and `affected` for failed attempts. Refresh sandbox state after a partial failure.

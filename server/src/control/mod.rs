@@ -182,7 +182,7 @@ pub async fn routes(
             }
         }
     });
-    let r = Router::new()
+    let mut r = Router::new()
         .route("/overview", route_get(overview))
         .route("/settings", route_get(read_settings).put(update_settings))
         .route("/sandboxes", route_get(list_boxes).post(create))
@@ -205,9 +205,11 @@ pub async fn routes(
         .route("/models/{id}/probe", post(gateway::probe))
         .route("/gateway/sessions/{id}", delete(revoke))
         .route("/policies/{id}/history", route_get(versions))
-        .merge(resource_routes())
-        .layer(Extension(c));
-    Ok(Router::new().nest("/api/v1", r))
+        .merge(resource_routes());
+    if !local {
+        r = r.route("/users/{id}/stop-sandboxes", post(stop_user_sandboxes));
+    }
+    Ok(Router::new().nest("/api/v1", r.layer(Extension(c))))
 }
 
 fn ready(c: &Control) -> Result<()> {
