@@ -25,6 +25,38 @@ Run `cargo test --locked` before you finish any change.
   the dashboard with Playwright. `web/smoke.mjs` and `scripts/smoke.py`
   exercise the embedded service with the demo runtime.
 
+## Playwright user journeys
+
+Run these commands from the repository root with Node.js 22.12 or newer
+and the pinned Rust toolchain. Build the dashboard before compiling the
+server so the binary contains the assets under test.
+
+```bash
+(cd web && npm ci && npx playwright install chromium && npm run build)
+MSB_REQUIRE_DASHBOARD=1 cargo build --locked -p msb-server
+cd web
+npm run test:journeys
+```
+
+To select one journey, run for example
+`npm run test:journeys -- admin.spec.ts --headed`. Set `CHROMIUM_PATH` to
+use an installed browser or `MSB_SERVER_BIN` to use an absolute path to a
+different build. Run `npm run test:journeys -- --repeat-each=2` to check
+that each test starts from an empty instance.
+
+| Test under `web/journeys/` | What the browser verifies |
+| --- | --- |
+| `local.spec.ts` | Local launch link, cookie isolation, policy and template creation, terminal and logs, file editing across a stop and restart, deletion and sign-out |
+| `admin.spec.ts` | Admin and member sign-in in separate browser contexts, membership, capacity refusal, template grants, policy history, stopping another user's sandbox, account disablement and audit |
+| `gateway.spec.ts` | Write-only provider credentials, model limits, template selection, active sessions, revocation, stopping the sandbox and disabling the provider |
+
+Each test starts its own loopback `msb-server --demo` process with a
+temporary database and key. Playwright drives the embedded UI without API
+mocks. The team fixture creates the initial administrator through the host
+command. The tests never probe an upstream provider. Terminal and file
+operations exercise the simulator. Keep traces and recordings private if
+you enable them locally because they may include test credentials.
+
 ## Proof harness tests
 
 Use `cargo test --locked -p msb-proofs` to run the harness tests separately.

@@ -32,6 +32,9 @@ jobs:
       - name: Test dashboard in Chromium
         run: npx playwright test --workers=1 --reporter=list,github
         working-directory: web
+      - name: Run local developer and admin journeys against the embedded service
+        run: npm run test:journeys -- --reporter=list,github
+        working-directory: web
       - name: Exercise embedded dashboard and terminal
         run: node smoke.mjs
         working-directory: web

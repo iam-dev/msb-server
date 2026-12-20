@@ -8,6 +8,7 @@
     "preview": "vite preview",
     "build": "tsc -b && vite build",
     "test": "vitest run",
+    "test:journeys": "playwright test -c playwright.journeys.config.ts",
     "test:browser": "npm run build && playwright test"
   },
   "dependencies": {
