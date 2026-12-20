@@ -455,3 +455,6 @@ button.file-name:hover { text-decoration: underline; }
   .sidebar { visibility: hidden; }
   .sidebar-open { visibility: visible; }
 }
+.policy-layers h3 { margin: 0 0 5px; font-size: 13px; font-weight: 650; }
+.policy-layers ul { margin: 0; padding-left: 18px; list-style: disc; color: var(--muted); font-size: 12px; }
+.policy-layers li + li { margin-top: 3px; }

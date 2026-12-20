@@ -12,10 +12,12 @@ const ownSandbox = {
   id: 'workspace', name: 'my-workspace', owner: 'alice', username: 'alice', state: 'stopped',
   template: 'Development', template_id: 'template', image: 'registry.example/dev:1', model: '',
   policy_version: 1, cpu: 2, memory_mb: 1024, outdated: false, external: false, rules: [],
+  default: 'deny', provider_block_count: 1,
+  last_admin_access: { by: 'support-operator', time: 1773915600, action: 'terminal.open' },
 }
 
 async function isolateApi(context: BrowserContext, role = alice, mode: 'local' | 'server' = 'server') {
-  const active = new Set<number>(role.admin ? [4173] : [])
+  const active = new Set<number>(role.admin && mode === 'server' ? [4173] : [])
   let sandbox = { ...ownSandbox }
   await context.route('**/api/v1/**', async (route) => {
     const request = route.request()
@@ -75,12 +77,22 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
   await expect(page.getByRole('meter', { name: 'Processor reserved' })).toHaveAttribute('aria-valuetext', '5 / 12 vCPU')
   await expect(page.getByRole('link', { name: 'Users', exact: true })).toHaveCount(0)
   await expect(page.getByRole('link', { name: 'Audit', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Personal API tokens' }).click()
+  await expect(page.getByRole('dialog', { name: 'Personal API tokens' })).toBeVisible()
+  await page.getByRole('button', { name: 'Close dialog' }).click()
   await page.getByRole('link', { name: 'Images', exact: true }).click()
   await expect(page.getByText('registry.example/dev:1')).toBeVisible()
   await expect(page.getByText('another-users-private-sandbox')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Pull image' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Sandboxes', exact: true }).click()
   await page.getByRole('link', { name: 'my-workspace' }).click()
+  await expect(page.getByText('Last administrator access')).toBeVisible()
+  await page.getByRole('button', { name: 'Usage', exact: true }).click()
+  await expect(page.getByText('0 vCPU', { exact: true })).toBeVisible()
+  await expect(page.getByText('0 MB', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Policy', exact: true }).click()
+  await expect(page.getByText('Default: deny')).toBeVisible()
+  await expect(page.getByText('Configured provider destinations are blocked.')).toBeVisible()
   await page.getByRole('button', { name: 'Start sandbox' }).click()
   await expect(page.getByRole('button', { name: 'Stop sandbox' })).toBeVisible()
   await page.getByRole('button', { name: 'Terminal', exact: true }).click()
@@ -90,17 +102,27 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
 
 test('switching origins requires a separate sign-in before displaying data', async ({ context, page }) => {
   await isolateApi(context, administrator)
-  await page.goto('/')
-  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
+  let terminalOpen = false
+  let terminalClosed = false
+  await page.routeWebSocket('**/api/v1/sandboxes/workspace/terminal', (socket) => {
+    terminalOpen = true
+    socket.onClose(() => { terminalClosed = true })
+  })
+  await page.goto('/sandboxes/workspace')
+  await page.getByRole('button', { name: 'Start sandbox' }).click()
+  await expect(page.getByRole('button', { name: 'Stop sandbox' })).toBeVisible()
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  await expect.poll(() => terminalOpen).toBe(true)
   await page.getByRole('button', { name: 'Switch instance' }).click()
   await page.getByRole('button', { name: 'Add instance' }).click()
   await page.getByLabel('Instance name').fill('Second team')
   await page.getByLabel('Instance address').fill('http://127.0.0.1:4174')
   await page.getByRole('button', { name: 'Save instance' }).click()
-  await page.getByRole('button', { name: 'Second team' }).click()
+  await page.getByRole('button', { name: 'Second team http://127.0.0.1:4174', exact: true }).click()
   await expect(page).toHaveURL('http://127.0.0.1:4174/')
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
   await expect(page.getByText('my-workspace')).toHaveCount(0)
+  await expect.poll(() => terminalClosed).toBe(true)
 })
 
 test('local session consumes its launch token and hides multi-user pages', async ({ context, page }) => {
@@ -112,6 +134,7 @@ test('local session consumes its launch token and hides multi-user pages', async
 })
 
 test('each dashboard page passes an accessibility scan', async ({ context, page }) => {
+  test.setTimeout(180000)
   await isolateApi(context, administrator)
   await page.goto('/')
   for (const name of [

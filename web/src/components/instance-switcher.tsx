@@ -15,12 +15,13 @@ export function InstanceSwitcher({ instances, onChange, onSwitch }: {
   const [address, setAddress] = useState('')
   const [error, setError] = useState<unknown>(null)
   const current = instances.find((instance) => instance.origin === location.origin)
+  const displayName = current?.name ?? location.hostname
   const reopen = () => { setName(''); setAddress(''); setError(null); setDialog('add') }
 
   return <>
-    <button className="instance-trigger" type="button" aria-label="Switch instance" onClick={() => setDialog('list')}>
+    <button className="instance-trigger" type="button" aria-label={'Switch instance: ' + displayName + ' ' + location.host} onClick={() => setDialog('list')}>
       <span className="instance-icon"><Server size={15} /></span>
-      <span className="instance-copy"><strong>{current?.name ?? location.hostname}</strong><small>{location.host}</small></span>
+      <span className="instance-copy"><strong>{displayName}</strong><small>{location.host}</small></span>
       <ChevronsUpDown size={15} />
     </button>
     <Modal open={dialog !== null} onOpenChange={(open) => { if (!open) setDialog(null) }}
@@ -53,7 +54,7 @@ export function InstanceSwitcher({ instances, onChange, onSwitch }: {
           {instances.map((instance) => {
             const active = instance.origin === location.origin
             return <div key={instance.origin} className="instance-option">
-              <button type="button" aria-label={instance.name} onClick={() => {
+              <button type="button" aria-label={instance.name + ' ' + instance.origin} onClick={() => {
                 if (active) setDialog(null)
                 else onSwitch(instance)
               }}>

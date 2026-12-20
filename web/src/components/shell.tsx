@@ -8,6 +8,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import type { Instance } from '@/lib/instances'
 import { Link, useDashboard } from '@/lib/dashboard'
 import { cn } from '@/lib/utils'
+import { ApiTokens } from '@/pages/administration'
 import { InstanceSwitcher } from './instance-switcher'
 import { Button } from './ui/button'
 import { Modal } from './ui/dialog'
@@ -62,6 +63,7 @@ export function Shell({ children, instances, onChange, onSwitch, logout, theme }
   const { mode, user, path, navigate } = useDashboard()
   const [palette, setPalette] = useState(false)
   const [mobile, setMobile] = useState(false)
+  const [tokensOpen, setTokensOpen] = useState(false)
   const available = pages.filter((item) => (!item.admin || user.admin) && (!item.serverOnly || mode === 'server'))
   const active = findPage(path)
 
@@ -102,6 +104,8 @@ export function Shell({ children, instances, onChange, onSwitch, logout, theme }
           <div className="profile">
             <span className="avatar" aria-hidden="true">{user.username.slice(0, 2).toUpperCase()}</span>
             <span className="profile-copy"><strong>{user.username}</strong><small>{mode === 'local' ? 'Local session' : user.admin ? 'Administrator' : 'Member'}</small></span>
+            {mode === 'server' && !user.admin && <Button aria-label="Personal API tokens" variant="ghost" size="icon"
+              onClick={() => { setMobile(false); setTokensOpen(true) }}><KeyRound size={15} /></Button>}
             <Button aria-label="Sign out" variant="ghost" size="icon" onClick={logout}><LogOut size={15} /></Button>
           </div>
         </div>
@@ -114,7 +118,7 @@ export function Shell({ children, instances, onChange, onSwitch, logout, theme }
             <div className="breadcrumb"><CircuitBoard size={16} /><span>Control plane</span><ChevronRight size={13} /><strong>{active?.label ?? 'Dashboard'}</strong></div>
           </div>
           <div className="topbar-tools">
-            <Button className="search-trigger" variant="secondary" size="sm" onClick={() => setPalette(true)} aria-label="Open command palette">
+            <Button className="search-trigger" variant="secondary" size="sm" onClick={() => setPalette(true)} aria-label="Search pages Ctrl K" aria-keyshortcuts="Control+k Meta+k">
               <Search size={16} /><span>Search pages</span><kbd>Ctrl K</kbd>
             </Button>
             <ThemeButton {...theme} />
@@ -122,6 +126,10 @@ export function Shell({ children, instances, onChange, onSwitch, logout, theme }
         </header>
         <main className="content" id="main-content" tabIndex={-1}>{children}</main>
       </div>
+
+      <Modal open={tokensOpen} onOpenChange={setTokensOpen} title="Personal API tokens" description="Manage credentials for your account on this instance.">
+        {tokensOpen && <ApiTokens />}
+      </Modal>
 
       <Modal open={palette} onOpenChange={setPalette} title="Command palette" description="Search for a dashboard page.">
         <Command className="command-palette" label="Search pages">
