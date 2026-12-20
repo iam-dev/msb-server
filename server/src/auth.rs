@@ -200,10 +200,24 @@ fn authenticate_request(state: &AppState, request: &mut Request) -> Result<(), A
         .store
         .read(|db| credential.lookup(state, db, timestamp))?;
     if let Some(csrf) = &identity.csrf {
-        if !matches!(
+        let read = matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
-        ) {
+        );
+        if read && request.headers().contains_key(CSRF_HEADER) {
+            // A cookie is shared across tabs. A dashboard read pins itself to
+            // the session it booted with, even if another tab just signed in.
+            let mut tokens = request.headers().get_all(CSRF_HEADER).iter();
+            if tokens
+                .next()
+                .and_then(|token| token.to_str().ok())
+                .is_none_or(|value| !same_token(value, csrf))
+                || tokens.next().is_some()
+            {
+                return Err(ApiError::unauthorized());
+            }
+        }
+        if !read {
             let check = state
                 .security
                 .require_origin(request.headers())

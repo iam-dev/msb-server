@@ -842,3 +842,39 @@ fn restore_keeps_a_matching_binding_and_allocates_an_identity_for_a_new_destinat
     assert_ne!(instance_id(&new), instance_id(&source));
     assert_ne!(instance_id(&new), existing_id);
 }
+
+#[tokio::test]
+async fn stale_tab_cannot_read_the_replacement_browser_session() {
+    let (_dir, _state, router) = setup(Mode::Server);
+    let (_old_cookie, old_csrf) = login(&router).await;
+    let (cookie, csrf) = login(&router).await;
+    assert_ne!(csrf, old_csrf);
+    let (status, _, body) = call(
+        &router,
+        "GET",
+        "/users",
+        Value::Null,
+        &browser(&cookie, &old_csrf),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!body.to_string().contains("admin"));
+    assert_eq!(
+        call(
+            &router,
+            "GET",
+            "/users",
+            Value::Null,
+            &browser(&cookie, &csrf)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&router, "GET", "/me", Value::Null, &[("cookie", &cookie)])
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
