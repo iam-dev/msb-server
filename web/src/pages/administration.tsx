@@ -1,9 +1,10 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ClipboardList, Copy, KeyRound, Pencil, Plus, Search, Settings2, Trash2, UserPlus, Users as UsersIcon } from 'lucide-react'
+import { ClipboardList, Copy, KeyRound, Pencil, Plus, Search, Settings2, Square, Trash2, UserPlus, Users as UsersIcon } from 'lucide-react'
 import { useState } from 'react'
 import { type AuditEvent, type Group, type Settings as SettingsData, type Token, type User, identifier } from '@/lib/api'
 import { useDashboard, useResource } from '@/lib/dashboard'
 import { dateTime } from '@/lib/utils'
+import { useSandboxBatch } from '@/components/sandbox-batch'
 import { DataTable } from '@/components/data-table'
 import { type Entry, type FormField, ResourceForm } from '@/components/resource-form'
 import { Button } from '@/components/ui/button'
@@ -41,7 +42,9 @@ type UserDialog =
   | { type: 'edit-group' | 'members' | 'delete-group'; group: Group }
 
 export function Users() {
-  const { api, user } = useDashboard()
+  const { api, mode, user } = useDashboard()
+  const canStopAll = mode === 'server' && user.admin
+  const stop = useSandboxBatch('stop', canStopAll)
   const cache = useQueryClient()
   const accounts = useResource<User[]>('/users')
   const groups = useResource<Group[]>('/groups')
@@ -78,6 +81,7 @@ export function Users() {
   return <div className="page-stack">
     <PageHeading title="Users" description="Manage accounts, roles, and group membership."
       actions={<Button onClick={() => open({ type: 'create-user' })}><UserPlus size={16} /> Add user</Button>} />
+    {stop.feedback}
     <Panel title="User accounts" icon={<UsersIcon size={17} />}>
       <ErrorMessage error={accounts.error} retry={() => void accounts.refetch()} />
       {accounts.isPending ? <Loading /> : accounts.data && <DataTable data={accounts.data} label="User accounts" empty="No users" columns={[
@@ -85,9 +89,14 @@ export function Users() {
         { accessorKey: 'admin', header: 'Role', cell: ({ row }) => <Badge>{row.original.admin ? 'Administrator' : 'Member'}</Badge> },
         { accessorKey: 'active', header: 'Status', cell: ({ row }) => <Badge tone={row.original.active !== false ? 'green' : 'neutral'}>{row.original.active !== false ? 'Active' : 'Disabled'}</Badge> },
         { id: 'groups', header: 'Groups', cell: ({ row }) => groups.data?.filter((group) => group.members?.includes(row.original.id)).map((group) => group.name).join(', ') || '—' },
-        { id: 'actions', header: 'Actions', cell: ({ row }) => <Button variant="ghost" size="icon"
-          aria-label={'Edit ' + row.original.username} disabled={row.original.id === user.id}
-          onClick={() => open({ type: 'edit-user', account: row.original })}><Pencil size={15} /></Button> },
+        { id: 'actions', header: 'Actions', cell: ({ row }) => <div className="actions row-actions">
+          {canStopAll && <Button variant="secondary" size="sm" disabled={stop.pending}
+            onClick={() => stop.ask('/users/' + identifier(row.original.id) + '/stop-sandboxes',
+              'Stop all active sandboxes owned by ' + row.original.username + '? Their active sessions will be interrupted.')}
+          ><Square size={15} />{stop.label}</Button>}
+          <Button variant="ghost" size="icon" aria-label={'Edit ' + row.original.username} disabled={row.original.id === user.id}
+            onClick={() => open({ type: 'edit-user', account: row.original })}><Pencil size={15} /></Button>
+        </div> },
       ]} />}
     </Panel>
     <Panel title="Groups" action={<Button size="sm" variant="secondary" onClick={() => open({ type: 'create-group' })}><Plus size={16} /> Add group</Button>}>

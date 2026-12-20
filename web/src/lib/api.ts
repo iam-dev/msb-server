@@ -49,7 +49,7 @@ export type Sandbox = {
   id: string; name: string; owner: string; username: string; state: SandboxState
   template: string; template_id: string; image: string; model?: string | null
   policy_version?: number; cpu?: number | null; memory_mb?: number | null; outdated: boolean
-  external: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
+  external: boolean; quarantined?: boolean; confirmed_stopped?: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
   provider_block_count?: number
   last_admin_access?: { by: string; time: string | number; action: string }
   [key: string]: unknown
@@ -63,6 +63,7 @@ export type FileEntry = { name: string; size: number; directory: boolean }
 export type Image = {
   reference: string; digest: string; size: number; architecture: string
   sandboxes: string[]
+  templates?: string[]
 }
 export type Gateway = {
   healthy: boolean
@@ -73,7 +74,11 @@ export type Gateway = {
 }
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, message: string) {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly batch?: { completed: string[]; affected: string[] },
+  ) {
     super(message)
     this.name = 'ApiError'
   }
@@ -85,6 +90,7 @@ type RequestOptions = {
   body?: BodyInit
   response?: 'text' | 'blob'
   signal?: AbortSignal
+  csrf?: string
 }
 
 const prefix = '/api/v1'
@@ -92,17 +98,20 @@ const unauthenticated = new Set(['/status', '/login', '/local/session', '/me'])
 
 export class Api {
   private lifetime = new AbortController()
+  private sockets = new Set<WebSocket>()
 
   constructor(private readonly csrf?: string, private readonly sessionExpired?: () => void) {}
 
   close() {
     this.lifetime.abort()
+    for (const socket of this.sockets) socket.close()
+    this.sockets.clear()
   }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-    const { method = 'GET', json, body, response, signal } = options
+    const { method = 'GET', json, body, response, signal, csrf = this.csrf } = options
     const headers = new Headers()
-    if (method !== 'GET' && this.csrf) headers.set('X-CSRF-Token', this.csrf)
+    if (csrf) headers.set('X-CSRF-Token', csrf)
     if (json !== undefined) headers.set('Content-Type', 'application/json')
     const result = await fetch(prefix + path, {
       method,
@@ -114,9 +123,15 @@ export class Api {
       signal: signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
     })
     if (!result.ok) {
-      if (result.status === 401 && !unauthenticated.has(path)) this.sessionExpired?.()
+      if (result.status === 401 && !unauthenticated.has(path)) {
+        this.close()
+        this.sessionExpired?.()
+      }
       const reason = await result.json().catch(() => undefined)
-      throw new ApiError(result.status, reason?.error ?? (result.statusText || 'Request failed'))
+      const batch = Array.isArray(reason?.completed) && Array.isArray(reason?.affected)
+        ? { completed: reason.completed, affected: reason.affected }
+        : undefined
+      throw new ApiError(result.status, reason?.error ?? (result.statusText || 'Request failed'), batch)
     }
     if (response === 'text') return await result.text() as T
     if (response === 'blob') return await result.blob() as T
@@ -127,7 +142,11 @@ export class Api {
   terminal(path: string) {
     const url = new URL(prefix + path, window.location.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    return new WebSocket(url, ['csrf.' + this.csrf])
+    if (this.lifetime.signal.aborted) return null
+    const socket = new WebSocket(url, ['csrf.' + this.csrf])
+    this.sockets.add(socket)
+    socket.addEventListener('close', () => this.sockets.delete(socket), { once: true })
+    return socket
   }
 }
 

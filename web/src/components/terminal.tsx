@@ -30,6 +30,10 @@ export default function Terminal({ endpoint }: { endpoint: string }) {
     terminal.open(target)
     fit.fit()
     const socket = api.terminal(endpoint)
+    if (!socket) {
+      terminal.dispose()
+      return
+    }
     socket.binaryType = 'arraybuffer'
     const encoder = new TextEncoder()
     const sendSize = () => {

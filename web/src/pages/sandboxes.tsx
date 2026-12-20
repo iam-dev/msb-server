@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Box, Clock, Folder, Play, Plus, Search, ShieldCheck, Square, Terminal as TerminalIcon, Trash2 } from 'lucide-react'
+import { ArrowLeft, Box, Clock, Folder, Play, Plus, RotateCcw, Search, ShieldCheck, Square, Terminal as TerminalIcon, Trash2 } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 import { type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
-import { granted, Link, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
+import { granted, Link, sandboxAvailability, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
 import { dateTime, memory, number } from '@/lib/utils'
+import { restartOutdatedPath, useSandboxBatch } from '@/components/sandbox-batch'
 import { SandboxFiles } from '@/components/files'
 import { SandboxForm } from '@/components/sandbox-form'
 import { SandboxState, SandboxTable } from '@/components/sandbox-table'
@@ -20,9 +21,12 @@ export function Sandboxes() {
   const cache = useQueryClient()
   const [search, setSearch] = useState('')
   const [state, setState] = useState('')
-  const isCreate = path.includes('?create=1')
   const rows = useResource<Sandbox[]>('/sandboxes', { interval: 5000 })
   const overview = useResource<Overview>('/overview', { interval: 8000 })
+  const availability = sandboxAvailability(mode, overview.error ? undefined : overview.data)
+  const canRestart = user.admin && availability.demo && availability.inventoryReady
+  const restart = useSandboxBatch('restart', canRestart)
+  const isCreate = path.includes('?create=1') && availability.create
   const templates = useResource<Template[]>('/templates', { enabled: isCreate })
   const models = useResource<Model[]>('/models', { enabled: isCreate })
   const create = useMutation({
@@ -33,10 +37,9 @@ export function Sandboxes() {
       navigate(sandbox?.id ? '/sandboxes/' + identifier(sandbox.id) : '/sandboxes')
     },
   })
-  const restart = useMutation({
-    mutationFn: () => api.request('/sandboxes/restart-outdated', { method: 'POST' }),
-    onSuccess: () => void cache.invalidateQueries({ queryKey: ['/sandboxes'] }),
-  })
+  const launchableTemplates = granted(templates.data ?? [], user).filter((template) =>
+    availability.demo || (!template.models?.length && !template.secret_ids?.length),
+  )
   const list = visibleSandboxes(rows.data ?? [], user)
   const filtered = list.filter((entry) => {
     const searchText = [entry.name, entry.image, entry.template, entry.model, user.admin ? entry.username : ''].join(' ').toLowerCase()
@@ -46,12 +49,17 @@ export function Sandboxes() {
   return <div className="page-stack">
     <PageHeading title="Sandboxes" description="Create, inspect, and operate isolated workspaces."
       actions={<>
-        {user.admin && list.some((item) => item.outdated) && <Button variant="secondary" disabled={restart.isPending} onClick={() => restart.mutate()}>Restart out-of-date</Button>}
-        <Button onClick={() => { create.reset(); navigate('/sandboxes?create=1') }}><Plus size={16} /> New sandbox</Button>
+        {canRestart && list.some((item) => item.state === 'running' && item.outdated) &&
+          <Button variant="secondary" disabled={restart.pending}
+            onClick={() => restart.ask(restartOutdatedPath(),
+              'Restart all running out-of-date sandboxes on this instance? Their active sessions will be interrupted.')}
+          ><RotateCcw size={15} />{restart.label}</Button>}
+        {availability.create && <Button onClick={() => { create.reset(); navigate('/sandboxes?create=1') }}><Plus size={16} /> New sandbox</Button>}
       </>} />
+    {restart.feedback}
     {overview.data?.runtime === 'demo' && <p className="callout">Demo simulator. Sandbox operations use an in-memory runtime.</p>}
     {overview.data && <RuntimeNotice data={overview.data} local={mode === 'local'} />}
-    <ErrorMessage error={restart.error} />
+    <ErrorMessage error={overview.error} retry={() => void overview.refetch()} />
     <Panel title="Sandbox inventory" icon={<Box size={17} />} action={<Badge>{number.format(list.length)} total</Badge>}>
       <div className="filter-bar">
         <label className="search-field"><Search size={16} /><Input aria-label="Filter sandboxes" placeholder="Filter sandboxes…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
@@ -67,7 +75,7 @@ export function Sandboxes() {
       title="Create sandbox" description="Start an isolated workspace from a granted template.">
       <ErrorMessage error={create.error || templates.error || models.error} />
       {templates.isPending ? <Loading /> : <SandboxForm
-        local={mode === 'local'} templates={granted(templates.data ?? [], user)} models={granted(models.data ?? [], user)}
+        local={mode === 'local'} templates={launchableTemplates} models={granted(models.data ?? [], user)}
         busy={create.isPending} onSubmit={(value) => create.mutate(value)}
       />}
     </Modal>
@@ -90,6 +98,8 @@ export function SandboxDetail({ id }: { id: string }) {
   const [deleting, setDeleting] = useState(false)
   const endpoint = '/sandboxes/' + identifier(id)
   const result = useResource<Sandbox>(endpoint, { interval: 5000 })
+  const overview = useResource<Overview>('/overview', { interval: 8000 })
+  const { inventoryReady, demo } = sandboxAvailability(mode, overview.error ? undefined : overview.data)
   const change = useMutation({
     mutationFn: (action: 'start' | 'stop' | 'delete') => action === 'delete'
       ? api.request(endpoint, { method: 'DELETE' })
@@ -111,8 +121,10 @@ export function SandboxDetail({ id }: { id: string }) {
   </div>
 
   const running = sandbox.state === 'running'
-  const startable = ['stopped', 'error', 'failed', 'external'].includes(sandbox.state)
-  const removable = startable || sandbox.state === 'quarantined'
+  const stopped = sandbox.state === 'stopped' || sandbox.state === 'error'
+  const quarantined = sandbox.state === 'quarantined' || sandbox.quarantined === true
+  const startable = inventoryReady && !quarantined && stopped && (demo || (mode === 'local' && sandbox.external))
+  const removable = inventoryReady && (quarantined ? user.admin && sandbox.confirmed_stopped === true : stopped)
   const diskOnly = ['stopped', 'error', 'failed'].includes(sandbox.state)
   const cpu = sandbox.cpu == null ? undefined : number.format(sandbox.cpu) + ' vCPU'
   const ram = sandbox.memory_mb == null ? undefined : memory(sandbox.memory_mb)
@@ -130,7 +142,11 @@ export function SandboxDetail({ id }: { id: string }) {
       {sandbox.outdated && <Badge tone="amber">Out of date</Badge>}
       {sandbox.external && <Badge>External</Badge>}
     </div>
-    {!deleting && <ErrorMessage error={change.error || result.error} />}
+    {!deleting && <ErrorMessage error={change.error || result.error || overview.error} />}
+    {overview.data?.inventory_trusted === false && <RuntimeNotice data={overview.data} local={mode === 'local'} />}
+    {inventoryReady && !demo && stopped && !startable && <p className="callout warning-callout">
+      Managed restarts require live proof approval.
+    </p>}
     {access && <div className="callout inline-callout">
       <span><strong>Last administrator access</strong> · {access.by} · <code>{access.action}</code></span>
       <time>{dateTime(access.time)}</time>
@@ -171,7 +187,7 @@ export function SandboxDetail({ id }: { id: string }) {
     <Modal open={deleting} onOpenChange={setDeleting} title="Delete sandbox"
       description={'Permanently remove ' + sandbox.name + ' and its files?'}>
       <ErrorMessage error={change.error} />
-      <div className="form-footer"><Button variant="danger" disabled={change.isPending} onClick={() => change.mutate('delete')}>Delete sandbox</Button></div>
+      <div className="form-footer"><Button variant="danger" disabled={!removable || change.isPending} onClick={() => change.mutate('delete')}>Delete sandbox</Button></div>
     </Modal>
   </div>
 }

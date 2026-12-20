@@ -3,7 +3,7 @@ import {
 } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { Image, Model, Overview as OverviewData, Sandbox, Template } from '@/lib/api'
-import { granted, Link, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
+import { granted, Link, sandboxAvailability, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
 import { bytes, dateTime, memory, number } from '@/lib/utils'
 import { SandboxTable } from '@/components/sandbox-table'
 import { Button } from '@/components/ui/button'
@@ -19,6 +19,7 @@ export function Overview() {
   const all = visibleSandboxes(sandboxes.data ?? [], user)
   const running = all.filter((sandbox) => sandbox.state === 'running')
   const data = overview.data
+  const availability = sandboxAvailability(mode, overview.error ? undefined : data)
   const refusals = (data?.refusals ?? []).filter((item) => user.admin || item.username === user.username)
   const count = (value: number | undefined | null) => value == null ? '—' : number.format(value)
 
@@ -34,13 +35,13 @@ export function Overview() {
           <Button variant="secondary" onClick={() => {
             void Promise.all([overview.refetch(), sandboxes.refetch(), images.refetch(), models.refetch()])
           }}><RefreshCw size={15} /> Refresh</Button>
-          <Button asChild><Link href="/sandboxes?create=1"><Plus size={16} /> New sandbox</Link></Button>
+          {availability.create && <Button asChild><Link href="/sandboxes?create=1"><Plus size={16} /> New sandbox</Link></Button>}
         </div>
       </section>
 
       <ErrorMessage error={overview.error} retry={() => void overview.refetch()} />
       {data && <RuntimeNotice data={data} local={mode === 'local'} />}
-      {user.admin && templates.data?.length === 0 && <div className="callout inline-callout">
+      {user.admin && availability.create && templates.data?.length === 0 && <div className="callout inline-callout">
         <span>Set up a network policy and template to launch your first sandbox.</span>
         <Link href="/templates" className="text-link">Set up templates <ArrowRight size={14} /></Link>
       </div>}

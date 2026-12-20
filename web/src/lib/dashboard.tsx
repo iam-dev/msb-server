@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { createContext, useContext, type AnchorHTMLAttributes } from 'react'
-import type { Api, Mode, Sandbox, Session, Template, Model } from './api'
+import type { Api, Mode, Overview, Sandbox, Session, Template, Model } from './api'
 
 export const DashboardContext = createContext<{
   api: Api; mode: Mode; user: Session; path: string; navigate: (path: string) => void
@@ -41,4 +41,10 @@ export function granted<T extends Template | Model>(list: T[], user: Session) {
     (item.public === undefined && item.users === undefined && item.groups === undefined)
       || item.public || item.users?.includes(user.id) || item.groups?.some((group) => user.groups.includes(group)),
   )
+}
+
+export function sandboxAvailability(mode: Mode, overview?: Overview) {
+  const inventoryReady = overview?.inventory_trusted === true
+  const demo = overview?.runtime === 'demo'
+  return { inventoryReady, demo, create: inventoryReady && (demo || mode === 'local') }
 }
