@@ -97,6 +97,10 @@ def run(directory, mode, binaries):
         template = post('templates', dict(name='alpine', image='alpine:latest', cpu=1,
                                           memory_mb=256, policy_id=policy['id'], public=True))
         box = json.loads(cli('sandbox', 'create', 'alice', template['id']))['id']
+        # A stale launch request must never stop an active sandbox.
+        stale_launch = 'aed2485c-d8cf-4bbf-9f32-f1fa83193aaa'
+        cli('sandbox', 'cancel', box, stale_launch, fail=409)
+        assert json.loads(cli('sandbox', 'show', box))['state'] == 'running'
         source, copy = data / 'sample', data / 'copy'
         source.write_bytes(bytes(range(256)))
         remote = f'{box}:/tmp/sample'
@@ -138,6 +142,7 @@ def run(directory, mode, binaries):
                 cli('api', 'GET', 'sandboxes/' + box + suffix, fail=404)
             # Exercise the WebSocket handshake directly with the peer's bearer.
             cli('term', box, fail=404)
+            cli('sandbox', 'cancel', box, stale_launch, fail=404)
             # Reject peer writes and host mounts. User input cannot widen policy.
             for method in ('PUT', 'DELETE'):
                 cli('api', method, 'sandboxes/' + box + '/files?path=/tmp/sample', fail=404)

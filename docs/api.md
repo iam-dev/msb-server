@@ -21,6 +21,14 @@ GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,requests_last_m
 - Outside demo mode, creating a model on an enabled provider triggers an authenticated conformance check that can incur charges. A failed check still returns the created model with `enforceable: false` and a safe `probe_reason`. Use `POST /models/{id}/probe` for a manual check. Create the model without a hard cap, verify conformance and then set its limit. An upstream usage overrun invalidates previous conformance.
 - To disable a provider without the master key, keep its name and URL unchanged, omit the key and set `enabled` to false. The encrypted credential is preserved. Re-enabling requires a working key.
 
+## Cancel a pending launch
+
+`GET /sandboxes` and `GET /sandboxes/{id}` expose a `launch_id` while a managed sandbox is starting. The value identifies one attempt. A later start gets a new ID even when rollback restores a previous session generation.
+
+The owner or an administrator can send `POST /sandboxes/{id}/cancel` with `{"launch_id":"<uuid>"}`. HTTP 200 with `{"cancel_requested":true}` means the server recorded the cancellation before activation. Send the body as `application/json`. A missing or unsupported content type returns 415. Malformed JSON or a missing or invalid UUID returns 400. A sandbox outside the caller's access scope returns 404. A stale ID, external sandbox or launch that is no longer starting returns 409. Refresh inventory before deciding whether to stop a running sandbox.
+
+Accepted cancellation prevents the launch from becoming active. While runtime work is outstanding the sandbox remains in `stopping` and retains reservations. If creation never reached the runtime, the server can remove the new reservation or restore the previous record. A late successful creation requires a confirmed stop and binding cleanup. An unknown runtime outcome can leave the sandbox quarantined. Poll inventory to distinguish these outcomes. Closing the original HTTP request does not cancel a managed launch that has already started.
+
 ## Gateway usage
 
 `GET /models` returns the caller's rolling 24-hour usage for each granted model, including when the caller is an admin. The server counts admitted calls in `requests_used` and charged tokens in `used`. A pending call counts as one request and reserves its token budget. The corresponding per-user caps are `request_limit` and `daily_limit`. Zero means unlimited. The server omits private configuration and grant lists for regular users.

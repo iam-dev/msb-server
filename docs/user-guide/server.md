@@ -40,6 +40,25 @@ binds to IPv4 loopback and has no account administration.
    policy until it stops. Stop and start it in demo mode to apply the new version.
    Deletion requires stopping first and removes the workspace.
 
+## Cancel a launch
+
+While creation is pending, choose **View sandbox inventory** and open the
+starting sandbox. The owner or an administrator can select **Cancel launch**
+on the details page. Closing the creation dialog alone leaves the launch
+in progress. External sandboxes have their own lifecycle.
+
+From another terminal, run `msbctl sandbox list`. Copy the sandbox's `id`
+and `launch_id` from the same starting entry. Substitute those values in
+`msbctl sandbox cancel <sandbox-id> <launch-id>` and run
+`msbctl sandbox list` again.
+
+Check the updated list before starting another workload. Cancellation can
+take time while the runtime finishes creating and stopping the sandbox.
+A stopped workspace still occupies disk. A request cancelled before
+creation can disappear from the list. If the launch already finished, the
+cancellation is refused. Review the current sandbox before using **Stop
+sandbox**.
+
 ## Sandbox logs
 
 Open the **Logs** tab in a sandbox's details to see runtime output and the
