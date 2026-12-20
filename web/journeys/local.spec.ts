@@ -85,6 +85,8 @@ test('a local developer can set up, work in, and remove a sandbox', async ({ bro
     await expect(start).toBeEnabled()
     await start.click()
     await expect(stop).toBeEnabled()
+    await page.reload()
+    await page.getByRole('button', { name: 'Files', exact: true }).click()
     await editFile.click()
     await expect(fileContents).toHaveValue(savedContents)
     await editor.getByRole('button', { name: 'Close dialog' }).click()
@@ -96,6 +98,7 @@ test('a local developer can set up, work in, and remove a sandbox', async ({ bro
     await page.getByRole('dialog', { name: 'Delete sandbox' })
       .getByRole('button', { name: 'Delete sandbox', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sandboxes', exact: true })).toBeVisible()
+    await page.reload()
     await expect(page.getByText('No sandboxes found', { exact: true })).toBeVisible()
 
     await page.getByRole('button', { name: 'Sign out', exact: true }).click()

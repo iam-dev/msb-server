@@ -25,10 +25,26 @@ test('administrator configures a gateway model and revokes its sandbox session',
     const addProvider = page.getByRole('dialog', { name: 'Add provider' })
     await addProvider.getByLabel('Name', { exact: true }).fill(providerName)
     await addProvider.getByLabel('Base URL', { exact: true }).fill(baseUrl)
-    await addProvider.getByLabel('API key', { exact: true }).fill(`dummy-${randomUUID()}`)
+    const key = `dummy-${randomUUID()}`
+    await addProvider.getByLabel('API key', { exact: true }).fill(key)
     await addProvider.getByRole('checkbox', { name: 'Enable provider' }).check()
-    await addProvider.getByRole('button', { name: 'Save changes' }).click()
+    // Inspect the UI's actual responses. A blank password field alone
+    // cannot show whether the API returned the provider key.
+    const providerResponse = (method: string) => page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/v1/providers' && response.request().method() === method)
+    const [created] = await Promise.all([
+      providerResponse('POST'),
+      addProvider.getByRole('button', { name: 'Save changes' }).click(),
+    ])
+    expect(created.ok()).toBe(true)
+    expect((await created.text()).includes(key)).toBe(false)
     await expect(addProvider).toBeHidden()
+    await expect(providerRow).toBeVisible()
+    const [listed] = await Promise.all([providerResponse('GET'), page.reload()])
+    expect(listed.ok()).toBe(true)
+    const responseText = await listed.text()
+    expect(responseText.includes(providerName)).toBe(true)
+    expect(responseText.includes(key)).toBe(false)
     await expect(providerRow.getByRole('cell', { name: baseUrl, exact: true })).toBeVisible()
     await expect(providerRow.getByRole('cell', { name: 'Enabled', exact: true })).toBeVisible()
 
@@ -56,6 +72,7 @@ test('administrator configures a gateway model and revokes its sandbox session',
     const modelRow = page.getByRole('table', { name: 'Model catalog', exact: true }).getByRole('row')
       .filter({ has: page.getByRole('cell', { name: modelName, exact: true }) })
     await expect(modelRow.getByRole('cell', { name: providerName, exact: true })).toBeVisible()
+    await expect(modelRow.getByRole('cell', { name: `0 / ${requestLimit}`, exact: true })).toBeVisible()
     await modelRow.getByRole('button', { name: `Edit ${modelName}`, exact: true }).click()
     const editModel = page.getByRole('dialog', { name: 'Edit model' })
     await expect(editModel.getByLabel(/request limit$/i)).toHaveValue(requestLimit)
