@@ -214,6 +214,12 @@ impl RequireSuccess for reqwest::Response {
     }
 }
 impl Instance {
+    fn client(&self) -> Result<Client> {
+        ensure!(origin(&self.url)? == self.url, "invalid instance");
+        Ok(Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?)
+    }
     fn url(&self, path: &str) -> Result<Url> {
         let u = Url::parse(&format!(
             "{}/api/v1/{}",
@@ -280,6 +286,18 @@ impl Instance {
                 .require_success()?;
             self.token = secret;
             self.token_id = None;
+        }
+        Ok(())
+    }
+    async fn revoke_token(&self) -> Result<()> {
+        if let Some(id) = &self.token_id {
+            self.request(
+                &self.client()?,
+                "DELETE",
+                &format!("tokens/{}", segment(id)?),
+                None,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -430,12 +448,22 @@ async fn main() -> Result<()> {
         config.selected = name
     }
     let i = config.current()?;
-    ensure!(origin(&i.url)? == i.url, "invalid instance");
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    if matches!(args.command, Action::Logout) {
+        let credentials = Instance {
+            url: i.url.clone(),
+            token: std::mem::take(&mut i.token),
+            token_id: i.token_id.take(),
+        };
+        config.selected = selected;
+        config.save(&path)?;
+        return credentials
+            .revoke_token()
+            .await
+            .context("failed to revoke server token after clearing local credentials");
+    }
+    let client = i.client()?;
     let (method, path_api, body) = match args.command {
-        Action::Instance { .. } => unreachable!(),
+        Action::Instance { .. } | Action::Logout => unreachable!(),
         Action::Login { username, stdin } => {
             let secret = if stdin {
                 read_stdin()?
@@ -447,16 +475,6 @@ async fn main() -> Result<()> {
                 })?
             };
             i.login(&client, username, secret).await?;
-            config.selected = selected;
-            return config.save(&path);
-        }
-        Action::Logout => {
-            if let Some(id) = &i.token_id {
-                i.request(&client, "DELETE", &format!("tokens/{}", segment(id)?), None)
-                    .await?;
-            }
-            i.token.clear();
-            i.token_id = None;
             config.selected = selected;
             return config.save(&path);
         }
