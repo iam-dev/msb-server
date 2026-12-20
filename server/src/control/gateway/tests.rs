@@ -74,7 +74,7 @@ fn usage_drift_invalidates_matching_probe_without_discarding_the_overage() {
     let model = json!({"id":"m","upstream":"upstream","provider_id":"p"});
     let provider = json!({"id":"p","version":1});
     let binding = Binding::new(&model, &provider);
-    save_probe(&db, &binding, Some(2)).unwrap();
+    save_probe(&db, &binding, 0, Some(2)).unwrap();
     assert!(enforceable(&db, &model, &provider).unwrap());
 
     let reservation = reserve(&db, "user", "box", "m", 12, 5, 17, 0).unwrap();
@@ -82,10 +82,11 @@ fn usage_drift_invalidates_matching_probe_without_discarding_the_overage() {
         prompt: 10,
         completion: 8,
         total: 18,
+        complete: true,
     };
     assert!(reservation.drift(usage_data));
     settle(&db, &reservation, Some(usage_data), "drift").unwrap();
-    save_probe(&db, &binding, None).unwrap();
+    invalidate_probe(&db, &binding).unwrap();
 
     assert!(!enforceable(&db, &model, &provider).unwrap());
     assert_eq!(usage(&db, "user", "m").unwrap(), 18);
@@ -132,6 +133,7 @@ fn usage_before_revocation_replaces_the_reservation() {
         prompt: 8,
         completion: 2,
         total: 10,
+        complete: true,
     };
     settle(&db, &reservation, Some(meter), "revoked").unwrap();
     assert_eq!(usage(&db, "user", "model").unwrap(), 10);
@@ -156,7 +158,7 @@ fn provider_version_change_invalidates_probe_evidence() {
     let model = json!({"id":"m","upstream":"upstream","provider_id":"p"});
     let provider = json!({"id":"p","version":1});
     let binding = Binding::new(&model, &provider);
-    save_probe(&db, &binding, Some(2)).unwrap();
+    save_probe(&db, &binding, 0, Some(2)).unwrap();
     assert!(enforceable(&db, &model, &provider).unwrap());
     assert!(!enforceable(&db, &model, &json!({"id":"p","version":2})).unwrap());
 }
@@ -175,6 +177,10 @@ struct LoopbackGateway {
 
 impl LoopbackGateway {
     async fn new() -> Self {
+        Self::with_probe(true, None).await
+    }
+
+    async fn with_probe(demo: bool, resume_probe: Option<Arc<tokio::sync::Notify>>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (sent, requests) = tokio::sync::mpsc::unbounded_channel();
@@ -182,9 +188,33 @@ impl LoopbackGateway {
             "/v1/chat/completions",
             post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let sent = sent.clone();
+                let resume_probe = resume_probe.clone();
                 async move {
                     let streaming = body["stream"] == true;
+                    let first_message = &body["messages"][0]["content"];
+                    let guest = first_message == "A short example.";
+                    let pause = !streaming && first_message == "Reply with one word.";
+                    let failing = body["model"] == "provider/failing-model";
                     sent.send((headers, body)).unwrap();
+                    if failing {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    if !guest {
+                        if pause && let Some(resume) = &resume_probe {
+                            resume.notified().await;
+                        }
+                        if streaming {
+                            return ([(header::CONTENT_TYPE, "text/event-stream")],
+                                concat!(
+                                    "data: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\n",
+                                    "data: [DONE]\n\n"
+                                )).into_response();
+                        }
+                        return Json(json!({"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}})).into_response();
+                    }
+                    if resume_probe.is_some() {
+                        return Json(json!({"usage":{"prompt_tokens":4,"completion_tokens":8}})).into_response();
+                    }
                     if streaming {
                         let stream = async_stream::stream! {
                             yield Ok::<_, std::convert::Infallible>(FIRST_STREAM_EVENT);
@@ -254,7 +284,7 @@ impl LoopbackGateway {
         let control = Arc::new(Control {
             app,
             rt: Arc::new(msb_runtime::FakeRuntime::default()),
-            demo: true,
+            demo,
             local: true,
             vault,
             trusted: AtomicBool::new(true),
@@ -405,4 +435,202 @@ async fn revoking_a_live_gateway_stream_keeps_the_unreported_reservation_charged
         .await;
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(gateway.usage(), reserved);
+}
+
+#[test]
+fn usage_drift_cannot_hide_behind_unused_prompt_capacity() {
+    let db = Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    let reservation = reserve(&db, "user", "box", "m", 100, 5, 0, 0).unwrap();
+    let usage = json!({"usage":{"prompt_tokens":4,"completion_tokens":5,"total_tokens":18}});
+    assert!(reservation.drift(Meter::read(&usage).unwrap()));
+    let usage = json!({"usage":{"prompt_tokens":4,"completion_tokens":8}});
+    let partial = Meter::read(&usage).unwrap();
+    assert!(reservation.drift(partial));
+    settle(&db, &reservation, Some(partial), "drift").unwrap();
+    assert_eq!(super::usage(&db, "user", "m").unwrap(), 108);
+}
+
+async fn admin_call(c: C, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    use tower::ServiceExt;
+    let app = crate::app(
+        c.app.clone(),
+        Router::new().nest(
+            "/api/v1",
+            super::super::resources::resource_routes()
+                .route("/models/{id}/probe", post(probe))
+                .layer(Extension(c.clone())),
+        ),
+    );
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", c.app.local_token().unwrap()),
+        )
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn stale_probe_cannot_restore_a_binding_invalidated_by_live_drift() {
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut gateway = LoopbackGateway::with_probe(true, Some(resume.clone())).await;
+    gateway
+        .control
+        .app
+        .store
+        .write(|tx| -> Result<_> {
+            let model = get(tx, "models", "model")?;
+            let provider = get(tx, "providers", "provider")?;
+            save_probe(tx, &Binding::new(&model, &provider), 0, Some(2))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let manual_probe = tokio::spawn(admin_call(
+        gateway.control.clone(),
+        "POST",
+        "/api/v1/models/model/probe",
+        Value::Null,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), gateway.requests.recv())
+        .await
+        .unwrap()
+        .expect("probe reached the synthetic provider");
+
+    let session = gateway.launch("conforming-box").await;
+    let reply = gateway
+        .chat(session.port, &session.token, "model", false)
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    assert!(gateway.usage() > 8);
+
+    resume.notify_one();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(3), manual_probe)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    let status = gateway
+        .control
+        .app
+        .store
+        .read(|db| {
+            let model = get(db, "models", "model")?;
+            let provider = get(db, "providers", "provider")?;
+            Ok::<_, Fault>(enforceable(db, &model, &provider)?)
+        })
+        .unwrap();
+    assert!(!status);
+
+    resume.notify_one();
+    let (status, reply) = admin_call(
+        gateway.control.clone(),
+        "POST",
+        "/api/v1/models/model/probe",
+        Value::Null,
+    )
+    .await;
+    // The second probe may begin after the invalidation.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["enforceable"], true);
+}
+
+#[tokio::test]
+async fn new_model_is_created_even_if_its_automatic_probe_fails() {
+    let mut gateway = LoopbackGateway::with_probe(false, None).await;
+    let control = gateway.control.clone();
+    let create = |model| {
+        admin_call(
+            control.clone(),
+            "POST",
+            "/api/v1/models",
+            json!({"name":model,"upstream":model,"provider_id":"provider"}),
+        )
+    };
+    let (status, good) = create("provider/probed-model").await;
+    assert!(status.is_success());
+    assert_eq!(good["enforceable"], true);
+    for _ in 0..8 {
+        assert_eq!(
+            gateway.requests.try_recv().unwrap().1["model"],
+            "provider/probed-model"
+        );
+    }
+
+    let (status, failed) = create("provider/failing-model").await;
+    assert!(status.is_success());
+    assert_eq!(failed["enforceable"], false);
+    assert_eq!(
+        gateway.requests.try_recv().unwrap().1["model"],
+        "provider/failing-model"
+    );
+    let (status, models) = admin_call(
+        gateway.control.clone(),
+        "GET",
+        "/api/v1/models",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == failed["id"])
+    );
+}
+
+#[tokio::test]
+async fn demo_model_creation_does_not_send_probe_requests() {
+    let mut gateway = LoopbackGateway::new().await;
+    let (status, created) = admin_call(
+        gateway.control.clone(),
+        "POST",
+        "/api/v1/models",
+        json!({"name":"Demo model","upstream":"provider/new-model","provider_id":"provider"}),
+    )
+    .await;
+    assert!(status.is_success());
+    assert_eq!(created["enforceable"], false);
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn legacy_probe_migration_retains_current_evidence() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE gateway_probes(
+            model TEXT NOT NULL, provider TEXT NOT NULL, version INTEGER NOT NULL,
+            upstream TEXT NOT NULL, factor INTEGER,
+            PRIMARY KEY(model,provider,version,upstream)
+         );
+         INSERT INTO gateway_probes VALUES ('m','p',1,'upstream',2);",
+    )
+    .unwrap();
+    migrate(&db).unwrap();
+    migrate(&db).unwrap();
+    let model = json!({"id":"m","upstream":"upstream","provider_id":"p"});
+    let provider = json!({"id":"p","version":1});
+    let binding = Binding::new(&model, &provider);
+    assert!(enforceable(&db, &model, &provider).unwrap());
+    assert_eq!(binding.revision(&db).unwrap(), 0);
+    invalidate_probe(&db, &binding).unwrap();
+    assert_eq!(binding.revision(&db).unwrap(), 1);
+    assert!(!save_probe(&db, &binding, 0, Some(2)).unwrap());
+    assert!(!enforceable(&db, &model, &provider).unwrap());
 }

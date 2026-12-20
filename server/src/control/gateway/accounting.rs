@@ -14,10 +14,21 @@ pub(in super::super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS gateway_call_time ON gateway_calls(started);
          CREATE TABLE IF NOT EXISTS gateway_probes(
            model TEXT NOT NULL, provider TEXT NOT NULL, version INTEGER NOT NULL,
-           upstream TEXT NOT NULL, factor INTEGER,
+           upstream TEXT NOT NULL, factor INTEGER, revision INTEGER NOT NULL DEFAULT 0,
            PRIMARY KEY(model,provider,version,upstream)
          );",
-    )
+    )?;
+    let has_revision = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_probes') WHERE name='revision')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_revision {
+        db.execute_batch(
+            "ALTER TABLE gateway_probes ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,23 +58,40 @@ impl Binding {
         .optional()
         .map(Option::flatten)
     }
+
+    pub(super) fn revision(&self, db: &Connection) -> rusqlite::Result<u64> {
+        db.query_row(
+            "SELECT revision FROM gateway_probes WHERE model=? AND provider=? AND version=? AND upstream=?",
+            params![self.model, self.provider, self.version, self.upstream],
+            |r| r.get(0),
+        )
+        .optional()
+        .map(Option::unwrap_or_default)
+    }
 }
 
 pub(super) fn save_probe(
     db: &Connection,
     binding: &Binding,
+    revision: u64,
     factor: Option<u64>,
-) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO gateway_probes VALUES(?,?,?,?,?)
+) -> rusqlite::Result<bool> {
+    let written = db.execute(
+        "INSERT INTO gateway_probes(model,provider,version,upstream,factor)
+         SELECT ?1,?2,?3,?4,?5 WHERE coalesce(
+             (SELECT revision FROM gateway_probes WHERE model=?1 AND provider=?2 AND version=?3 AND upstream=?4),0
+         )=?6
          ON CONFLICT(model,provider,version,upstream) DO UPDATE SET factor=excluded.factor",
-        params![
-            binding.model,
-            binding.provider,
-            binding.version,
-            binding.upstream,
-            factor
-        ],
+        params![binding.model, binding.provider, binding.version, binding.upstream, factor, revision],
+    )?;
+    Ok(written == 1)
+}
+
+pub(super) fn invalidate_probe(db: &Connection, binding: &Binding) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO gateway_probes(model,provider,version,upstream,revision) VALUES(?,?,?,?,1)
+         ON CONFLICT(model,provider,version,upstream) DO UPDATE SET factor=NULL, revision=revision+1",
+        params![binding.model, binding.provider, binding.version, binding.upstream],
     )?;
     Ok(())
 }
@@ -152,24 +180,36 @@ pub(super) struct Meter {
     pub(super) prompt: u64,
     pub(super) completion: u64,
     pub(super) total: u64,
+    pub(super) complete: bool,
 }
 
 impl Meter {
     pub(super) fn read(body: &Value) -> Option<Self> {
         let usage = body.get("usage")?;
-        let prompt = usage["prompt_tokens"].as_u64()?;
-        let completion = usage["completion_tokens"].as_u64()?;
-        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let completion = completion.max(reasoning);
-        let total = usage["total_tokens"]
-            .as_u64()?
+        let prompt = usage["prompt_tokens"].as_u64();
+        let completion = usage["completion_tokens"].as_u64();
+        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
+        let total = usage["total_tokens"].as_u64();
+        if prompt.is_none() && completion.is_none() && reasoning.is_none() && total.is_none() {
+            return None;
+        }
+        let complete = prompt.is_some() && completion.is_some() && total.is_some();
+        let inferred_completion = prompt
+            .zip(total)
+            .map_or(0, |(prompt, total)| total.saturating_sub(prompt));
+        let prompt = prompt.unwrap_or_default();
+        let completion = completion
+            .unwrap_or_default()
+            .max(reasoning.unwrap_or_default())
+            .max(inferred_completion);
+        let total = total
+            .unwrap_or_default()
             .max(prompt.saturating_add(completion));
         Some(Self {
             prompt,
             completion,
             total,
+            complete,
         })
     }
 
@@ -184,6 +224,7 @@ impl Meter {
             prompt,
             completion,
             total,
+            complete: self.complete && next.complete,
         }
     }
 }
@@ -196,12 +237,23 @@ pub(super) fn settle(
 ) -> rusqlite::Result<()> {
     let duration =
         u64::try_from(reservation.started.elapsed().as_millis()).unwrap_or(i64::MAX as u64);
-    let charged = meter
-        .map(|meter| meter.total)
-        .unwrap_or(reservation.prompt + reservation.output);
+    let (prompt, output, total) = match meter {
+        Some(meter) if meter.complete => (meter.prompt, meter.completion, meter.total),
+        Some(meter) => (
+            reservation.prompt.max(meter.prompt),
+            reservation.output.max(meter.completion),
+            meter.total,
+        ),
+        None => (reservation.prompt, reservation.output, 0),
+    };
+    let charged = total.max(prompt.saturating_add(output));
+    let sqlite_count = |count: u64| count.min(i64::MAX as u64);
     db.execute(
         "UPDATE gateway_calls SET duration_ms=?, charged=?, prompt=?, output=?, outcome=? WHERE id=?",
-        params![duration, charged.min(i64::MAX as u64), meter.map(|m| m.prompt.min(i64::MAX as u64)).unwrap_or(reservation.prompt), meter.map(|m| m.completion.min(i64::MAX as u64)).unwrap_or(reservation.output), outcome, reservation.id],
+        params![
+            duration, sqlite_count(charged), sqlite_count(prompt), sqlite_count(output),
+            outcome, reservation.id
+        ],
     )?;
     Ok(())
 }
