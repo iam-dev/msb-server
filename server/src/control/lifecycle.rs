@@ -233,6 +233,7 @@ fn reserve(
  "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,"network_generation":epoch(tx)?,"launch_network_generation":epoch(tx)?,
  "secret_versions":versions,"bindings_pending":!secrets.is_empty() || !m.is_null(),"image":cfg.image,"image_digest":image_digest,"model_id":m["id"],"model":m["name"],"provider_id":m["provider_id"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
  "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
+ "launch_id":Uuid::new_v4().to_string(),
  "generation":num(old,"generation")+1,
  "runtime_version":c.rt.version(),"admission_decision":"allowed",
  "requested":{"cpu":input["cpu"],"memory_mb":input["memory_mb"]},"mounts":input["mounts"]});
@@ -263,6 +264,10 @@ fn outdated(db: &Connection, b: &Value) -> Result<bool> {
 }
 fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
     authorize(p, &b)?;
+    b.as_object_mut().unwrap().remove("cancel_requested");
+    if b["state"] != "starting" || b["external"] == true {
+        b.as_object_mut().unwrap().remove("launch_id");
+    }
     b["outdated"] = json!(outdated(db, &b)?);
     b["provider_block_count"] = json!(strings(&b["blocked_hosts"]).count());
     let mut query =
@@ -333,6 +338,43 @@ pub(super) async fn start(
 ) -> Reply {
     launch(&c, &cred, &id, None).await
 }
+pub(super) async fn cancel_launch(
+    Extension(c): Extension<C>,
+    Extension(cred): Extension<Credential>,
+    Path(id): Path<String>,
+    Json(v): Json<Value>,
+) -> Reply {
+    let launch_id = Uuid::parse_str(text(&v, "launch_id"))
+        .map_err(|_| Fault::bad("valid launch_id required"))?
+        .to_string();
+    let actor = c.app.store.write(|tx| {
+        let actor = recheck(&c, tx, &cred)?;
+        let mut b = sandbox(tx, &id)?;
+        authorize(&actor, &b)?;
+        if b["external"] == true || b["state"] != "starting" || b["launch_id"] != launch_id {
+            return Err(Fault::conflict("launch attempt is no longer pending"));
+        }
+        b["cancel_requested"] = json!(true);
+        stop_intent(tx, b)?;
+        Ok(actor)
+    })?;
+    // Keep the reservation and listener until the launch settles. Hold the
+    // store lock while revoking, so a newer attempt cannot publish its lease
+    // between the check and the revocation.
+    let _ = c.app.store.read(|db| -> Result<()> {
+        let b = sandbox(db, &id)?;
+        if b["cancel_requested"] == true && b["launch_id"] == launch_id {
+            gateway::cancel(&c, &id);
+        }
+        Ok(())
+    });
+    c.app.store.audit_safety(
+        &AuditEvent::new(&actor.id, "sandbox.cancel", &id, "requested", "")
+            .with_version("launch", &launch_id),
+    );
+    Ok(Json(json!({"cancel_requested":true})))
+}
+
 async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply {
     let _guard = c.operations.lock().await;
     launch_locked(c, cred, id, new, false).await
@@ -347,6 +389,23 @@ fn record_launch_refusal(c: &Control, p: &Principal, id: &str, reason: &'static 
     ))?;
     Ok(())
 }
+const LAUNCH_CANCELLED: &str = "launch cancelled";
+
+fn pending_launch(db: &Connection, b: &Value) -> Result<()> {
+    let current = sandbox(db, text(b, "id"))?;
+    if current["launch_id"] != b["launch_id"] {
+        return Err(Fault::conflict("launch attempt changed"));
+    }
+    if current["state"] != "starting" {
+        return Err(if current["cancel_requested"] == true {
+            Fault::conflict(LAUNCH_CANCELLED)
+        } else {
+            Fault::deny()
+        });
+    }
+    Ok(())
+}
+
 async fn launch_locked(
     c: &C,
     cred: &Credential,
@@ -432,30 +491,33 @@ async fn launch_locked(
             return Err(e);
         }
     };
+    const SETUP_FAILED: &str = "launch setup failed before dispatch";
     if !b["model_id"].is_null() {
-        const GATEWAY_FAILED: &str = "gateway setup failed before launch";
         let session = match gateway::launch(c, id).await {
             Ok(session) => session,
             Err(error) => {
-                rollback_reservation(c, &old, &b, p, GATEWAY_FAILED)?;
+                rollback_reservation(c, &old, &b, p, SETUP_FAILED)?;
                 return Err(error);
             }
         };
         b["gateway_port"] = json!(session.port);
-        if let Err(error) = c.app.store.write(|tx| {
-            if sandbox(tx, id)?["state"] != "starting" {
-                return Err(Fault::deny());
-            }
-            save(tx, &b)
-        }) {
-            gateway::release(c, id);
-            rollback_reservation(c, &old, &b, p, GATEWAY_FAILED)?;
-            return Err(error);
-        }
         if b["template_id"] == opencode::TEMPLATE_ID {
             opencode::configure(&mut cfg, &b, &session);
         }
         cfg.gateway = Some(session);
+    }
+    let dispatch = if cfg.gateway.is_some() {
+        c.app.store.write(|tx| {
+            pending_launch(tx, &b)?;
+            save(tx, &b)
+        })
+    } else {
+        c.app.store.read(|db| pending_launch(db, &b))
+    };
+    if let Err(error) = dispatch {
+        gateway::release(c, id);
+        rollback_reservation(c, &old, &b, p, SETUP_FAILED)?;
+        return Err(error);
     }
     let existing = text(&old, "runtime_id");
     let launched = tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -466,27 +528,32 @@ async fn launch_locked(
         }
     })
     .await;
+    if let Ok(Ok(info)) = &launched {
+        b["runtime_id"] = json!(info.id);
+        if let Some(digest) = &info.image_digest {
+            b["image_digest"] = json!(digest);
+        }
+        if info.has_managed_bindings {
+            b["bindings_pending"] = json!(true);
+        }
+    }
     match launched {
         Ok(Ok(info)) if info.state == SandboxState::Running => {
-            b["runtime_id"] = json!(info.id);
-            if let Some(digest) = info.image_digest {
-                b["image_digest"] = json!(digest);
-            }
             let result = c.app.store.write(|tx| {
                 let p = &actor(tx)?;
                 authorize(p, &b)?;
-                if sandbox(tx, id)?["state"] != "starting" {
-                    return Err(Fault::deny());
-                }
+                pending_launch(tx, &b)?;
                 let user = owner(tx, c, p, text(&b, "owner"))?;
                 let template = get(tx, "templates", text(&b, "template_id"))?;
                 if outdated(tx, &b)? || !grant(&user, &template) {
                     return Err(Fault::conflict("configuration changed during launch"));
                 }
                 model_for(tx, &user, &template, text(&b, "model_id"))?;
-                b["network_generation"] = json!(epoch(tx)?);
-                b["state"] = json!("running");
-                save(tx, &b)?;
+                let mut running = b.clone();
+                running["network_generation"] = json!(epoch(tx)?);
+                running["state"] = json!("running");
+                clear_launch_attempt(&mut running);
+                save(tx, &running)?;
                 record(tx, &event(p, "sandbox.start", id))?;
                 visible(tx, p, sandbox(tx, id)?).map(Json)
             });
@@ -501,11 +568,26 @@ async fn launch_locked(
             rollback_reservation(c, &old, &b, p, REJECTED)?;
             Err(Fault::unavailable(REJECTED))
         }
-        _ => {
-            c.trusted.store(false, Ordering::Release);
+        outcome => {
             gateway::cancel(c, id);
-            b["state"] = json!("quarantined");
-            c.app.store.write(|tx| save(tx, &b))?;
+            let stopped = matches!(outcome, Ok(Ok(info)) if info.state == SandboxState::Stopped);
+            let cleanup = c.app.store.write(|tx| -> Result<_> {
+                preserve_cancel_request(tx, &mut b)?;
+                if stopped && b["cancel_requested"] == true {
+                    b = stop_intent(tx, b.clone())?;
+                    return Ok(true);
+                }
+                b["state"] = json!("quarantined");
+                save(tx, &b)?;
+                Ok(false)
+            });
+            if !matches!(&cleanup, Ok(true)) {
+                c.trusted.store(false, Ordering::Release);
+            }
+            if cleanup? {
+                let _ = confirmed(c, &mut b).await;
+                return Err(Fault::conflict(LAUNCH_CANCELLED));
+            }
             Err(Fault::unavailable(
                 "launch unconfirmed; awaiting reconciliation",
             ))
@@ -521,17 +603,17 @@ fn rollback_reservation(
     reason: &'static str,
 ) -> Result<()> {
     let id = text(b, "id");
-    c.app.store.write(|tx| -> Result<()> {
+    let cancelled = c.app.store.write(|tx| -> Result<_> {
         let current = sandbox(tx, id)?;
-        if current["generation"] != b["generation"] {
-            return Err(Fault::conflict("launch generation changed"));
+        if current["launch_id"] != b["launch_id"] {
+            return Err(Fault::conflict("launch attempt changed"));
         }
         if old.is_null() {
             tx.execute("DELETE FROM instances WHERE id=?", [id])?;
         } else {
             save(tx, old)?;
         }
-        Ok(())
+        Ok(current["cancel_requested"] == true)
     })?;
     c.app.store.audit_safety(&AuditEvent::new(
         &actor.id,
@@ -540,6 +622,26 @@ fn rollback_reservation(
         "failed",
         reason,
     ));
+    if cancelled {
+        return Err(Fault::conflict(LAUNCH_CANCELLED));
+    }
+    Ok(())
+}
+
+fn clear_launch_attempt(b: &mut Value) {
+    let b = b.as_object_mut().unwrap();
+    b.remove("launch_id");
+    b.remove("cancel_requested");
+}
+
+fn preserve_cancel_request(db: &Connection, b: &mut Value) -> Result<()> {
+    // The row held across a runtime call can predate cancellation.
+    if b["launch_id"].is_string() && b["cancel_requested"] != true {
+        let current = sandbox(db, text(b, "id"))?;
+        if current["launch_id"] == b["launch_id"] && current["cancel_requested"] == true {
+            b["cancel_requested"] = json!(true);
+        }
+    }
     Ok(())
 }
 
@@ -551,6 +653,7 @@ async fn halt(c: &C, b: &Value, actor: &str) -> Result<Value> {
     finish_stop(c, b).await
 }
 fn stop_intent(db: &Connection, mut b: Value) -> Result<Value> {
+    preserve_cancel_request(db, &mut b)?;
     b["state"] = json!("stopping");
     b["confirmed_stopped"] = json!(false);
     save(db, &b)?;
@@ -618,6 +721,7 @@ async fn confirmed(c: &C, b: &mut Value) -> Result<()> {
     };
     b["confirmed_stopped"] = json!(true);
     b["gateway_port"] = Value::Null;
+    clear_launch_attempt(b);
     c.app.store.write(|tx| save(tx, b))
 }
 pub(super) async fn stop(
@@ -928,6 +1032,7 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                 b["runtime_id"] = Value::Null;
                 b["gateway_port"] = Value::Null;
                 b["state"] = json!("error");
+                clear_launch_attempt(&mut b);
                 c.app.store.write(|tx| save(tx, &b))?;
             }
             continue;

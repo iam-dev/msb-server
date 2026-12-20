@@ -434,6 +434,60 @@ impl Drop for LoopbackGateway {
 }
 
 #[tokio::test]
+async fn gateway_refuses_an_authenticated_request_during_launch_cancellation() {
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let mut gateway = LoopbackGateway::new().await;
+    let c = &gateway.control;
+    let launch_id = Uuid::new_v4().to_string();
+    let mut row = json!({
+        "id":"pending","owner":"local","state":"starting","launch_id":launch_id,
+        "model_id":"model","template_id":"template"
+    });
+    c.app.store.write(|tx| save(tx, &row)).unwrap();
+    let session = launch(c, "pending").await.unwrap();
+    row["gateway_port"] = json!(session.port);
+    c.app.store.write(|tx| save(tx, &row)).unwrap();
+
+    let pending = gateway
+        .chat(session.port, &session.token, "Workspace model", false)
+        .await;
+    assert_eq!(pending.status(), StatusCode::FORBIDDEN);
+    let router = crate::app(
+        c.app.clone(),
+        Router::new()
+            .route(
+                "/api/v1/sandboxes/{id}/cancel",
+                post(super::super::lifecycle::cancel_launch),
+            )
+            .layer(Extension(c.clone())),
+    );
+    let request = Request::post("/api/v1/sandboxes/pending/cancel")
+        .header("host", "127.0.0.1")
+        .header(
+            "authorization",
+            format!("Bearer {}", c.app.local_token().unwrap()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"launch_id":launch_id}).to_string()))
+        .unwrap();
+    assert_eq!(
+        router.oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let cancelled = gateway
+        .chat(session.port, &session.token, "Workspace model", false)
+        .await;
+    assert_eq!(cancelled.status(), StatusCode::UNAUTHORIZED);
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(gateway.usage(), 0);
+}
+
+#[tokio::test]
 async fn gateway_only_forwards_the_owning_token_and_resolves_the_model_alias() {
     let mut gateway = LoopbackGateway::new().await;
     let a = gateway.launch("a").await;

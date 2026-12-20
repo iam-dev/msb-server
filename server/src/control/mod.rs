@@ -198,6 +198,7 @@ pub async fn routes(
         .route("/sandboxes/{id}", route_get(detail).delete(remove))
         .route("/sandboxes/{id}/start", post(start))
         .route("/sandboxes/{id}/stop", post(stop))
+        .route("/sandboxes/{id}/cancel", post(cancel_launch))
         .route("/sandboxes/{id}/logs", route_get(logs))
         .route(
             "/sandboxes/{id}/gateway-refusals",

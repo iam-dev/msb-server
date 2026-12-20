@@ -99,6 +99,11 @@ impl FakeRuntime {
         self.state.lock().await.create_error = Some(error);
     }
 
+    /// Simulate a sandbox that exits before create returns its information.
+    pub async fn finish_next_create_stopped(&self) {
+        self.state.lock().await.create_stopped = true;
+    }
+
     /// Pause the next image listing before it reads the catalog.
     pub async fn pause_next_list_images(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.list_images_pause.arm().await
@@ -122,6 +127,7 @@ impl FakeRuntime {
 struct State {
     cleanup_unavailable: bool,
     create_error: Option<RuntimeError>,
+    create_stopped: bool,
     next_id: u64,
     sandboxes: BTreeMap<String, FakeSandbox>,
     images: BTreeMap<String, ImageInfo>,
@@ -210,20 +216,25 @@ impl Runtime for FakeRuntime {
         }
         let image = state.image(&config.image)?;
         state.next_id += 1;
+        let running = !std::mem::take(&mut state.create_stopped);
         let info = SandboxInfo {
             id: format!("fake:{}", state.next_id),
             name: config.name.clone(),
             image: Some(image.reference),
             image_digest: Some(image.digest),
             has_managed_bindings: has_bindings(config),
-            state: SandboxState::Running,
+            state: if running {
+                SandboxState::Running
+            } else {
+                SandboxState::Stopped
+            },
         };
         state.sandboxes.insert(
             config.name.clone(),
             FakeSandbox {
                 info: info.clone(),
                 files: BTreeMap::new(),
-                running: watch::channel(true).0,
+                running: watch::channel(running).0,
                 history: VecDeque::new(),
                 logs: broadcast::channel(64).0,
             },
