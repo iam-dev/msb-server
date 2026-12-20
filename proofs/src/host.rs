@@ -247,7 +247,7 @@ pub fn is_proof_name(name: &str) -> bool {
     parse_proof_name(name).is_some()
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProofCx {
     pub meta: RunMeta,
     /// This proof's image family, by digest once resolved (the family's tag before that).
@@ -679,13 +679,12 @@ pub struct FamilyImage {
 }
 
 /// Pull an image family's tag in a throwaway sandbox, read the digest the pull resolved to, and run
-/// `guest::verify_tools` there. `Err` carries the pull or tooling problem; a family with missing
-/// tools is an `Err` naming them.
+/// the tools used by that family’s proofs. Node slim does not include Alpine’s BusyBox applets.
 pub async fn prepare_family(cx: &ProofCx, family: &str) -> Result<FamilyImage> {
     let (repo, tag) = family_tag(family)?;
     let tag_ref = format!("{repo}:{tag}");
     let home = cx.home("P0-0");
-    let outcome = prepare_in(cx, &home, &tag_ref).await;
+    let outcome = prepare_in(cx, &home, family, &tag_ref).await;
     // The throwaway sandbox never outlives this call, `--keep` or not.
     let cleanup = cleanup_home(&home).await;
     let digest = outcome?;
@@ -705,7 +704,7 @@ pub async fn prepare_family(cx: &ProofCx, family: &str) -> Result<FamilyImage> {
     })
 }
 
-async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> {
+async fn prepare_in(cx: &ProofCx, home: &Path, family: &str, tag_ref: &str) -> Result<String> {
     let ctx = local_ctx(home)?;
     let name = cx.name(
         "P0-0",
@@ -730,7 +729,24 @@ async fn prepare_in(cx: &ProofCx, home: &Path, tag_ref: &str) -> Result<String> 
         .manifest_digest()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("the pulled image {tag_ref} has no manifest digest"))?;
-    let missing = guest::verify_tools(&sb).await?;
+    let missing = if family == "node" {
+        let (code, stdout, _) = guest::sh(
+            &sb,
+            r#"set -eu
+npm --version >/dev/null
+mkdir -p /tmp/proof-tools
+node -e 'process.stdout.write("node-ready")' >/tmp/proof-tools/marker
+cat /tmp/proof-tools/marker"#,
+        )
+        .await?;
+        if code == 0 && stdout == "node-ready" {
+            Vec::new()
+        } else {
+            vec!["sh, node, npm, mkdir and cat must run and preserve stdout".to_owned()]
+        }
+    } else {
+        guest::verify_tools(&sb).await?
+    };
     let _ = timed("stop sandbox", LIFECYCLE_LIMIT, async {
         sb.stop().await.map_err(|e| anyhow!("{e}"))
     })
@@ -762,6 +778,9 @@ fn meta_for(def: &ProofDef, cx: &ProofCx) -> RunMeta {
 /// A report for `def` with its title and image family, and its full inventory unevaluated.
 fn inventory_report(def: &ProofDef, cx: &ProofCx, why: &str) -> ProofReport {
     let mut report = ProofReport::new(def.id, def.title, &meta_for(def, cx));
+    for (name, role) in crate::proofs::declared_paths(def.id) {
+        report.declare_path(name, *role);
+    }
     for e in (def.expected)(&cx.fixtures) {
         report.checks.push(inventory_entry(&e, why));
     }
@@ -1153,6 +1172,25 @@ fn finish_home(home: &Path, removed: Vec<String>, foreign: &[String]) -> Result<
     match kept_home_line(foreign) {
         // Stored secrets (file store) and run files live inside the home.
         None => {
+            #[cfg(target_os = "linux")]
+            if home
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("proof-p0-6-") && name.ends_with("-home"))
+            {
+                let remaining =
+                    crate::proofs::p0_6_orphan_recovery::processes(home).with_context(|| {
+                        format!(
+                            "checking for orphan VM processes before removing {}",
+                            home.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    remaining.is_empty(),
+                    "kept {}: live proof VM processes remain {remaining:?}",
+                    home.display()
+                );
+            }
             std::fs::remove_dir_all(home).with_context(|| format!("removing {}", home.display()))?
         }
         Some(line) => cleaned.kept.push(format!("{}: {line}", home.display())),
@@ -1435,6 +1473,35 @@ mod tests {
         let cleaned = finish_home(&home, Vec::new(), &[]).unwrap();
         assert!(cleaned.is_complete() && !home.exists());
         assert_eq!(cleaned.status(), CleanupStatus::Clean);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_cleanup_keeps_the_home_until_matching_processes_are_gone() {
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        let prefix = format!("proof-p0-6-{:08x}-", std::process::id());
+        let home = root.path().join(format!("{prefix}home"));
+        let journal = home.join("intent.log");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&journal, b"saved evidence").unwrap();
+        std::fs::write(root.path().join("machine"), b"IFS= read -r input\n").unwrap();
+        let mut runtime = Command::new("/bin/sh")
+            .args(["machine", "--name", &format!("{prefix}orphan")])
+            .current_dir(root.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let first = finish_home(&home, Vec::new(), &[]);
+        runtime.kill().unwrap();
+        runtime.wait().unwrap();
+
+        assert!(first.is_err(), "cleanup accepted a home with a live orphan");
+        assert_eq!(std::fs::read(journal).unwrap(), b"saved evidence");
+        assert!(finish_home(&home, Vec::new(), &[]).is_ok());
+        assert!(!home.exists());
     }
 
     #[test]

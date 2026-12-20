@@ -22,8 +22,8 @@ microsandbox runtime it used, the image digest and the commit the binary was bui
 The commit is embedded at build time, so it stays correct when you copy the binary to
 another machine.
 
-Sandboxes are created from an image digest, not a tag. The tag is resolved once at the
-start of the run and the digest it resolved to is what the report names.
+The harness resolves each image tag when preparing the first runnable proof
+in its family. Reports record the digest used for that family.
 
 ## How a verdict is reached
 
@@ -42,7 +42,7 @@ The rule is applied in this order. The first step that matches decides.
    `FallbackVerified`.
 7. Every declared path failed: `Fail`. Otherwise: `Inconclusive`.
 
-From step 2 on, only Required checks are consulted. KnownLimit and Observation checks
+After step 2, only Required checks are consulted. KnownLimit and Observation checks
 appear in the report and do not change the verdict, as long as they are well formed.
 
 A report names a selected path only next to `Pass` or `FallbackVerified`. The verdict and
@@ -54,8 +54,7 @@ one.
 `Inconclusive` means the run did not establish the guarantee and did not refute it. Common
 causes:
 
-- The proof is still a stub and recorded no checks. Nine of the ten proofs are stubs; P0-1
-  is implemented.
+- The host failed preflight, or image preparation failed. Check the report notes.
 - A probe could not be evaluated, for example because a tool was missing in the image or a
   host answered in a way the harness could not classify.
 - A control probe did not connect, so a denial could not be told from an outage.
@@ -67,8 +66,39 @@ nothing went wrong.
 
 ## The results matrix
 
-`msb-proofs report` will combine stored reports into one pass/fail matrix and check that a
-campaign is complete. It is not implemented yet.
+A complete campaign contains eleven approval reports. Use the ten JSON files
+from one Linux `all` invocation and the Apple Silicon P0-10 JSON file. Keep the
+originals. Copy the Mac file to `proofs/out/<linux-run-id>/mac/` on the machine
+where you will assemble the results. The Mac run ID may differ. You can also
+include the supplementary macOS P0-1 JSON from
+`msb-proofs run P0-1 --public-fixtures --supplementary`.
+
+From the repository root, replace the example ID with the eight lowercase
+hexadecimal characters printed by the Linux run.
+
+```bash
+msb-proofs report --run c0ffee00 --fixtures proofs/fixtures.toml
+```
+
+The command reads JSON files in that run directory and one subdirectory
+level below it. Use `--out` to change the parent of the run directory.
+The command **replaces `docs/proofs/RESULTS.md` in the working directory**
+even for incomplete evidence. It leaves the JSON and [decision record](../proofs/DECISIONS.md)
+untouched.
+
+Check **Completeness** for missing or duplicate reports, invalid JSON, fixture
+mismatches, dirty commits, unexpected paths and inventory errors. Approval
+reports from Linux and macOS must share the same full, clean Git commit.
+The macOS report must identify Apple Silicon (`aarch64` or `arm64`).
+Within each OS, reports must agree on run ID, SDK and runtime versions,
+and digest per image family. Supplementary evidence appears separately.
+
+Exit `0` requires a complete campaign and a `Pass` or `FallbackVerified` for
+every mandatory approval entry. P1-7, P1-8 and P2-9 must have reports, but
+their verdicts do not determine this exit code. Review those verdicts and
+the selected fallback paths individually before making deployment decisions.
+Exit `1` means completeness or mandatory verdicts fell short. Exit `2`
+indicates a command error. Generating the matrix never authorizes launches.
 
 ## Related
 

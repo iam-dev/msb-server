@@ -20,8 +20,11 @@ There are ten. Each has an id, a title and an image family it runs in.
 | P1-8 | Interactive terminal with resize | no | alpine |
 | P2-9 | Denied-connection feed | no | alpine |
 
-The design is conditional on the P0 proofs. If P0-1 or P0-3 fails, the shared-server
-gateway is not built without an explicit decision by the project owner.
+All ten run on Linux. P0-10 also runs on Apple Silicon for approval. The
+additional P0-1 run on Apple Silicon is supplementary. A complete campaign
+includes even the nonmandatory Linux reports. The mandatory verdicts
+determine whether the complete matrix meets the P0 requirement. A failure
+of P0-1 or P0-3 requires an explicit owner decision on shared gateway identity.
 
 ## Check
 
@@ -58,9 +61,9 @@ One per proof:
 | Verdict | Meaning |
 |---|---|
 | `Pass` | Every Required check passed, on the primary path if paths are declared |
-| `FallbackVerified` | The primary path did not hold and a fallback path did |
-| `Fail` | A Required check failed, or every declared path failed |
-| `Inconclusive` | The report is incomplete or malformed, or a Required check was skipped. Nothing was proved either way |
+| `FallbackVerified` | A fallback passed while the primary failed or could not be established |
+| `Fail` | A common Required check failed, or every declared path failed |
+| `Inconclusive` | The report is incomplete or malformed, or the evidence leaves the result undecided |
 
 [Reports](reports.md) goes through the rule in order.
 

@@ -10,9 +10,9 @@ the two fixture modes, the fixtures file and the secret receiver.
 | Controlled | `--fixtures <file>` naming hosts you run or control | yes |
 | Public | `--public-fixtures`, which uses `proofs/fixtures.public.toml` | no |
 
-Public mode exists so you can try the harness without setting anything up. Mandatory
-security proofs should not depend on public test services, so a proof that needs
-controlled fixtures is skipped in public mode.
+On Linux, P0-1 through P0-5 and P2-9 require controlled fixtures. P0-6,
+P0-10, P1-7 and P1-8 have no fixture requirement. On Apple Silicon P0-10
+needs no fixtures, and the supplementary P0-1 run accepts either mode.
 
 A public host never receives a secret. The public file has no secret receiver.
 
@@ -30,7 +30,7 @@ cp proofs/fixtures.example.toml proofs/fixtures.toml
 | `provider_sibling_host` | Another host under the same registrable domain as `provider_host` |
 | `provider_suffix` | That domain with a leading dot. Both provider hosts must end with it |
 | `control_host` | A host on a different registrable domain and different IP addresses from `provider_host` |
-| `secret_receiver_url` | Optional. The public HTTPS address of a receiver you run |
+| `secret_receiver_url` | The HTTPS address of a receiver you run. Optional in the file, needed for full P0-5 coverage |
 | `secret_receiver_admin_token_file` | Required with `secret_receiver_url`. See below |
 
 All hosts must be reachable from the proof machine over HTTPS on port 443.
@@ -61,9 +61,11 @@ down` removes it again.
 
 ## The secret receiver
 
-Some proofs check that a secret placed in a sandbox reaches only the destination it was
-bound to. They need a destination that can say whether it received the right value
-without ever showing that value to anyone.
+P0-5 checks substitution at a trusted destination and checks that a
+different host does not receive the value. It starts a local TLS receiver.
+Configure a second receiver under a distinct hostname you control so the
+Required `not-sent-elsewhere` check can run. Use the proof's synthetic
+values and keep request headers out of any proxy logs.
 
 `msb-proofs receiver` is that destination:
 

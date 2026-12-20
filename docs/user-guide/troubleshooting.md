@@ -13,11 +13,20 @@ Common problems with `msb-proofs` and how to fix them.
 | `macOS needs Apple Silicon` | Intel Macs are not supported |
 | `unsupported operating system` | Use Linux, or macOS on Apple Silicon |
 
-## Every proof is `Inconclusive` and the exit code is 3
+## A run exits with code 3
 
-The other nine proofs are still stubs that record no checks, and P0-1 has not yet run live on
-a KVM host with controlled fixtures. Without controlled fixtures a run records P0-1's whole
-inventory as skipped. See the status table in the [README](../../README.md).
+Inspect the notes printed under each `Inconclusive` result. Start with
+`msb-proofs preflight` if all entries were skipped. On Linux, public or
+missing fixtures skip P0-1 through P0-5 and P2-9. Set up [controlled fixtures](fixtures.md)
+and run `msb-proofs all --fixtures proofs/fixtures.toml`. On macOS,
+`--supplementary` selects P0-1. Omit it for P0-10 approval evidence.
+
+## The campaign report exits with code 1
+
+Open the **Completeness** section in `docs/proofs/RESULTS.md`. Use one
+Linux run and add the Apple Silicon P0-10 JSON under its `mac/` directory.
+Keep one approval report per proof and OS. If completeness passes, inspect
+the mandatory verdicts for failures or missing observations. See [Reports](reports.md).
 
 ## P0-1 is `Inconclusive`: `metadata-denied` was skipped
 
@@ -86,9 +95,10 @@ Change the fixture host so that `GET /` returns another status.
 
 ## A probe says the tool is missing
 
-The probes use `nc` and `wget` from BusyBox, which the Alpine image has. The
-`node:24-bookworm-slim` image used by P1-7 does not have them. P1-7 will need its own tool
-set when it is written.
+Alpine probes use BusyBox `nc` and `wget`. P1-7 uses
+`node:24-bookworm-slim` and checks `sh`, `node`, `npm`, `mkdir` and `cat`
+separately. Check the image family and preparation notes before investigating
+a network denial.
 
 ## `cleanup` reports an error
 

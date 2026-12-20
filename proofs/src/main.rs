@@ -6,6 +6,7 @@ mod host_net;
 mod listener;
 mod probe;
 mod proofs;
+mod report;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +55,11 @@ enum Command {
     /// Remove every `proof-*` sandbox under the proof homes.
     Cleanup,
     /// Build the results matrix from stored reports.
-    Report,
+    Report {
+        /// Run id under the report directory. Place Apple Silicon reports in its mac/ directory.
+        #[arg(long)]
+        run: String,
+    },
     /// Run the secret receiver (plain HTTP; put your own TLS in front) with admin endpoints.
     Receiver {
         /// Address to listen on, e.g. 127.0.0.1:8080.
@@ -76,6 +81,32 @@ enum Command {
     /// Run `assert_denied` three ways against one host listener (needs a KVM host).
     #[command(hide = true)]
     ProbeSelftest,
+    #[command(name = "p0-5-worker", hide = true)]
+    P05Worker,
+    #[command(name = "p0-6-child", hide = true)]
+    P06Child {
+        #[arg(long)]
+        home: PathBuf,
+        #[arg(long)]
+        intent: PathBuf,
+        #[arg(long)]
+        mode: proofs::p0_6_orphan_recovery::Mode,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        image: String,
+    },
+    #[command(name = "p0-5-child", hide = true)]
+    P05Child {
+        #[arg(long)]
+        home: PathBuf,
+        #[arg(long)]
+        image: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        allow_host: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -109,6 +140,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::All => run_selected(&cli, None).await,
         Command::Cleanup => cleanup().await,
         Command::Smoke => smoke(&cli.out).await,
+        Command::P06Child {
+            home,
+            intent,
+            mode,
+            name,
+            image,
+        } => proofs::p0_6_orphan_recovery::child(home, intent, *mode, name, image).await,
+        Command::P05Worker => proofs::p0_5_secrets::worker().await,
+        Command::P05Child {
+            home,
+            image,
+            name,
+            allow_host,
+        } => proofs::p0_5_secrets::child(home, image, name, allow_host).await,
         Command::ProbeSelftest => probe::selftest(&cli.out).await,
         Command::Receiver {
             listen,
@@ -122,9 +167,14 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Command::Report => {
-            eprintln!("not implemented");
-            Ok(1)
+        Command::Report { run } => {
+            let default = Path::new("proofs/fixtures.toml");
+            let path = cli
+                .fixtures
+                .as_deref()
+                .or_else(|| (!cli.public_fixtures && default.is_file()).then_some(default));
+            let fixtures = fixtures::load(path, cli.public_fixtures)?;
+            report::run(&cli.out, run, &fixtures)
         }
     }
 }
@@ -516,5 +566,15 @@ mod tests {
             ]
         );
         assert_eq!(proofs::registry().iter().filter(|d| d.mandatory).count(), 7);
+    }
+}
+
+#[cfg(test)]
+mod report_cli_tests {
+    use super::*;
+
+    #[test]
+    fn report_accepts_an_explicit_run_id() {
+        assert!(Cli::try_parse_from(["msb-proofs", "report", "--run", "c0ffee00"]).is_ok());
     }
 }

@@ -1,20 +1,22 @@
 # User guide
 
-How to run `msb-proofs` on a host that can start microVMs, and how to read what it
-reports. You need a Linux machine with `/dev/kvm`, the microsandbox runtime and a Rust
-toolchain. No knowledge of the harness code is needed.
+Start with [Running the control service](server.md) for the dashboard,
+`msbctl`, local and team modes, and backup and restore. The explicit
+`--demo` runtime simulates guest operations without a VM.
 
-## Start here
+## Live proof campaign
 
-1. [Getting started](getting-started.md): check the host, build, run.
-2. [Concepts](concepts.md): proof, check, path, verdict and fixture in plain words.
-3. [Commands](commands.md): every subcommand, flag and exit code.
-4. [Fixtures](fixtures.md): the hosts the proofs talk to.
+The separate `msb-proofs` program checks microsandbox behavior. Follow
+[Getting started](getting-started.md) on Linux/KVM and Apple Silicon, then
+[assemble the reports](reports.md) for review. The [results matrix](../proofs/RESULTS.md)
+and [decision record](../proofs/DECISIONS.md) track live acceptance.
 
 ## All pages
 
 | Page | What it covers |
 |---|---|
+| [Running the control service](server.md) | Dashboard, CLI, configuration and operations |
+| [Control API](../api.md) | HTTP and WebSocket interface shared by both clients |
 | [Getting started](getting-started.md) | Prerequisites, preflight, the first run, cleaning up |
 | [Concepts](concepts.md) | The ten proofs, checks and their kinds, paths, verdicts |
 | [Commands](commands.md) | `preflight`, `run`, `all`, `cleanup`, `report`, `receiver`, `host-net`, global flags, exit codes |

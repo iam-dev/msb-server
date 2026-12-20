@@ -1,9 +1,8 @@
 # Writing a proof
 
-The ten entries in `proofs/src/proofs/mod.rs` are stubs. Tasks 4 to 13 of the
-[milestone 0 plan](../superpowers/plans/2026-12-17-m0-technical-proofs.md) replace them
-one by one. This page describes the shape every proof has. The plan has each proof's
-exact checks.
+All ten proofs in `proofs/src/proofs/mod.rs` have implementations.
+Use the [milestone 0 plan](../superpowers/plans/2026-12-17-m0-technical-proofs.md)
+for the intended checks and the registry for the current run requirements.
 
 ## Before you start
 
@@ -16,13 +15,14 @@ gone. Use `Probe` and `assert_denied`.
 
 1. Create `proofs/src/proofs/<name>.rs` with two functions: `expected`, which returns the
    inventory, and `run`, which returns a `ProofReport`.
-2. In `registry()`, point the proof's `expected` and `run` at them, replacing
-   `no_expected` and `stub!`.
+2. Register the module in `proofs/src/proofs/mod.rs`. In `registry()` supply
+   the ID, title, mandatory flag, image family, run specifications and both
+   function pointers. Register any paths in `declared_paths` as well.
 3. Write the inventory first. One `Expected` per check, with its id, its path and its
    kind.
 4. In `run`, declare every path, then record every check on the inventory.
 5. Add unit tests for any decision logic that does not need a sandbox.
-6. Run the proof on a KVM host and attach the report to the pull request.
+6. Test the registry and campaign reader with `cargo test --locked -p msb-proofs`. Run the proof on each platform in its run specifications and review the resulting JSON.
 
 ## The inventory
 
@@ -42,12 +42,16 @@ supplied. A check that is on the inventory and not recorded makes the verdict
 
 ## Recording checks
 
+This example assumes the probe produced `ok`, `detail` and `dns_result`.
+It records the missing control so this incomplete run cannot pass.
+
 ```rust
 pub async fn run(cx: &ProofCx) -> ProofReport {
     let mut report = ProofReport::new("P0-1", "A sandbox can reach exactly one host port", &cx.meta);
     let mut scope = report.on(None);
-    scope.require("allowed-port", "the sandbox reaches the allowed port", ok, detail);
-    scope.observe("dns-visible", "what the sandbox resolves", detail);
+    scope.require("allowed-port", "the sandbox reaches the allowed port", ok, &detail);
+    scope.skip("other-port-denied", "another host port is denied", "control unavailable");
+    scope.observe("dns-visible", "what the sandbox resolves", dns_result);
     report
 }
 ```
@@ -69,9 +73,9 @@ If the guarantee can hold in more than one way, declare the paths before you rec
 anything on them:
 
 ```rust
-report.declare_path("per-sandbox-port", PathRole::Primary);
-report.declare_path("shared-port-with-token", PathRole::Fallback);
-let mut scope = report.on(Some("per-sandbox-port"));
+report.declare_path("default-level", PathRole::Primary);
+report.declare_path("debug-level", PathRole::Fallback);
+let mut scope = report.on(Some("default-level"));
 ```
 
 The inventory entries for those checks carry the same path name. A check on a path that
@@ -87,9 +91,10 @@ with `probe::sandbox_with` and a policy from `probe::policy_allowing`, or with
 ## Network checks
 
 ```rust
-let target = Probe::host_listener(port, "the gateway port");
-assert_denied(&mut scope, "other-port-denied", "another host port is denied", &subject, &control, &target).await;
-assert_allowed(&mut scope, "allowed-port", "the allowed port is reachable", &subject, &target).await;
+let allowed = Probe::host_listener(port, "the gateway port");
+let other = Probe::host_listener(other_port, "another host port");
+assert_denied(&mut scope, "other-port-denied", "another host port is denied", &subject, &control, &other).await;
+assert_allowed(&mut scope, "allowed-port", "the allowed port is reachable", &subject, &allowed).await;
 ```
 
 `assert_denied` needs a control sandbox whose policy allows the target. It probes the
@@ -101,13 +106,18 @@ Choose the probe kind by what answers at the target:
 |---|---|
 | A harness listener on the host | `Probe::host_listener(port, label)` |
 | A fixture host over HTTPS | `Probe::https(host, label)` |
-| Anything else that sends bytes on connect | `Probe::raw_tcp(host, port, label)` |
+| A non-HTTP target that answers the first payload | `Probe::raw_tcp(host, port, label)` |
+| A TLS listener on 443 with interception disabled | `Probe::tls_tcp(host, label)` |
+| A DNS-over-TCP resolver | `Probe::dns_tcp(host, port, label)` |
 
 ## Things already known to need care
 
-- P1-7 runs in a node image that has no BusyBox `wget` or `nc`. It needs its own tools.
-- The multi-tenant step of P0-4 cannot use `local_ctx`, which insists on single-tenant. It
-  needs its own context constructor.
+- P1-7 uses the Node image preparation check in `host.rs`. Keep BusyBox
+  assumptions in the Alpine checks.
+- P0-4 sets the multi-tenant profile on a sandbox builder for its observation.
+  Keep the proof home's isolation checks in place.
+- P0-1 and P0-3 have no fallback paths. A token alone cannot establish
+  shared-server gateway identity.
 - Fixture hosts must not answer `GET /` with 403.
 
 ## Related

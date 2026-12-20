@@ -1,39 +1,66 @@
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
-
 permissions:
   contents: read
-
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  # No job here starts a microVM. The proofs themselves run by hand on a KVM host:
-  # see docs/developer-guide/testing.md.
-  proofs:
-    name: Proof harness (Rust)
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked
-
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: npm ci && npm test && npm run build
+        working-directory: web
+      - run: |
+          if grep -REn '(^|[^[:alnum:]_])microsandbox::' server/src; then
+            echo "Keep SDK imports in server/runtime"
+            exit 1
+          fi
+      - run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
+      - run: cargo test --locked --workspace
+      - run: MSB_REQUIRE_DASHBOARD=1 cargo build --locked -p msb-server -p msbctl
+      - run: python3 scripts/smoke.py target/debug
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: web
+      - name: Test dashboard in Chromium
+        run: npx playwright test --workers=1 --reporter=list,github
+        working-directory: web
+      - name: Run local developer and admin journeys against the embedded service
+        run: npm run test:journeys -- --reporter=list,github
+        working-directory: web
+      - name: Exercise embedded dashboard and terminal
+        run: node smoke.mjs
+        working-directory: web
   build:
-    name: Release binary
-    needs: [proofs]
-    runs-on: ubuntu-latest
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release --locked -p msb-proofs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: MSB_REQUIRE_DASHBOARD=1 cargo build --release --workspace --locked
+      - run: tar -C target/release -czf "$GITHUB_WORKSPACE/msb.tar.gz" msb-proofs msb-server msbctl
+      - name: Test the packaged binaries outside the checkout
+        run: |
+          package=$(mktemp -d "$RUNNER_TEMP/msb-package.XXXXXX")
+          tar -xzf "$GITHUB_WORKSPACE/msb.tar.gz" -C "$package"
+          cd "$package"
+          ./msb-proofs --help
+          python3 "$GITHUB_WORKSPACE/scripts/smoke.py" "$package"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: msb-proofs-linux-x86_64
-          path: target/release/msb-proofs
+          name: msb-${{ matrix.runner }}
+          path: msb.tar.gz

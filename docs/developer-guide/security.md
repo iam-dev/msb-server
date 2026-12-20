@@ -1,16 +1,27 @@
 # Security
 
-The harness produces the evidence that decides whether msb-server's security design can
-be built. A wrong `Pass` is the worst thing it can do. This page lists the rules that
-prevent one, and the rules that keep a run from harming the host it runs on.
+## Product boundaries
+
+The service authenticates the dashboard and CLI on the same
+[control API](../api.md). Review authorization in the server for every
+resource, file request and terminal upgrade. Treat guest input and provider
+responses as untrusted. Keep the SDK boundary in `server/runtime/`, provider
+keys and secret values out of logs, and local instance credentials separate
+from team credentials.
+
+`--demo` exercises a simulator. It cannot establish real network isolation,
+secret handling or crash recovery. The [campaign matrix](../proofs/RESULTS.md)
+and [decision record](../proofs/DECISIONS.md) track evidence and live
+deployment decisions. Keep unsupported operations gated.
 
 ## Invariants and where they live
 
 | Invariant | Enforced in |
 |---|---|
-| A verdict is `Pass` only when every expected check was recorded and every Required check passed | `harness.rs`, `ProofReport::verdict` |
+| A `Pass` requires the complete inventory, passing common Required checks and a satisfied primary path when paths exist | `harness.rs`, `ProofReport::verdict` |
 | A check on an undeclared path, or a Required check missing from the inventory, makes the verdict `Inconclusive` | `harness.rs`, step 0 of `verdict` |
 | A failed Required check is shown in the report whatever the verdict | `harness.rs`, `failed_required` and `render_markdown` |
+| A complete matrix requires the registered platform reports, consistent metadata, declared paths and expected checks | `report.rs`, `completeness` |
 | A probe is "connected" only on bytes from the real peer | `guest.rs`, `classify_probe` |
 | A probe is "not connected" only on positive evidence. Anything ambiguous is "could not evaluate" | `guest.rs`, `classify_probe` |
 | A subject that connected is a `Fail`, whatever the control probes did | `probe.rs`, `decide_denied` |
