@@ -1,0 +1,537 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    backup::{Backup, StepResult},
+    params,
+};
+
+use crate::{
+    Mode, Principal,
+    audit::{self, AuditEvent},
+    now, password, uuid,
+};
+
+const AUTH_MIGRATION: &str = include_str!("../migrations/auth-001.sql");
+pub const DATABASE_NAME: &str = "control.sqlite3";
+const FALLBACK_PREFIX: &str = "audit-fallback";
+
+#[derive(Clone)]
+pub struct Store(Arc<Inner>);
+
+struct Inner {
+    connection: Mutex<Connection>,
+    path: PathBuf,
+    fallback: PathBuf,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>, mode: Mode) -> Result<Self> {
+        let path = path.as_ref();
+        create_data_dir(parent_dir(path))?;
+        secure_open(path)?;
+        let mut connection =
+            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        configure(&connection)?;
+        migrate(&mut connection, mode)?;
+        let _: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        let fallback = path.with_extension(FALLBACK_PREFIX);
+        create_data_dir(&fallback)?;
+        Ok(Self(Arc::new(Inner {
+            connection: Mutex::new(connection),
+            path: path.into(),
+            fallback,
+        })))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    pub fn read<T, E>(&self, read: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        let connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        read(&connection)
+    }
+
+    pub fn write<T, E>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        let mut connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = write(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn instance_id(&self) -> rusqlite::Result<String> {
+        self.read(|db| {
+            db.query_row("SELECT id FROM instance WHERE singleton = 1", [], |row| {
+                row.get(0)
+            })
+        })
+    }
+
+    pub fn generation(&self) -> rusqlite::Result<i64> {
+        self.read(generation)
+    }
+
+    pub fn needs_restore_reconciliation(&self) -> rusqlite::Result<bool> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT restore_pending FROM instance WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    pub fn finish_restore_reconciliation(&self) -> rusqlite::Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE instance SET restore_pending = 0 WHERE singleton = 1",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn lookup_principal(&self, user_id: &str) -> rusqlite::Result<Option<Principal>> {
+        self.read(|db| lookup_principal(db, user_id))
+    }
+
+    pub fn init_admin(&self, username: &str, input: &str, reset: bool) -> Result<()> {
+        password::validate_username(username).map_err(anyhow::Error::msg)?;
+        password::validate_password(input).map_err(anyhow::Error::msg)?;
+        let password_hash = password::hash(input)?;
+        self.write(|tx| {
+            let mode: String =
+                tx.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
+                    row.get(0)
+                })?;
+            ensure!(
+                mode == Mode::Server.as_str(),
+                "admin accounts are only available in server mode"
+            );
+            let user_id = if reset {
+                let user_id = tx
+                    .query_row(
+                        "SELECT id FROM users WHERE username = ?1 AND admin = 1",
+                        [username],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .context("no administrator with that username")?;
+                tx.execute(
+                    "UPDATE users SET password_hash = ?1, active = 1 WHERE id = ?2",
+                    params![password_hash, user_id],
+                )?;
+                revoke_account_credentials(tx, &user_id)?;
+                user_id
+            } else {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE admin = 1)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    !exists,
+                    "an administrator already exists; use --reset to recover its login"
+                );
+                let user_id = uuid();
+                tx.execute(
+                    "INSERT INTO users (id,username,password_hash,admin,active,created_at)
+                    VALUES (?1,?2,?3,1,1,?4)",
+                    params![user_id, username, password_hash, now()],
+                )?;
+                user_id
+            };
+            let action = if reset {
+                "admin.reset"
+            } else {
+                "admin.initialize"
+            };
+            audit::record(
+                tx,
+                &AuditEvent::new("host", action, &user_id, "allow", "host_admin_command"),
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn audit(&self, event: &AuditEvent) -> rusqlite::Result<()> {
+        self.write(|tx| audit::record(tx, event))
+    }
+
+    pub fn audit_events(&self) -> rusqlite::Result<Vec<AuditEvent>> {
+        self.read(|db| {
+            let mut query = db.prepare(
+                "SELECT event_id,time,actor,action,target,outcome,reason,versions
+                FROM audit_events ORDER BY time DESC, sequence DESC LIMIT 1000",
+            )?;
+            query.query_map([], AuditEvent::from_row)?.collect()
+        })
+    }
+
+    /// Use after a safety action has succeeded. Audit failures never undo that action.
+    pub fn audit_safety(&self, event: &AuditEvent) {
+        if self.audit(event).is_ok() {
+            return;
+        }
+        if let Err(error) = self.spool_event(event) {
+            tracing::error!(audit_id = event.id, %error, "unable to persist safety event to fallback log");
+            match serde_json::to_string(event) {
+                Ok(event) => eprintln!("safety audit event: {event}"),
+                Err(error) => tracing::error!(%error, "unable to encode safety audit event"),
+            }
+        }
+    }
+
+    fn spool_event(&self, event: &AuditEvent) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.0.fallback)?;
+        serde_json::to_writer(&mut file, event)?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        let path = self.0.fallback.join(format!("{}.json", event.id));
+        match file.persist_noclobber(path) {
+            Ok(_) => sync_dir(&self.0.fallback)?,
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    pub fn retry_fallback(&self) -> Result<usize> {
+        let mut count = 0;
+        for entry in fs::read_dir(&self.0.fallback)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let event: AuditEvent = serde_json::from_reader(file)?;
+            self.audit(&event)?;
+            match fs::remove_file(path) {
+                Ok(()) => count += 1,
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn prune_audit(&self, general_days: u32, gateway_days: u32) -> rusqlite::Result<()> {
+        let now = now();
+        let general_before = now - i64::from(general_days) * 86_400;
+        let gateway_before = now - i64::from(gateway_days) * 86_400;
+        self.write(|tx| {
+            tx.execute("DELETE FROM audit_events WHERE
+                (action = 'gateway.call' AND time < ?1) OR (action <> 'gateway.call' AND time < ?2)", params![gateway_before,general_before])?;
+            Ok(())
+        })
+    }
+
+    pub fn backup(&self, destination: impl AsRef<Path>) -> Result<()> {
+        backup(self.path(), destination)
+    }
+
+    pub fn restore(path: impl AsRef<Path>, snapshot: impl AsRef<Path>, mode: Mode) -> Result<()> {
+        let path = path.as_ref();
+        let snapshot = snapshot.as_ref();
+        let _lease = InstanceLease::acquire(path)?;
+        let _admin_lease = InstanceLease::acquire_admin(path)?;
+        ensure!(
+            path.canonicalize().ok().as_ref() != Some(&snapshot.canonicalize()?),
+            "restore source must be a separate backup file"
+        );
+        let source = readonly(snapshot)?;
+        let staging = tempfile::NamedTempFile::new_in(parent_dir(path))?;
+        let mut prepared = Connection::open(staging.path())?;
+        configure(&prepared)?;
+        copy_database(&source, &mut prepared)?;
+        let integrity: String = prepared.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        ensure!(
+            integrity == "ok",
+            "backup did not pass SQLite's consistency check"
+        );
+        let snapshot_mode: String =
+            prepared.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
+                row.get(0)
+            })?;
+        ensure!(
+            snapshot_mode == mode.as_str(),
+            "backup belongs to {snapshot_mode} mode"
+        );
+        migrate(&mut prepared, mode)?;
+        let mut destination = if path.exists() {
+            let original = readonly(path)?;
+            let original_mode: String =
+                original.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
+                    row.get(0)
+                })?;
+            ensure!(
+                original_mode == mode.as_str(),
+                "destination belongs to {original_mode} mode"
+            );
+            let previous_generation = generation(&original)?;
+            update_restored(&mut prepared, previous_generation)?;
+            Connection::open(path)?
+        } else {
+            update_restored(&mut prepared, 0)?;
+            secure_open(path)?;
+            Connection::open(path)?
+        };
+        configure(&destination)?;
+        copy_database(&prepared, &mut destination)?;
+        Ok(())
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn update_restored(db: &mut Connection, minimum: i64) -> Result<()> {
+    let next = generation(db)?
+        .max(minimum)
+        .checked_add(1)
+        .context("credential generation exhausted")?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE instance SET credential_generation = ?1, restore_pending = 1 WHERE singleton = 1",
+        [next],
+    )?;
+    tx.execute("DELETE FROM sessions", [])?;
+    tx.execute("DELETE FROM api_tokens", [])?;
+    audit::record(
+        &tx,
+        &AuditEvent::new(
+            "host",
+            "store.restore",
+            "database",
+            "allow",
+            "credentials_invalidated",
+        ),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn backup(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+    let source = readonly(source.as_ref())?;
+    let destination = destination.as_ref();
+    let staging = tempfile::NamedTempFile::new_in(parent_dir(destination))?;
+    {
+        let mut prepared = Connection::open(staging.path())?;
+        copy_database(&source, &mut prepared)?;
+        let _: String = prepared.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+    }
+    staging.as_file().sync_all()?;
+    staging
+        .persist_noclobber(destination)
+        .with_context(|| format!("creating backup {}", destination.display()))?;
+    sync_dir(parent_dir(destination))?;
+    Ok(())
+}
+
+pub fn generation(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row(
+        "SELECT credential_generation FROM instance WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub fn lookup_principal(db: &Connection, user_id: &str) -> rusqlite::Result<Option<Principal>> {
+    let Some((username, admin)) = db
+        .query_row(
+            "SELECT username, admin FROM users WHERE id = ?1 AND active = 1",
+            [user_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut statement =
+        db.prepare("SELECT group_id FROM group_members WHERE user_id = ?1 ORDER BY group_id")?;
+    let groups = statement
+        .query_map([user_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(Principal {
+        id: user_id.to_owned(),
+        username,
+        admin,
+        groups,
+    }))
+}
+
+pub(crate) fn revoke_account_credentials(
+    tx: &Transaction<'_>,
+    user_id: &str,
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])?;
+    tx.execute(
+        "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now(), user_id],
+    )?;
+    Ok(())
+}
+
+fn migrate(db: &mut Connection, mode: Mode) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+        component TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        PRIMARY KEY (component, version)
+    ) STRICT;",
+    )?;
+    let version: Option<i64> = tx.query_row(
+        "SELECT max(version) FROM schema_migrations WHERE component = 'auth'",
+        [],
+        |row| row.get(0),
+    )?;
+    match version {
+        None => {
+            tx.execute_batch(AUTH_MIGRATION)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (component,version) VALUES ('auth',1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO instance (singleton,id,mode,credential_generation) VALUES (1,?1,?2,1)",
+                params![uuid(), mode.as_str()],
+            )?;
+            if mode == Mode::Local {
+                tx.execute("INSERT INTO users (id,username,admin,active,created_at) VALUES ('local','local',1,1,?1)", [now()])?;
+            }
+        }
+        Some(1) => (),
+        Some(version) => {
+            bail!("database auth schema version {version} is newer than this server supports")
+        }
+    }
+    let actual_mode: String =
+        tx.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
+            row.get(0)
+        })?;
+    ensure!(
+        actual_mode == mode.as_str(),
+        "database belongs to {actual_mode} mode; choose a different data directory"
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+fn configure(connection: &Connection) -> rusqlite::Result<()> {
+    connection.busy_timeout(Duration::from_secs(3))?;
+    connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
+}
+
+fn readonly(path: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening {}", path.display()))?;
+    configure(&connection)?;
+    Ok(connection)
+}
+
+fn copy_database(source: &Connection, destination: &mut Connection) -> Result<()> {
+    let backup = Backup::new(source, destination)?;
+    let started = std::time::Instant::now();
+    loop {
+        match backup.step(128)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => (),
+            StepResult::Busy | StepResult::Locked => std::thread::sleep(Duration::from_millis(25)),
+            _ => bail!("unexpected SQLite backup state"),
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(30),
+            "database copy did not finish in 30 seconds"
+        );
+    }
+}
+
+pub struct InstanceLease {
+    _file: File,
+}
+
+impl InstanceLease {
+    pub fn acquire(path: impl AsRef<Path>) -> Result<Self> {
+        Self::acquire_at(path.as_ref(), "lock")
+    }
+
+    pub fn acquire_admin(path: impl AsRef<Path>) -> Result<Self> {
+        Self::acquire_at(path.as_ref(), "admin.lock")
+    }
+
+    fn acquire_at(path: &Path, extension: &str) -> Result<Self> {
+        create_data_dir(parent_dir(path))?;
+        let lease = secure_open(&path.with_extension(extension))?;
+        lease
+            .try_lock()
+            .with_context(|| format!("database {} is in use", path.display()))?;
+        Ok(Self { _file: lease })
+    }
+}
+
+pub fn create_data_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn secure_open(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
