@@ -2,6 +2,8 @@
 
 The workspace tests, dashboard checks and demo smoke tests run without
 microVMs. Live SDK contracts and the proof campaign require separate runs.
+Use the [live acceptance guide](live-acceptance.md) to collect the real SDK,
+30-minute terminal and campaign evidence on eligible hosts.
 
 ## Commands
 
