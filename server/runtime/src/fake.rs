@@ -55,6 +55,7 @@ pub struct FakeRuntime {
     stop_pause: PausePoint,
     list_images_pause: PausePoint,
     pull_image_pause: PausePoint,
+    prune_images_pause: PausePoint,
 }
 
 struct Pause {
@@ -119,6 +120,11 @@ impl FakeRuntime {
     /// Pause the next image pull before it changes the catalog.
     pub async fn pause_next_pull_image(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.pull_image_pause.arm().await
+    }
+
+    /// Pause the next image prune before it changes the catalog.
+    pub async fn pause_next_prune_images(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.prune_images_pause.arm().await
     }
 
     /// Return the supplied error from the next image pull without changing the catalog.
@@ -372,6 +378,7 @@ impl Runtime for FakeRuntime {
     }
 
     async fn prune_images(&self, keep: &[String]) -> Result<Vec<String>> {
+        self.prune_images_pause.wait().await;
         let mut state = self.state.lock().await;
         let keep = keep
             .iter()

@@ -408,6 +408,11 @@ async fn change_image<T>(
     result
 }
 
+fn image_metadata(c: &C, credential: &Credential, metadata: impl serde::Serialize) -> Reply {
+    c.app.store.read(|db| admin(&recheck(c, db, credential)?))?;
+    Ok(Json(json!(metadata)))
+}
+
 pub(super) async fn pull(
     Extension(c): Extension<C>,
     Extension(credential): Extension<Credential>,
@@ -419,10 +424,7 @@ pub(super) async fn pull(
     ready(&c)?;
     image_reference_key(&q.reference).map_err(|_| Fault::bad(INVALID_IMAGE_REFERENCE))?;
     let image = change_image(&c, &credential, "image.pull", c.rt.pull_image(&q.reference)).await?;
-    c.app
-        .store
-        .read(|db| admin(&recheck(&c, db, &credential)?))?;
-    Ok(Json(json!(image)))
+    image_metadata(&c, &credential, image)
 }
 pub(super) async fn remove_image(
     Extension(c): Extension<C>,
@@ -495,5 +497,5 @@ pub(super) async fn prune(
     );
     let keep: Vec<_> = references.into_iter().collect();
     let removed = change_image(&c, &credential, "image.prune", c.rt.prune_images(&keep)).await?;
-    Ok(Json(json!(removed)))
+    image_metadata(&c, &credential, removed)
 }

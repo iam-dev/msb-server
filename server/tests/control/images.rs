@@ -212,6 +212,51 @@ async fn image_pull_audits_the_result_and_withholds_metadata_after_logout() {
 }
 
 #[tokio::test]
+async fn image_prune_audits_the_result_and_withholds_removed_references_after_logout() {
+    use msb_runtime::Runtime;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state = AppState::open(tmp.path().join("db"), Mode::Server, "localhost".into()).unwrap();
+    state
+        .store
+        .init_admin("admin", "a sufficiently long password", false)
+        .unwrap();
+    let runtime = Arc::new(FakeRuntime::default());
+    runtime.pull_image(REFERENCE).await.unwrap();
+    let routes = control::routes(state.clone(), runtime.clone(), true, false, None)
+        .await
+        .unwrap();
+    let router = app(state.clone(), routes);
+    let admin = login(&router, "admin").await;
+
+    let (entered, resume) = runtime.pause_next_prune_images().await;
+    let prune = send(&router, "POST", "/images/prune", Value::Null, Some(&admin));
+    let revoke = async {
+        entered.await.unwrap();
+        let pending = image_events(&state, "image.prune");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["outcome"], "started");
+        assert_eq!(runtime.list_images().await.unwrap()[0].reference, REFERENCE);
+        let logout = send(&router, "POST", "/logout", Value::Null, Some(&admin)).await;
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+        resume.send(()).unwrap();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(prune, revoke)
+    })
+    .await
+    .expect("image prune and logout did not complete");
+    assert!(runtime.list_images().await.unwrap().is_empty());
+    assert_image_operation(&image_events(&state, "image.prune"), "success");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"error":"access denied"})
+    );
+}
+
+#[tokio::test]
 async fn image_pull_reports_runtime_configuration_errors_safely() {
     use msb_runtime::RuntimeError;
 
