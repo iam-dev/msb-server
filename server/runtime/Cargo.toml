@@ -1,0 +1,25 @@
+[package]
+name = "msb-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["sdk"]
+sdk = ["dep:microsandbox", "dep:microsandbox-image"]
+
+[dependencies]
+async-stream = "0.3"
+async-trait = "0.1"
+futures-core = "0.3"
+futures-util = "0.3"
+microsandbox = { version = "=0.8.5", optional = true }
+microsandbox-image = { version = "=0.8.5", optional = true }
+oci-spec = { version = "0.10", default-features = false, features = ["distribution"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
