@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
 import { Database, Download, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import type { Image, Template } from '@/lib/api'
+import type { Image } from '@/lib/api'
 import { useDashboard, useResource } from '@/lib/dashboard'
 import { bytes } from '@/lib/utils'
 import { DataTable } from '@/components/data-table'
@@ -15,7 +15,6 @@ export function Images() {
   const { api, user } = useDashboard()
   const cache = useQueryClient()
   const list = useResource<Image[]>('/images', { interval: 15000 })
-  const templates = useResource<Template[]>('/templates', { enabled: user.admin })
   const [dialog, setDialog] = useState<{ type: 'pull' | 'prune' | 'remove'; image?: string } | null>(null)
   const mutation = useMutation({
     mutationFn: (reference?: string) => {
@@ -38,13 +37,11 @@ export function Images() {
   if (user.admin) columns.push({
     id: 'used', header: 'Used by', cell: ({ row }) => {
       const current = row.original
-      const matches = (templates.data ?? []).filter((template) =>
-        template.image === current.reference || Boolean(current.digest && template.image.endsWith('@' + current.digest)),
-      )
+      const templates = current.templates ?? []
       return <div className="image-references">
         {current.sandboxes?.length > 0 && <span>Sandboxes: {current.sandboxes.join(', ')}</span>}
-        {matches.length > 0 && <span>Templates: {matches.map((template) => template.name).join(', ')}</span>}
-        {!current.sandboxes?.length && !matches.length && '—'}
+        {templates.length > 0 && <span>Templates: {templates.join(', ')}</span>}
+        {!current.sandboxes?.length && !templates.length && '—'}
       </div>
     },
   }, {

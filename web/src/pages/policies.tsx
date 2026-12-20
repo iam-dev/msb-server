@@ -1,8 +1,9 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { GitCompareArrows, History, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
+import { GitCompareArrows, History, Pencil, Plus, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { identifier, type Policy, type PolicyDraft } from '@/lib/api'
-import { useDashboard, useResource } from '@/lib/dashboard'
+import { identifier, type Overview, type Policy, type PolicyDraft } from '@/lib/api'
+import { sandboxAvailability, useDashboard, useResource } from '@/lib/dashboard'
+import { restartOutdatedPath, useSandboxBatch } from '@/components/sandbox-batch'
 import { DataTable } from '@/components/data-table'
 import { PolicyEditor } from '@/components/policy-editor'
 import { Button } from '@/components/ui/button'
@@ -15,7 +16,11 @@ function draft({ name, rules, default: action }: PolicyDraft): PolicyDraft {
 }
 
 export function Policies() {
-  const { api } = useDashboard()
+  const { api, mode, user } = useDashboard()
+  const overview = useResource<Overview>('/overview', { enabled: user.admin, interval: 8000 })
+  const { inventoryReady, demo } = sandboxAvailability(mode, overview.error ? undefined : overview.data)
+  const canRestart = user.admin && inventoryReady && demo
+  const restart = useSandboxBatch('restart', canRestart)
   const cache = useQueryClient()
   const query = useResource<Policy[]>('/policies', { interval: 15000 })
   const [dialog, setDialog] = useState<{ type: 'edit' | 'history' | 'delete'; policy?: Policy } | null>(null)
@@ -34,6 +39,7 @@ export function Policies() {
   return <div className="page-stack">
     <PageHeading title="Policies" description="Manage ordered egress rules and compare immutable policy versions."
       actions={<Button onClick={() => open('edit')}><Plus size={16} /> New policy</Button>} />
+    {restart.feedback}
     <Panel title="Network policies" icon={<ShieldCheck size={17} />}>
       <ErrorMessage error={query.error} retry={() => void query.refetch()} />
       {query.isPending ? <Loading /> : query.data?.length ?
@@ -43,6 +49,10 @@ export function Policies() {
           { accessorKey: 'default', header: 'Default action', cell: ({ row }) => <Badge tone={row.original.default === 'deny' ? 'green' : 'amber'}>{row.original.default}</Badge> },
           { id: 'rules', header: 'Rules', cell: ({ row }) => row.original.rules.length },
           { id: 'actions', header: 'Actions', cell: ({ row }) => <div className="actions row-actions">
+            {canRestart && <Button variant="secondary" size="sm" disabled={restart.pending}
+              onClick={() => restart.ask(restartOutdatedPath({ kind: 'policies', id: row.original.id }),
+                'Restart running out-of-date sandboxes associated with ' + row.original.name + '? Their active sessions will be interrupted.')}
+            ><RotateCcw size={15} />{restart.label}</Button>}
             <Button size="sm" variant="secondary" onClick={() => open('history', row.original)}><History size={15} /> History</Button>
             <Button size="icon" variant="ghost" aria-label={'Edit ' + row.original.name} onClick={() => open('edit', row.original)}><Pencil size={15} /></Button>
             <Button size="icon" variant="ghost" aria-label={'Delete ' + row.original.name} onClick={() => open('delete', row.original)}><Trash2 size={15} /></Button>

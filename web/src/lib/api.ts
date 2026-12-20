@@ -49,7 +49,7 @@ export type Sandbox = {
   id: string; name: string; owner: string; username: string; state: SandboxState
   template: string; template_id: string; image: string; model?: string | null
   policy_version?: number; cpu?: number | null; memory_mb?: number | null; outdated: boolean
-  external: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
+  external: boolean; quarantined?: boolean; confirmed_stopped?: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
   provider_block_count?: number
   last_admin_access?: { by: string; time: string | number; action: string }
   [key: string]: unknown
@@ -63,6 +63,7 @@ export type FileEntry = { name: string; size: number; directory: boolean }
 export type Image = {
   reference: string; digest: string; size: number; architecture: string
   sandboxes: string[]
+  templates?: string[]
 }
 export type Gateway = {
   healthy: boolean
@@ -73,7 +74,11 @@ export type Gateway = {
 }
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, message: string) {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly batch?: { completed: string[]; affected: string[] },
+  ) {
     super(message)
     this.name = 'ApiError'
   }
@@ -116,7 +121,10 @@ export class Api {
     if (!result.ok) {
       if (result.status === 401 && !unauthenticated.has(path)) this.sessionExpired?.()
       const reason = await result.json().catch(() => undefined)
-      throw new ApiError(result.status, reason?.error ?? (result.statusText || 'Request failed'))
+      const batch = Array.isArray(reason?.completed) && Array.isArray(reason?.affected)
+        ? { completed: reason.completed, affected: reason.affected }
+        : undefined
+      throw new ApiError(result.status, reason?.error ?? (result.statusText || 'Request failed'), batch)
     }
     if (response === 'text') return await result.text() as T
     if (response === 'blob') return await result.blob() as T

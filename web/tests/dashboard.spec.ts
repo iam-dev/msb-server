@@ -50,7 +50,7 @@ async function isolateApi(context: BrowserContext, role = alice, mode: 'local' |
       case '/images':
         return json([{
           reference: 'registry.example/dev:1', digest: 'sha256:0123', architecture: 'amd64', size: 1024,
-          sandboxes: ['my-workspace', 'another-users-private-sandbox'],
+          sandboxes: ['my-workspace', 'another-users-private-sandbox'], templates: ['private-template-association'],
         }])
       case '/gateway': return json({ healthy: true, requests: 12, errors: 0, sessions: [] })
       case '/settings': return json({ max_cpu: 12, max_memory_mb: 8192, max_sandboxes: 10, max_per_user: 4 })
@@ -83,6 +83,7 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
   await page.getByRole('link', { name: 'Images', exact: true }).click()
   await expect(page.getByText('registry.example/dev:1')).toBeVisible()
   await expect(page.getByText('another-users-private-sandbox')).toHaveCount(0)
+  await expect(page.getByText('private-template-association')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Pull image' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Sandboxes', exact: true }).click()
   await page.getByRole('link', { name: 'my-workspace' }).click()
@@ -146,4 +147,142 @@ test('each dashboard page passes an accessibility scan', async ({ context, page 
     const results = await new AxeBuilder({ page }).analyze()
     expect(results.violations, name).toEqual([])
   }
+})
+
+test('administrators confirm account stops and resource-scoped restarts', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  const requests: string[] = []
+  let savedTemplate: Record<string, unknown> | undefined
+  const resources = {
+    '/policies': [{ id: 'policy-one', name: 'Isolated egress', version: 2, default: 'deny', rules: [] }],
+    '/templates': [{ id: 'template-one', name: 'Workspace definition', version: 2, image: 'registry.example/dev:1', cpu: 2, memory_mb: 1024 }],
+    '/secrets': [{ id: 'secret-one', name: 'Registry access', version: 2, env: 'REGISTRY_TOKEN', hosts: ['registry.example'] }],
+    '/providers': [{ id: 'provider-one', name: 'Provider A', version: 2, url: 'https://provider.example/v1', enabled: true }],
+  }
+  await context.route('**/api/v1/**', async (route) => {
+    const request = route.request()
+    const { pathname, search } = new URL(request.url())
+    const endpoint = pathname.replace('/api/v1', '')
+    if (request.method() === 'POST' && (endpoint.endsWith('/stop-sandboxes') || endpoint === '/sandboxes/restart-outdated')) {
+      expect(request.headers()['x-csrf-token']).toBe('session-local-to-origin')
+      requests.push(endpoint + search)
+      return route.fulfill({ json: ['workspace'] })
+    }
+    if (endpoint === '/users') return route.fulfill({ json: [alice] })
+    if (endpoint === '/templates' && request.method() === 'POST') {
+      savedTemplate = request.postDataJSON()
+      return route.fulfill({ json: { ...savedTemplate, id: 'template-two', version: 1 } })
+    }
+    if (endpoint === '/images') return route.fulfill({ json: [{
+      reference: 'registry.example/dev:1', digest: 'sha256:0123', architecture: 'amd64', size: 1024,
+      sandboxes: ['my-workspace'], templates: ['Pinned development template'],
+    }] })
+    if (endpoint in resources) return route.fulfill({ json: resources[endpoint as keyof typeof resources] })
+    return route.fallback()
+  })
+
+  await page.goto('/users')
+  const stop = page.getByRole('row', { name: /alice/ }).getByRole('button', { name: 'Stop all sandboxes' })
+  await stop.click()
+  await expect(page.getByRole('dialog')).toContainText('alice')
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+  expect(requests).toEqual([])
+  await stop.click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Stop all sandboxes' }).click()
+  await expect(page.getByRole('status')).toContainText('Stopped 1 sandbox.')
+
+  for (const [section, name] of [
+    ['Policies', 'Isolated egress'], ['Templates', 'Workspace definition'],
+    ['Secrets', 'Registry access'], ['Gateway', 'Provider A'],
+  ]) {
+    await page.getByRole('link', { name: section, exact: true }).click()
+    await page.getByRole('row', { name: new RegExp(name) }).getByRole('button', { name: 'Restart out-of-date' }).click()
+    await expect(page.getByRole('dialog')).toContainText(name)
+    await page.getByRole('dialog').getByRole('button', { name: 'Restart out-of-date' }).click()
+    await expect(page.getByRole('status')).toContainText('Restarted 1 sandbox.')
+  }
+  expect(requests).toEqual([
+    '/users/alice/stop-sandboxes',
+    '/sandboxes/restart-outdated?kind=policies&id=policy-one',
+    '/sandboxes/restart-outdated?kind=templates&id=template-one',
+    '/sandboxes/restart-outdated?kind=secrets&id=secret-one',
+    '/sandboxes/restart-outdated?kind=providers&id=provider-one',
+  ])
+  await page.getByRole('link', { name: 'Images', exact: true }).click()
+  await expect(page.getByRole('cell', { name: /Pinned development template/ })).toBeVisible()
+
+  await page.getByRole('link', { name: 'Templates', exact: true }).click()
+  await page.getByRole('button', { name: 'Add template', exact: true }).click()
+  const form = page.getByRole('dialog', { name: 'Add template' })
+  await form.getByLabel('Name', { exact: true }).fill('Browser template')
+  await form.getByLabel('Image reference').fill('registry.example/dev:1')
+  await form.getByLabel('Network policy').selectOption('policy-one')
+  await expect(form.getByLabel('CPU cores')).toHaveAttribute('max', '255')
+  await form.getByRole('button', { name: 'Save changes' }).click()
+  await expect(form).toHaveCount(0)
+  expect(savedTemplate).toMatchObject({ name: 'Browser template', cpu: 2 })
+  expect(savedTemplate).not.toHaveProperty('idle_seconds')
+  expect(savedTemplate).not.toHaveProperty('lifetime_seconds')
+  await page.getByRole('link', { name: 'Models', exact: true }).click()
+  await page.getByRole('button', { name: 'Add model', exact: true }).first().click()
+  await expect(page.getByRole('dialog')).toContainText('In demo mode, probing is manual.')
+})
+
+test('dashboard gates live restarts and unconfirmed quarantine deletion', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let confirmed = false
+  await context.route('**/api/v1/**', async (route) => {
+    const { pathname } = new URL(route.request().url())
+    if (pathname === '/api/v1/overview') return route.fulfill({ json: { ...overview, runtime: 'microsandbox' } })
+    if (pathname === '/api/v1/sandboxes/workspace') return route.fulfill({ json: {
+      ...ownSandbox, state: 'quarantined', quarantined: true, confirmed_stopped: confirmed,
+    } })
+    if (pathname === '/api/v1/sandboxes/managed') return route.fulfill({ json: {
+      ...ownSandbox, id: 'managed', name: 'existing-managed-sandbox',
+    } })
+    if (pathname === '/api/v1/policies') return route.fulfill({ json: [{ id: 'policy', name: 'Live policy', version: 1, default: 'deny', rules: [] }] })
+    return route.fallback()
+  })
+  await page.goto('/sandboxes/managed')
+  await expect(page.getByRole('heading', { name: 'existing-managed-sandbox' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Start sandbox' })).toHaveCount(0)
+  await page.goto('/sandboxes/workspace')
+  await expect(page.getByRole('heading', { name: 'my-workspace' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Delete sandbox' })).toHaveCount(0)
+  confirmed = true
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Delete sandbox' })).toBeVisible()
+
+  await page.getByRole('link', { name: 'Policies' }).click()
+  await expect(page.getByText('Live policy', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Restart out-of-date' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Models', exact: true }).click()
+  await page.getByRole('button', { name: 'Add model', exact: true }).first().click()
+  await expect(page.getByRole('dialog')).toContainText('sample requests that may incur charges')
+})
+
+test('a partial restart reports the failure and refreshes changed sandboxes', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let attempted = false
+  await context.route('**/api/v1/**', async (route) => {
+    const { pathname } = new URL(route.request().url())
+    if (pathname === '/api/v1/sandboxes') return route.fulfill({ json: [{
+      ...ownSandbox, state: attempted ? 'stopped' : 'running', outdated: !attempted,
+    }] })
+    if (pathname === '/api/v1/sandboxes/restart-outdated') {
+      attempted = true
+      return route.fulfill({ status: 503, json: {
+        error: 'Some sandboxes could not restart', completed: ['other-id'], affected: ['workspace'],
+      } })
+    }
+    return route.fallback()
+  })
+  await page.goto('/sandboxes')
+  await page.getByRole('button', { name: 'Restart out-of-date' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Restart out-of-date' })
+  await dialog.getByRole('button', { name: 'Restart out-of-date' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText('Some sandboxes could not restart')
+  await expect(dialog).toContainText('Completed 1. Failed to complete 1.')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.getByRole('row', { name: /my-workspace stopped/ })).toBeVisible()
 })

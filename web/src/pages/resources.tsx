@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
 import { Activity, FlaskConical, KeyRound, Radio, ShieldOff } from 'lucide-react'
 import { useState } from 'react'
-import { type Gateway as GatewayData, type Group, type Model, type Policy, type Provider, type Secret, type Template, type User, identifier } from '@/lib/api'
+import { type Gateway as GatewayData, type Group, type Model, type Overview, type Policy, type Provider, type Secret, type Template, type User, identifier } from '@/lib/api'
 import { granted, Link, useDashboard, useResource } from '@/lib/dashboard'
 import { memory, number } from '@/lib/utils'
 import { DataTable } from '@/components/data-table'
@@ -37,7 +37,7 @@ export function Templates() {
   const fields: FormField[] = [
     name,
     { key: 'image', label: 'Image reference', required: true, wide: true, hint: 'Managed servers require a SHA-256 digest.' },
-    { key: 'cpu', label: 'CPU cores', kind: 'number', min: 1, max: 256, default: 2, required: true },
+    { key: 'cpu', label: 'CPU cores', kind: 'number', min: 1, max: 255, default: 2, required: true },
     { key: 'memory_mb', label: 'Memory (MB)', kind: 'number', min: 64, max: 1048576, default: 2048, required: true },
     { key: 'disk_mb', label: 'Disk (MB)', kind: 'number', min: 1, default: 4096 },
     { key: 'policy_id', label: 'Network policy', kind: 'select', required: true, options: options(policies.data) },
@@ -54,7 +54,7 @@ export function Templates() {
     <PageHeading title="Templates" description="Set the image, resource limits, and access rules for future sandbox launches." />
     {!policies.isPending && !policies.error && !policies.data?.length &&
       <div className="callout inline-callout">Create a network policy before adding your first template.<Link href="/policies" className="text-link">Go to policies</Link></div>}
-    <ResourceManager<Template> endpoint="/templates" title="Template library" single="template" fields={() => fields}
+    <ResourceManager<Template> endpoint="/templates" restartKind="templates" title="Template library" single="template" fields={() => fields}
       columns={[
         { accessorKey: 'name', header: 'Template', cell: ({ row }) => <span className="actions"><strong>{row.original.name}</strong>{row.original.allow_broad_internet && <Badge tone="amber">Broad internet</Badge>}</span> },
         { accessorKey: 'version', header: 'Version', cell: ({ row }) => <Badge>v{row.original.version}</Badge> },
@@ -69,7 +69,7 @@ export function Templates() {
 export function Secrets() {
   return <div className="page-stack">
     <PageHeading title="Secrets" description="Bind write-only credentials to specific destination hosts." />
-    <ResourceManager<Secret> endpoint="/secrets" title="Secret store" single="secret" fields={(editing) => [
+    <ResourceManager<Secret> endpoint="/secrets" restartKind="secrets" title="Secret store" single="secret" fields={(editing) => [
       name,
       { key: 'env', label: 'Environment variable', required: true },
       { key: 'hosts', label: 'Allowed hosts', kind: 'list', required: true, wide: true, hint: 'An allowed destination can receive and disclose the credential. Enter exact domain names separated by commas.' },
@@ -87,6 +87,8 @@ export function Models() {
   const { api, user } = useDashboard()
   const cache = useQueryClient()
   const projected = useResource<Model[]>('/models', { enabled: !user.admin, interval: 15000 })
+  const overview = useResource<Overview>('/overview', { enabled: user.admin })
+  const demo = overview.data?.runtime === 'demo'
   const providers = useResource<Provider[]>('/providers', { enabled: user.admin })
   const grants = useGrantFields()
   const probe = useMutation({
@@ -109,10 +111,11 @@ export function Models() {
         <div className="callout inline-callout">Add a provider before configuring your first model.<Link href="/gateway" className="text-link">Go to gateway</Link></div>}
       <ResourceManager<Model> endpoint="/models" title="Model catalog" single="model" fields={(editing) => [
         name,
-        { key: 'provider_id', label: 'Provider', kind: 'select', required: true, options: options(providers.data) },
+        { key: 'provider_id', label: 'Provider', kind: 'select', required: true, options: options(providers.data),
+          hint: demo ? 'In demo mode, probing is manual.' : 'On the live runtime, saving automatically probes enabled providers with sample requests that may incur charges.' },
         { key: 'upstream', label: 'Upstream model name', required: true },
         { key: 'daily_limit', label: 'Daily token limit', kind: 'number', min: 0, default: 0,
-          hint: editing?.enforceable ? 'Zero means unlimited.' : 'Save with zero before probing a new model.' },
+          hint: demo && !editing?.enforceable ? 'Save with zero before manually probing a new model.' : 'Zero means unlimited.' },
         { key: 'request_limit', label: 'Daily request limit', kind: 'number', min: 0 },
         { key: 'minimum_output', label: 'Minimum output tokens', kind: 'number', min: 1, max: 4096 },
         ...grants,
@@ -164,7 +167,7 @@ export function Gateway() {
           onClick={() => { mutation.reset(); setRevoke(row.original.id) }}><ShieldOff size={15} /> Revoke</Button> },
       ]} /> : <Empty title="No active gateway sessions" />}
     </Panel>
-    <ResourceManager<Provider> endpoint="/providers" title="Providers" single="provider"
+    <ResourceManager<Provider> endpoint="/providers" restartKind="providers" title="Providers" single="provider"
       fields={(editing) => [
         name, { key: 'url', label: 'Base URL', kind: 'url', required: true },
         { key: 'key', label: editing ? 'New API key' : 'API key', kind: 'password', required: !editing, wide: true,
