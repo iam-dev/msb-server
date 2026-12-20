@@ -44,7 +44,7 @@ mod tests {
 }
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use reqwest::{Client, Url};
+use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -76,7 +76,11 @@ enum Action {
     Logout,
     Overview,
     Templates,
-    Images,
+    /// List or manage cached images.
+    Images {
+        #[command(subcommand)]
+        operation: Option<Image>,
+    },
     Models,
     Sandbox {
         #[command(subcommand)]
@@ -97,6 +101,21 @@ enum Action {
         #[arg(long)]
         json: Option<String>,
     },
+}
+#[derive(Subcommand)]
+enum Image {
+    /// Pull an image into the cache.
+    Pull {
+        #[arg(value_name = "REF")]
+        reference: String,
+    },
+    /// Remove a cached image.
+    Remove {
+        #[arg(value_name = "REF")]
+        reference: String,
+    },
+    /// Remove unused cached images.
+    Prune,
 }
 #[derive(Subcommand)]
 enum Sandbox {
@@ -317,9 +336,18 @@ impl Instance {
         path: &str,
         body: Option<Value>,
     ) -> Result<()> {
-        let mut req = client
-            .request(method.to_uppercase().parse()?, self.url(path)?)
-            .bearer_auth(&self.token);
+        let method = method.to_uppercase().parse()?;
+        self.request_url(client, method, self.url(path)?, body)
+            .await
+    }
+    async fn request_url(
+        &self,
+        client: &Client,
+        method: Method,
+        url: Url,
+        body: Option<Value>,
+    ) -> Result<()> {
+        let mut req = client.request(method, url).bearer_auth(&self.token);
         if let Some(data) = body {
             req = req.json(&data)
         }
@@ -506,7 +534,20 @@ async fn main() -> Result<()> {
         } => return i.cp(&client, &source, &destination).await,
         Action::Overview => ("GET", "overview".into(), None),
         Action::Templates => ("GET", "templates".into(), None),
-        Action::Images => ("GET", "images".into(), None),
+        Action::Images { operation } => match operation {
+            None => ("GET", "images".into(), None),
+            Some(Image::Pull { reference }) => (
+                "POST",
+                "images".into(),
+                Some(json!({"reference": reference})),
+            ),
+            Some(Image::Remove { reference }) => {
+                let mut url = i.url("images")?;
+                url.query_pairs_mut().append_pair("reference", &reference);
+                return i.request_url(&client, Method::DELETE, url, None).await;
+            }
+            Some(Image::Prune) => ("POST", "images/prune".into(), None),
+        },
         Action::Models => ("GET", "models".into(), None),
         Action::Sandbox { operation } => match operation {
             Sandbox::List => ("GET", "sandboxes".into(), None),
