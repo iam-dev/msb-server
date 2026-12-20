@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "preview": "vite preview",
     "build": "tsc -b && vite build",
     "test": "vitest run",
-    "test:browser": "playwright test"
+    "test:browser": "npm run build && playwright test"
   },
   "dependencies": {
     "@fontsource-variable/space-grotesk": "^5.2.0",

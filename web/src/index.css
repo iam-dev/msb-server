@@ -451,3 +451,7 @@ button.file-name:hover { text-decoration: underline; }
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 .warning-callout { background: var(--amber-surface); border-color: var(--amber); color: var(--amber); }
+@media (max-width: 820px) {
+  .sidebar { visibility: hidden; }
+  .sidebar-open { visibility: visible; }
+}
