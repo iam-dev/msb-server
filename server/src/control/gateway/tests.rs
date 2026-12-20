@@ -289,6 +289,7 @@ impl LoopbackGateway {
             vault,
             trusted: AtomicBool::new(true),
             operations: Default::default(),
+            image_writes: Default::default(),
             template_writes: Default::default(),
             gateway: Gateway {
                 leases: Mutex::default(),
@@ -633,4 +634,57 @@ fn legacy_probe_migration_retains_current_evidence() {
     assert_eq!(binding.revision(&db).unwrap(), 1);
     assert!(!save_probe(&db, &binding, 0, Some(2)).unwrap());
     assert!(!enforceable(&db, &model, &provider).unwrap());
+}
+
+#[tokio::test]
+async fn disabling_provider_interrupts_a_probe_before_its_next_request() {
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut gateway = LoopbackGateway::with_probe(true, Some(resume.clone())).await;
+    let probe = tokio::spawn(admin_call(
+        gateway.control.clone(),
+        "POST",
+        "/api/v1/models/model/probe",
+        Value::Null,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), gateway.requests.recv())
+        .await
+        .unwrap()
+        .expect("probe reached the fixture");
+    gateway
+        .control
+        .app
+        .store
+        .write(|tx| -> Result<_> {
+            let mut provider = get(tx, "providers", "provider")?;
+            provider["enabled"] = json!(false);
+            provider["version"] = json!(2);
+            append(tx, "providers", &provider, None, false)
+        })
+        .unwrap();
+    resume.notify_one();
+    assert_eq!(probe.await.unwrap().0, StatusCode::CONFLICT);
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn failed_conformance_prevents_stale_success_from_reenabling_a_model() {
+    let db = Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    let binding = Binding {
+        model: "model".into(),
+        provider: "provider".into(),
+        version: 1,
+        upstream: "upstream".into(),
+    };
+    for _ in 0..2 {
+        let revision = binding.revision(&db).unwrap();
+        assert!(save_probe(&db, &binding, revision, None).unwrap());
+        assert!(!save_probe(&db, &binding, revision, Some(2)).unwrap());
+        assert_eq!(binding.factor(&db).unwrap(), None);
+        let fresh = binding.revision(&db).unwrap();
+        assert!(save_probe(&db, &binding, fresh, Some(2)).unwrap());
+    }
 }

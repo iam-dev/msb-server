@@ -999,10 +999,11 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
 }
 pub(super) async fn overview(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
 ) -> Reply {
     let (used, total, cpu) = super::metrics::snapshot().await;
     c.app.store.read(|db|{
+ let p = recheck(&c, db, &credential)?;
  let mut list=boxes(db)?;
  list.retain(|b|authorize(&p,b).is_ok());
  let reserved=totals(&list,None,"");

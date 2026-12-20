@@ -83,6 +83,7 @@ struct Control {
     vault: Vault,
     trusted: AtomicBool,
     operations: tokio::sync::Mutex<()>,
+    image_writes: tokio::sync::Mutex<()>,
     template_writes: tokio::sync::Mutex<()>,
     gateway: gateway::Gateway,
 }
@@ -149,6 +150,7 @@ pub async fn routes(
         vault: Vault::new(key)?,
         trusted: AtomicBool::new(false),
         operations: Default::default(),
+        image_writes: Default::default(),
         template_writes: Default::default(),
         gateway,
     });

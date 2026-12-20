@@ -27,15 +27,31 @@ fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Resu
         Ok(b)
     })
 }
+fn authorize_read(c: &C, cred: &Credential, original: &Value) -> Result<()> {
+    c.app.store.read(|db| {
+        let p = recheck(c, db, cred)?;
+        let current = sandbox(db, text(original, "id"))?;
+        if current["generation"] != original["generation"]
+            || current["runtime_id"] != original["runtime_id"]
+        {
+            return Err(Fault::deny());
+        }
+        authorize(&p, &current)
+    })
+}
 pub(super) async fn logs(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
     Path(id): Path<String>,
 ) -> Result<String> {
     ready(&c)?;
-    let b = c.app.store.read(|db| sandbox(db, &id))?;
-    authorize(&p, &b)?;
-    c.app.store.audit(&event(&p, "sandbox.logs", &id))?;
+    let b = c.app.store.write(|tx| -> Result<_> {
+        let p = recheck(&c, tx, &credential)?;
+        let b = sandbox(tx, &id)?;
+        authorize(&p, &b)?;
+        record(tx, &event(&p, "sandbox.logs", &id))?;
+        Ok(b)
+    })?;
     let mut stream =
         c.rt.logs(text(&b, "runtime_id"), 500, false)
             .await
@@ -49,6 +65,7 @@ pub(super) async fn logs(
         buf.extend(entry.data);
         buf.push(b'\n');
     }
+    authorize_read(&c, &credential, &b)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 #[derive(Deserialize)]
@@ -67,6 +84,7 @@ pub(super) async fn files(
     let rid = text(&b, "runtime_id");
     if q.download {
         let data = c.rt.read_file(rid, &q.path).await.map_err(runtime_error)?;
+        authorize_read(&c, &credential, &b)?;
         return Ok((
             [
                 ("content-type", "application/octet-stream"),
@@ -78,6 +96,7 @@ pub(super) async fn files(
             .into_response());
     }
     let list = c.rt.list_files(rid, &q.path).await.map_err(runtime_error)?;
+    authorize_read(&c, &credential, &b)?;
     Ok(Json(list.into_iter().map(|f|json!({"name":f.name,"size":f.size_bytes,"directory":f.kind==msb_runtime::FileKind::Directory})).collect::<Vec<_>>()).into_response())
 }
 pub(super) async fn upload(
@@ -166,14 +185,17 @@ pub(super) async fn terminal(
 }
 pub(super) async fn images(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
 ) -> Reply {
     let list = c.rt.list_images().await.map_err(runtime_error)?;
     let cached = cached_digests(&list);
-    let (templates, boxes) = c
-        .app
-        .store
-        .read(|db| -> Result<_> { Ok((records(db, "templates")?, boxes(db)?)) })?;
+    let (p, templates, boxes) = c.app.store.read(|db| -> Result<_> {
+        Ok((
+            recheck(&c, db, &credential)?,
+            records(db, "templates")?,
+            boxes(db)?,
+        ))
+    })?;
     let templates: Vec<_> = templates
         .iter()
         .filter(|t| grant(&p, t))
@@ -277,16 +299,24 @@ fn cached_digests(images: &[ImageInfo]) -> BTreeMap<String, Vec<String>> {
 pub(super) struct Image {
     reference: String,
 }
+fn audit_image_change(c: &C, credential: &Credential, action: &'static str) -> Result<()> {
+    c.app.store.write(|tx| {
+        let p = recheck(c, tx, credential)?;
+        admin(&p)?;
+        record(tx, &event(&p, action, "cache"))?;
+        Ok(())
+    })
+}
 pub(super) async fn pull(
     Extension(c): Extension<C>,
     Extension(credential): Extension<Credential>,
     Json(q): Json<Image>,
 ) -> Reply {
-    let _operation = c.operations.lock().await;
+    let _images = c.image_writes.lock().await;
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
     ready(&c)?;
-    c.app.store.audit(&event(&p, "image.pull", "cache"))?;
+    audit_image_change(&c, &credential, "image.pull")?;
     let image = c.rt.pull_image(&q.reference).await.map_err(runtime_error)?;
     Ok(Json(json!(image)))
 }
@@ -295,6 +325,7 @@ pub(super) async fn remove_image(
     Extension(credential): Extension<Credential>,
     Query(q): Query<Image>,
 ) -> Reply {
+    let _images = c.image_writes.lock().await;
     let _operation = c.operations.lock().await;
     let _templates = c.template_writes.lock().await;
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
@@ -314,7 +345,7 @@ pub(super) async fn remove_image(
     {
         return Err(Fault::conflict("image referenced"));
     }
-    c.app.store.audit(&event(&p, "image.remove", "cache"))?;
+    audit_image_change(&c, &credential, "image.remove")?;
     c.rt.remove_image(&q.reference)
         .await
         .map_err(runtime_error)?;
@@ -334,6 +365,7 @@ pub(super) async fn prune(
     Extension(c): Extension<C>,
     Extension(credential): Extension<Credential>,
 ) -> Reply {
+    let _images = c.image_writes.lock().await;
     let _operation = c.operations.lock().await;
     let _templates = c.template_writes.lock().await;
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
@@ -353,7 +385,7 @@ pub(super) async fn prune(
         keep.into_iter()
             .flat_map(|image| image.digests.into_iter().chain(image.reference)),
     );
-    c.app.store.audit(&event(&p, "image.prune", "cache"))?;
+    audit_image_change(&c, &credential, "image.prune")?;
     let removed =
         c.rt.prune_images(&references.into_iter().collect::<Vec<_>>())
             .await

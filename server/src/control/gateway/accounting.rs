@@ -77,11 +77,11 @@ pub(super) fn save_probe(
     factor: Option<u64>,
 ) -> rusqlite::Result<bool> {
     let written = db.execute(
-        "INSERT INTO gateway_probes(model,provider,version,upstream,factor)
-         SELECT ?1,?2,?3,?4,?5 WHERE coalesce(
+        "INSERT INTO gateway_probes(model,provider,version,upstream,factor,revision)
+         SELECT ?1,?2,?3,?4,?5,?6 + (?5 IS NULL) WHERE coalesce(
              (SELECT revision FROM gateway_probes WHERE model=?1 AND provider=?2 AND version=?3 AND upstream=?4),0
          )=?6
-         ON CONFLICT(model,provider,version,upstream) DO UPDATE SET factor=excluded.factor",
+         ON CONFLICT(model,provider,version,upstream) DO UPDATE SET factor=excluded.factor, revision=excluded.revision",
         params![binding.model, binding.provider, binding.version, binding.upstream, factor, revision],
     )?;
     Ok(written == 1)

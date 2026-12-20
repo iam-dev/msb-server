@@ -611,20 +611,29 @@ pub(super) async fn probe_model(c: &C, cred: &Credential, id: &str) -> Reply {
         )?;
         Ok((binding, revision, endpoint, principal.id))
     })?;
+    let verify = |db: &Connection| -> Result<()> {
+        admin(&recheck(c, db, cred)?)?;
+        let current = get(db, "models", id)?;
+        let provider = get(db, "providers", text(&current, "provider_id"))?;
+        if binding != Binding::new(&current, &provider) || provider["enabled"] != true {
+            return Err(Fault::conflict("provider or model changed during probe"));
+        }
+        if binding.revision(db)? != revision {
+            return Err(Fault::conflict("provider usage drifted during probe"));
+        }
+        Ok(())
+    };
     let result = tokio::time::timeout(
         Duration::from_secs(60),
-        conformance(client, &endpoint, &binding.upstream),
+        conformance(client, &endpoint, &binding.upstream, || {
+            c.app.store.read(&verify).is_ok()
+        }),
     )
     .await
     .unwrap_or(Err(UpstreamProblem::Unavailable));
     let factor = result.as_ref().ok().copied();
     c.app.store.write(|tx| -> Result<()> {
-        admin(&recheck(c, tx, cred)?)?;
-        let current = get(tx, "models", id)?;
-        let provider = get(tx, "providers", text(&current, "provider_id"))?;
-        if binding != Binding::new(&current, &provider) || provider["enabled"] != true {
-            return Err(Fault::conflict("provider or model changed during probe"));
-        }
+        verify(tx)?;
         if !save_probe(tx, &binding, revision, factor)? {
             return Err(Fault::conflict("provider usage drifted during probe"));
         }
@@ -650,6 +659,7 @@ async fn conformance(
     client: &reqwest::Client,
     endpoint: &Endpoint,
     model: &str,
+    authorized: impl Fn() -> bool,
 ) -> std::result::Result<u64, UpstreamProblem> {
     let corpus = [
         json!({"messages":[{"role":"user","content":"Reply with one word."}]}),
@@ -669,6 +679,9 @@ async fn conformance(
             let (mut body, _, _) =
                 upstream::guest_body(input, model).map_err(|_| UpstreamProblem::Invalid)?;
             upstream::apply_bound(&mut body, output);
+            if !authorized() {
+                return Err(UpstreamProblem::Unavailable);
+            }
             let mut response = endpoint.send(client, &body).await?;
             let meter = if streaming {
                 let mut frames = endpoint.frames();
