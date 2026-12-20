@@ -23,7 +23,9 @@ jobs:
             exit 1
           fi
       - run: cargo test --locked --workspace
-      - run: npx playwright install --with-deps chromium && npm run test:browser
+      - run: MSB_REQUIRE_DASHBOARD=1 cargo build --locked -p msb-server -p msbctl
+      - run: python3 scripts/smoke.py target/debug
+      - run: npx playwright install --with-deps chromium && npx playwright test --workers=1 && node smoke.mjs
         working-directory: web
   build:
     needs: verify

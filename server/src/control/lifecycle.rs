@@ -103,17 +103,17 @@ fn reserve(
     let mut req = capacity(&t);
     for (field, val) in [("cpu", &mut req.cpu), ("memory_mb", &mut req.memory)] {
         if let Some(n) = input.get(field).and_then(Value::as_u64) {
-            if n == 0 || n > *val {
+            if n == 0 || (n > *val && old.is_null()) {
                 return Err(Fault::bad("invalid resource reduction"));
             }
-            *val = n;
+            *val = n.min(*val);
         }
     }
     admit(
         totals(&all, Some(who), id),
         totals(&all, None, id),
         req,
-        limit,
+        if c.local { host } else { limit },
         host,
     )
     .map_err(Fault::conflict)?;
@@ -207,7 +207,9 @@ fn reserve(
  "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,"network_generation":epoch(tx)?,"launch_network_generation":epoch(tx)?,
  "secret_versions":versions,"image":cfg.image,"model_id":m["id"],"model":m["name"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
  "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
- "generation":num(old,"generation")+1,"mounts":input["mounts"]});
+ "generation":num(old,"generation")+1,
+ "runtime_version":c.rt.version(),"admission_decision":"allowed",
+ "requested":{"cpu":input["cpu"],"memory_mb":input["memory_mb"]},"mounts":input["mounts"]});
     save(tx, &b)?;
     record(tx, &event(p, "sandbox.reserve", id))?;
     Ok((b, cfg))
@@ -236,6 +238,16 @@ fn outdated(db: &Connection, b: &Value) -> Result<bool> {
 fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
     authorize(p, &b)?;
     b["outdated"] = json!(outdated(db, &b)?);
+    b["provider_block_count"] = json!(strings(&b["blocked_hosts"]).count());
+    let (requests, input, output): (u64, u64, u64) = db.query_row(
+        "SELECT count(*),coalesce(sum(prompt),0),coalesce(sum(output),0)
+         FROM gateway_calls WHERE sandbox=? AND started>=?",
+        params![text(&b, "id"), now().saturating_sub(86400)],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    b["requests"] = json!(requests);
+    b["input_tokens"] = json!(input);
+    b["output_tokens"] = json!(output);
     if !p.admin {
         for field in [
             "blocked_hosts",
@@ -319,8 +331,10 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
     let mut input = new.unwrap_or_else(|| old.clone());
     if !old.is_null() {
         input["model"] = old["model_id"].clone();
-        input.as_object_mut().unwrap().remove("cpu");
-        input.as_object_mut().unwrap().remove("memory_mb");
+        // Preserve the user's explicit reduction, bounded by the current template.
+        for key in ["cpu", "memory_mb"] {
+            input[key] = old["requested"][key].clone();
+        }
     }
     let attempt = c.app.store.write(|tx| {
         let current = recheck(c, tx, cred)?;
@@ -658,9 +672,9 @@ pub(super) async fn overview(
  let reserved=totals(&list,None,"");
  let running=list.iter().filter(|b|b["state"]=="running").count();
  let mut refusals=vec![];
- if p.admin{
- let mut s=db.prepare("SELECT actor,reason,time FROM refusals ORDER BY rowid DESC LIMIT 10")?;
- for r in s.query_map([],|r|Ok(json!({"username":r.get::<_,String>(0)?,"reason":r.get::<_,String>(1)?,"time":r.get::<_,u64>(2)?})))?{refusals.push(r?);}
+ {
+ let mut s=db.prepare("SELECT actor,reason,time FROM refusals WHERE ? OR actor=? ORDER BY rowid DESC LIMIT 10")?;
+ for r in s.query_map(params![p.admin,p.username],|r|Ok(json!({"username":r.get::<_,String>(0)?,"reason":r.get::<_,String>(1)?,"time":r.get::<_,u64>(2)?})))?{refusals.push(r?);}
  }
  Ok(Json(json!({"runtime":if c.demo{"demo"}else{"microsandbox"},"inventory_trusted":c.trusted.load(Ordering::Acquire),
  "gateway":c.demo&&records(db,"providers")?.iter().any(|x|x["enabled"]==true),

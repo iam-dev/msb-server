@@ -74,3 +74,39 @@ directory you run from unless you pass `--out`.
 - [Architecture](architecture.md)
 - [Testing](testing.md)
 - [Getting started](../user-guide/getting-started.md)
+
+## Control server and dashboard
+
+Use Node.js 24 LTS. Vite produces `web/dist`, which the server build script
+embeds. After a frontend change, build the assets again and recompile Rust.
+The fastest route on a machine without virtualization is the explicit demo
+build. From the repository root run
+
+```sh
+(cd web && npm ci && npm run build && npm test)
+cargo test --locked --no-default-features -p msb-server -p msbctl -p msb-runtime
+MSB_REQUIRE_DASHBOARD=1 cargo build --locked --no-default-features -p msb-server -p msbctl
+python3 scripts/smoke.py target/debug
+(cd web && npx playwright install chromium && npx playwright test --workers=1 && node smoke.mjs)
+```
+
+Set `CHROMIUM_PATH` to an installed Chromium executable to skip the install.
+The component suite checks the forms. Playwright runs the interaction and
+accessibility scenarios against isolated API fixtures. The final browser
+script launches the actual embedded service in demo mode and opens a terminal.
+The Python smoke test creates disposable local and team databases and uses
+the CLI to exercise access control, binary copy and account revocation.
+These are independent of the live guest checks.
+
+For the full compiler and SDK coverage use `cargo test --workspace --locked`.
+Run the ignored runtime contract tests on a dedicated Linux KVM or Apple
+Silicon machine after checking the pinned runtime and registry access.
+
+```sh
+cargo test --locked -p msb-runtime --test contract -- --ignored --test-threads=1
+```
+
+The long PTY check requires at least 30 minutes. Use the
+[operations guide](../user-guide/server.md) for private local sessions,
+server bootstrap, secure storage and backup. Track live approval separately
+in [the decision record](../proofs/DECISIONS.md).

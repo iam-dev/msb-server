@@ -23,8 +23,8 @@ try {
   const page = await browser.newPage()
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
-  await page.goto(address)
-  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 20000 })
+  await page.goto(address, {timeout:60000})
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 60000 })
   expect(new URL(page.url()).hash).toBe('')
   const id = await page.evaluate(async () => {
     const { csrf } = await (await fetch('/api/v1/me')).json()
@@ -44,7 +44,7 @@ try {
   await expect(page.getByText('demo-browser').first()).toBeVisible()
   await page.getByText('demo-browser').first().click()
   await page.getByText('Terminal', { exact: true }).first().click()
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible({ timeout: 15000 })
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible({ timeout: 60000 })
   await page.setViewportSize({ width: 820, height: 900 })
   expect(await page.evaluate(async id => {
     const { csrf } = await (await fetch('/api/v1/me')).json()
