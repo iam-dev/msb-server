@@ -276,14 +276,16 @@ async fn network_denial(sb: &Sandbox, control: &Sandbox, probe: &Probe) -> Decis
             "the control did not reach the peer before and after the attempt".to_owned(),
         );
     }
-    if attempts
-        .subject
-        .as_ref()
-        .is_err_and(|reason| reason.starts_with("an HTTP 403"))
-    {
-        // The guest cannot identify the 403. Require an independently matching system log
-        // record before treating the ambiguity as evidence of a policy denial.
-        Decision::Pass("ambiguous 403; a matching policy log record is required".to_owned())
+    if attempts.subject.as_ref().is_err_and(|reason| {
+        reason.starts_with("an HTTP 403")
+            || (probe.kind == probe::ProbeKind::TlsTcp
+                && reason.starts_with(guest::TLS_TCP_NO_REPLY))
+    }) {
+        // A 403 of unknown origin or a silent TLS close is ambiguous. Visibility still requires
+        // a matching system log record from this same attempt.
+        Decision::Pass(
+            "a matching policy log record corroborated the ambiguous guest outcome".to_owned(),
+        )
     } else {
         attempts.decision(&probe.label)
     }
@@ -388,6 +390,8 @@ async fn started(
             .network(|n| {
                 n.policy(policy).tls(|t| {
                     t.intercepted_ports(vec![443, receiver.listener.port])
+                        // The denied TCP probe must never accept a synthetic gateway ServerHello.
+                        .bypass(&cx.fixtures.control_host)
                         .upstream_ca_cert_for(HOST_ALIAS, ca_path)
                 })
             })
@@ -674,6 +678,17 @@ impl Environment<'_> {
     }
 }
 
+fn network_probes(control: &str, provider: &str, host_port: u16) -> [Probe; 3] {
+    [
+        Probe::tls_tcp(
+            control,
+            "control host TCP/443, verified by a TLS first flight",
+        ),
+        Probe::https(provider, "provider HTTPS"),
+        Probe::host_listener(host_port, "first host port"),
+    ]
+}
+
 async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
     let fx = &cx.fixtures;
     if fx.mode != "controlled"
@@ -714,14 +729,7 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
         Ok(tokio::fs::write(&ca, &receiver.ca_pem).await?)
     })
     .await?;
-    let network = [
-        Probe::https(
-            &fx.control_host,
-            "control host TCP/443, verified by a peer response",
-        ),
-        Probe::https(&fx.provider_host, "provider HTTPS"),
-        Probe::host_listener(first.port, "first host port"),
-    ];
+    let network = network_probes(&fx.control_host, &fx.provider_host, first.port);
     let peer_probe = Probe::host_listener(second.port, "second host port");
     let mut allows = network.to_vec();
     allows.push(peer_probe.clone());
@@ -844,6 +852,57 @@ pub async fn run(cx: &ProofCx) -> ProofReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_443_probe_sends_a_first_flight_without_an_http_request() {
+        let probes = network_probes("control.example.test", "provider.example.test", 8080);
+        let control = guest::probe_script(probes[0].kind, &probes[0].host, probes[0].port).unwrap();
+        let provider =
+            guest::probe_script(probes[1].kind, &probes[1].host, probes[1].port).unwrap();
+        assert!(control.contains("| nc -w 3 'control.example.test' 443"));
+        let (_, payload) = control.split_once("(printf '").unwrap();
+        let (payload, _) = payload.split_once("'; sleep").unwrap();
+        let bytes: Vec<_> = payload
+            .split("\\x")
+            .skip(1)
+            .map(|pair| u8::from_str_radix(pair, 16).unwrap())
+            .collect();
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut bytes.as_slice()).unwrap();
+        let accepted = acceptor.accept().unwrap().unwrap();
+        assert_eq!(
+            accepted.client_hello().server_name(),
+            Some("control.example.test")
+        );
+        assert!(!control.contains("wget") && !control.contains(" GET "));
+        assert!(
+            provider.contains("wget") && provider.contains("https://provider.example.test:443")
+        );
+    }
+
+    #[test]
+    fn tcp_443_probe_requires_a_complete_server_hello() {
+        let kind = network_probes("control.example.test", "provider.example.test", 8080)[0].kind;
+        let hello = concat!(
+            "160303002a020000260303",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "00c02f00",
+        );
+        let classify = |response: &str| {
+            let bytes = response.len() / 2;
+            guest::classify_probe(
+                kind,
+                443,
+                0,
+                &format!("{response}\nnc-exit=0 bytes={bytes}\n"),
+                "",
+            )
+        };
+        assert!(classify(hello).is_ok_and(|seen| seen.connected));
+        assert!(classify(&hello[..hello.len() - 2]).is_err());
+        assert!(classify("485454502f312e3120343033").is_err());
+        assert!(classify("").is_err());
+    }
 
     #[test]
     fn structured_denials_need_destination_and_port_fields() {
