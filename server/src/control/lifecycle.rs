@@ -376,8 +376,25 @@ pub(super) async fn cancel_launch(
 }
 
 async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply {
-    let _guard = c.operations.lock().await;
-    launch_locked(c, cred, id, new, false).await
+    // Let a disconnected request leave the queue before it can dispatch any work.
+    let guard = c.operations.clone().lock_owned().await;
+    if c.local
+        && new.is_none()
+        && c.app
+            .store
+            .read(|db| sandbox(db, id))
+            .is_ok_and(|b| b["external"] == true)
+    {
+        // External starts can wait indefinitely and stay tied to the request.
+        return launch_locked(c, cred, id, new, false).await;
+    }
+    let (c, cred, id) = (c.clone(), cred.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let _guard = guard;
+        launch_locked(&c, &cred, &id, new, false).await
+    })
+    .await
+    .map_err(|_| Fault::internal())?
 }
 fn record_launch_refusal(c: &Control, p: &Principal, id: &str, reason: &'static str) -> Result<()> {
     c.app.store.audit(&AuditEvent::new(

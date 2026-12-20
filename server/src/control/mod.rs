@@ -83,7 +83,7 @@ struct Control {
     local: bool,
     vault: Vault,
     trusted: AtomicBool,
-    operations: tokio::sync::Mutex<()>,
+    operations: Arc<tokio::sync::Mutex<()>>,
     image_writes: tokio::sync::Mutex<()>,
     template_writes: tokio::sync::Mutex<()>,
     gateway: gateway::Gateway,

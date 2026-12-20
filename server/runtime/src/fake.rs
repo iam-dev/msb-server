@@ -51,6 +51,7 @@ mod tests {
 pub struct FakeRuntime {
     state: Arc<Mutex<State>>,
     create_pause: PausePoint,
+    start_pause: PausePoint,
     stop_pause: PausePoint,
     list_images_pause: PausePoint,
 }
@@ -87,6 +88,11 @@ impl FakeRuntime {
     /// Pause the next create before it adds a sandbox to inventory.
     pub async fn pause_next_create(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.create_pause.arm().await
+    }
+
+    /// Pause the next start before it changes the saved sandbox's state.
+    pub async fn pause_next_start(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.start_pause.arm().await
     }
 
     /// Hold a stop request while concurrent log reads are in flight.
@@ -243,6 +249,7 @@ impl Runtime for FakeRuntime {
     }
 
     async fn start(&self, id: &str, config: Option<&LaunchConfig>) -> Result<SandboxInfo> {
+        self.start_pause.wait().await;
         let mut state = self.state.lock().await;
         let key = state.sandbox_key(id)?;
         let sandbox = state
