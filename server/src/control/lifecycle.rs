@@ -212,7 +212,7 @@ fn reserve(
     let b = json!({"id":id,"name":input["name"],"owner":who,"username":user.username,
  "template_id":tid,"template":t["name"],"template_version":t["version"],"runtime_name":cfg.name,"runtime_id":old["runtime_id"],
  "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,"network_generation":epoch(tx)?,"launch_network_generation":epoch(tx)?,
- "secret_versions":versions,"image":cfg.image,"model_id":m["id"],"model":m["name"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
+ "secret_versions":versions,"image":cfg.image,"model_id":m["id"],"model":m["name"],"provider_id":m["provider_id"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
  "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
  "generation":num(old,"generation")+1,
  "runtime_version":c.rt.version(),"admission_decision":"allowed",
@@ -259,6 +259,7 @@ fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
         for field in [
             "blocked_hosts",
             "secret_versions",
+            "provider_id",
             "runtime_id",
             "runtime_name",
             "gateway_port",
@@ -310,7 +311,23 @@ pub(super) async fn start(
 }
 async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply {
     let _guard = c.operations.lock().await;
-    let p = &cred.recheck(&c.app).map_err(|_| Fault::deny())?;
+    launch_locked(c, cred, id, new, false).await
+}
+async fn launch_locked(
+    c: &C,
+    cred: &Credential,
+    id: &str,
+    new: Option<Value>,
+    admin_only: bool,
+) -> Reply {
+    let actor = |db: &Connection| -> Result<Principal> {
+        let p = recheck(c, db, cred)?;
+        if admin_only {
+            admin(&p)?;
+        }
+        Ok(p)
+    };
+    let p = &c.app.store.read(&actor)?;
     if !c.trusted.load(Ordering::Acquire) {
         return Err(Fault::unavailable("runtime inventory unavailable"));
     }
@@ -344,7 +361,7 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
         }
     }
     let attempt = c.app.store.write(|tx| {
-        let current = recheck(c, tx, cred)?;
+        let current = actor(tx)?;
         if !old.is_null() {
             authorize(&current, &old)?;
         }
@@ -395,7 +412,7 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
         Ok(Ok(info)) if info.state == SandboxState::Running => {
             b["runtime_id"] = json!(info.id);
             let result = c.app.store.write(|tx| {
-                let p = &recheck(c, tx, cred)?;
+                let p = &actor(tx)?;
                 authorize(p, &b)?;
                 if sandbox(tx, id)?["state"] != "starting" {
                     return Err(Fault::deny());
@@ -446,22 +463,31 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
     }
 }
 async fn halt(c: &C, b: &Value, actor: &str) -> Result<Value> {
-    let mut b = b.clone();
-    let id = text(&b, "id").to_owned();
-    gateway::cancel(c, &id);
+    let id = text(b, "id");
+    gateway::cancel(c, id);
+    audit_stop(c, id, actor);
+    let b = c.app.store.write(|tx| stop_intent(tx, b.clone()))?;
+    finish_stop(c, b).await
+}
+fn stop_intent(db: &Connection, mut b: Value) -> Result<Value> {
     b["state"] = json!("stopping");
     b["confirmed_stopped"] = json!(false);
-    c.app.store.audit_safety(&AuditEvent::new(
-        actor,
-        "sandbox.stop",
-        &id,
-        "requested",
-        "",
-    ));
-    c.app.store.write(|tx| save(tx, &b))?;
-    c.rt.stop(text(&b, "runtime_id"))
-        .await
-        .map_err(runtime_error)?;
+    save(db, &b)?;
+    Ok(b)
+}
+fn audit_stop(c: &C, id: &str, actor: &str) {
+    c.app
+        .store
+        .audit_safety(&AuditEvent::new(actor, "sandbox.stop", id, "requested", ""));
+}
+async fn finish_stop(c: &C, mut b: Value) -> Result<Value> {
+    let id = text(&b, "runtime_id");
+    if id.is_empty() {
+        return Err(Fault::unavailable(
+            "stop unconfirmed; awaiting reconciliation",
+        ));
+    }
+    c.rt.stop(id).await.map_err(runtime_error)?;
     confirmed(c, &mut b)?;
     Ok(b)
 }
@@ -542,34 +568,188 @@ pub(super) async fn remove(
         .write(|tx| tx.execute("DELETE FROM instances WHERE id=?", [&id]))?;
     Ok(Json(json!({"id":id})))
 }
+#[derive(Default)]
+struct SandboxBatch {
+    completed: Vec<String>,
+    affected: Vec<String>,
+}
+impl SandboxBatch {
+    fn add(&mut self, id: String, succeeded: bool) {
+        if succeeded {
+            self.completed.push(id);
+        } else {
+            self.affected.push(id);
+        }
+    }
+
+    fn finish(self, failure: &'static str, interruption: Option<Fault>) -> Result<Response> {
+        let fault = interruption
+            .or_else(|| (!self.affected.is_empty()).then(|| Fault::unavailable(failure)));
+        match fault {
+            None => Ok(Json(self.completed).into_response()),
+            Some(fault) if self.completed.is_empty() && self.affected.is_empty() => Err(fault),
+            Some(Fault(status, error, _)) => Ok((
+                status,
+                Json(json!({"error":error,"completed":self.completed,"affected":self.affected})),
+            )
+                .into_response()),
+        }
+    }
+}
+
+pub(super) async fn stop_user_sandboxes(
+    Extension(c): Extension<C>,
+    Extension(cred): Extension<Credential>,
+    Path(user): Path<String>,
+) -> Result<Response> {
+    let _guard = c.operations.lock().await;
+    // Authorize and persist the entire safety action together. Reconciliation can
+    // finish the stops if the client disconnects while the runtime is busy.
+    let (actor, targets) = c.app.store.write(|tx| {
+        let actor = recheck(&c, tx, &cred)?;
+        admin(&actor)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?)",
+            [&user],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(Fault::missing());
+        }
+        let targets = boxes(tx)?
+            .into_iter()
+            .filter(|b| {
+                b["owner"] == user
+                    && b["external"] != true
+                    && b["confirmed_stopped"] != true
+                    && matches!(
+                        text(b, "state"),
+                        "starting" | "running" | "stopping" | "quarantined"
+                    )
+            })
+            .map(|b| stop_intent(tx, b))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((actor, targets))
+    })?;
+    for b in &targets {
+        gateway::cancel(&c, text(b, "id"));
+    }
+    c.app.store.audit_safety(&AuditEvent::new(
+        &actor.username,
+        "user.stop_sandboxes",
+        &user,
+        "requested",
+        "",
+    ));
+    let mut batch = SandboxBatch::default();
+    for b in targets {
+        let id = text(&b, "id").to_owned();
+        audit_stop(&c, &id, &actor.username);
+        batch.add(id, finish_stop(&c, b).await.is_ok());
+    }
+    batch.finish("one or more sandbox stops failed", None)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RestartQuery {
+    kind: Option<String>,
+    id: Option<String>,
+}
+
+fn restart_candidate(db: &Connection, b: &Value, scope: Option<(&str, &str)>) -> Result<bool> {
+    if b["state"] != "running" || b["external"] == true {
+        return Ok(false);
+    }
+    let associated = match scope {
+        None => true,
+        Some(("templates", id)) => b["template_id"] == id,
+        Some(("policies", id)) => b["policy_id"] == id,
+        Some(("secrets", id)) => b["secret_versions"].get(id).is_some(),
+        Some(("providers", id)) => match b.get("provider_id") {
+            Some(provider) => provider == id,
+            None if b["model_id"].is_string() => match get(db, "models", text(b, "model_id")) {
+                Ok(model) => model["provider_id"] == id,
+                Err(Fault(StatusCode::NOT_FOUND, _, _)) => false,
+                Err(e) => return Err(e),
+            },
+            None => false,
+        },
+        Some(_) => false,
+    };
+    Ok(associated && outdated(db, b)?)
+}
+
 pub(super) async fn restart_outdated(
     Extension(c): Extension<C>,
     Extension(cred): Extension<Credential>,
-) -> Reply {
+    query: std::result::Result<Query<RestartQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response> {
+    let _guard = c.operations.lock().await;
     let p = cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
+    let Query(query) = query.map_err(|_| Fault::bad("invalid restart scope"))?;
+    let scope = match (query.kind.as_deref(), query.id.as_deref()) {
+        (None, None) => None,
+        (Some(kind @ ("policies" | "templates" | "secrets" | "providers")), Some(id))
+            if !id.is_empty() =>
+        {
+            Some((kind, id))
+        }
+        _ => {
+            return Err(Fault::bad(
+                "provide both a supported kind and a resource id",
+            ));
+        }
+    };
     if !c.demo {
         return Err(Fault::unavailable(
             "managed restarts require live proof approval",
         ));
     }
     ready(&c)?;
-    let list = c.app.store.read(|db| boxes(db))?;
-    let mut ids = vec![];
-    for b in list {
-        if b["state"] == "running" && c.app.store.read(|db| outdated(db, &b))? {
-            let id = text(&b, "id").to_owned();
-            let _ = stop(
-                Extension(c.clone()),
-                Extension(cred.clone()),
-                Path(id.clone()),
-            )
-            .await?;
-            let _ = launch(&c, &cred, &id, None).await?;
-            ids.push(id);
+    let ids = c.app.store.read(|db| -> Result<Vec<String>> {
+        admin(&recheck(&c, db, &cred)?)?;
+        if let Some((kind, id)) = scope {
+            get(db, kind, id)?;
         }
+        let mut ids = Vec::new();
+        for b in boxes(db)? {
+            if restart_candidate(db, &b, scope)? {
+                ids.push(text(&b, "id").to_owned());
+            }
+        }
+        Ok(ids)
+    })?;
+    let mut batch = SandboxBatch::default();
+    for id in ids {
+        let prepared = ready(&c).and_then(|_| {
+            c.app.store.write(|tx| {
+                let actor = recheck(&c, tx, &cred)?;
+                admin(&actor)?;
+                if let Some((kind, id)) = scope {
+                    get(tx, kind, id)?;
+                }
+                let b = sandbox(tx, &id)?;
+                if restart_candidate(tx, &b, scope)? {
+                    Ok(Some((actor, stop_intent(tx, b)?)))
+                } else {
+                    Ok(None)
+                }
+            })
+        });
+        let (actor, b) = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => continue,
+            Err(error) => return batch.finish("one or more sandbox restarts failed", Some(error)),
+        };
+        gateway::cancel(&c, &id);
+        audit_stop(&c, &id, &actor.username);
+        let succeeded = finish_stop(&c, b).await.is_ok()
+            && launch_locked(&c, &cred, &id, None, true).await.is_ok();
+        batch.add(id, succeeded);
     }
-    Ok(Json(json!(ids)))
+    batch.finish("one or more sandbox restarts failed", None)
 }
 fn expired(b: &Value) -> bool {
     [
