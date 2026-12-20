@@ -539,16 +539,18 @@ async fn worker_prunes_an_idle_instance_using_the_effective_windows() {
         .store
         .write(|tx| {
             tx.execute(
-            "INSERT INTO audit_events(event_id,time,actor,action,target,outcome,reason,versions)
-             VALUES ('general',?1,'fixture','gateway.refuse','general','deny','','{}'),
-                    ('gateway',?1,'fixture','gateway.call','gateway','success','','{}')",
-            [time],
-        )?;
+                "INSERT INTO audit_events(event_id,time,actor,action,target,outcome,reason,versions)
+                 VALUES ('general',?1,'fixture','gateway.refuse','general','deny','','{}'),
+                        ('gateway',?1,'fixture','gateway.call','gateway','success','','{}')",
+                [time],
+            )?;
             tx.execute(
-            "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
-             VALUES ('fixture','test','demo',?,100,0,0,'success')",
-            [time],
-        )?;
+                "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
+                 VALUES ('fixture','test','demo',?1,100,0,0,'success'),
+                        ('fixture','test','demo',?1,100,0,0,'pending'),
+                        ('fixture','test','demo',?2,100,0,0,'pending')",
+                [time, time + 2 * DAY],
+            )?;
             Ok::<_, rusqlite::Error>(())
         })
         .unwrap();
@@ -566,14 +568,13 @@ async fn worker_prunes_an_idle_instance_using_the_effective_windows() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (events, _, calls) = audit_rows(&state);
-            if calls.is_empty() {
-                assert_eq!(events, ["general"]);
+            if calls == ["interrupted"] && events == ["general"] {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("idle maintenance did not prune settled gateway calls");
+    .expect("startup must recover interrupted calls and prune only expired history");
     child.stop().await;
 }
