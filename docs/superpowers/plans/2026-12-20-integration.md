@@ -23,10 +23,10 @@
 Tasks marked complete here describe software checks only. The [approval matrix](../../proofs/RESULTS.md) and [owner decisions](../../proofs/DECISIONS.md) track live acceptance separately.
 
 - All ten proofs are registered. The offline suite checks report completeness, duplicate and reassigned paths, secret leak detection and evidence for delayed VM creation.
-- [Control tests](../../../server/tests/control.rs) cover startup with a missing runtime ID, a late VM, conflicting provider publication, local external workloads and server quarantine. The provider test inserts the committed launch reservation directly. A live concurrent launch still needs verification.
+- [Control tests](../../../server/tests/control.rs) cover startup with a missing runtime ID, a late VM, conflicting provider publication, local external workloads and server quarantine. One provider test checks a committed reservation directly. Another pauses a simulated create while conflicting and compatible providers are published. Live concurrency still requires verification.
 - [Gateway tests](../../../server/src/control/gateway/tests.rs) exercise a loopback HTTP provider and real listener pair. They check token isolation, model mapping, stream revocation and accounting. The production client requires HTTPS.
 - [Auth tests](../../../server/tests/auth.rs) verify credential invalidation across restore. [Client smoke tests](../../../scripts/smoke.py) cover both modes, binary transfers, foreign WebSocket refusal and disabling a running workload.
-- [Browser tests](../../../web/tests/dashboard.spec.ts) use API fixtures. [Embedded smoke](../../../web/smoke.mjs) uses the compiled server in demo mode. The production SDK contract and 30-minute real terminal test require virtualization.
+- [Browser tests](../../../web/tests/dashboard.spec.ts) use API fixtures. [Embedded smoke](../../../web/smoke.mjs) uses the compiled server in demo mode. The production SDK contract and 30-minute real terminal test require virtualization. Use the [live acceptance guide](../../developer-guide/live-acceptance.md).
 
 ## Review focus
 
@@ -62,20 +62,22 @@ Use the paths below to separate changes. Within each task write the named regres
 
 **Files** — `server/runtime/src/lib.rs`, `server/src/lib.rs`, `server/tests/control.rs`.
 
-- [ ] Test `one_slot` with a barrier before two reservations, expecting one successful launch. In `interrupted_launch` return unknown inventory after creation, reopen the DB and assert neither port nor capacity is reusable. Confirm stopped inventory releases CPU and retains disk.
+- [x] Pause `one_slot` during the first create and submit a competing start, expecting one successful launch. In `interrupted_launch` reopen the DB before the runtime reports a late creation and assert neither port nor capacity is reusable. Confirm stopped inventory releases CPU and retains disk.
 - [x] Implement inventory, image operations and managed `create(&LaunchConfig)` and `start(id, Some(&config))` on both adapters. Preserve local external configuration via `start(id, None)`. Test unknown workloads are quarantined only in server mode.
 - [x] Persist template and policy versions, grants, caps and launch intent before SDK work. Compile mandatory restrictions first. Recheck live grants before activation. Run reconciliation on startup and periodically, including idle and lifetime stops.
-- [ ] Run `cargo test -p msb-runtime -p msb-server`. Commit after the deterministic adapter tests pass. Repeat the runtime contract on KVM for live acceptance.
+- [x] Run `cargo test -p msb-runtime -p msb-server`. Commit after the deterministic adapter tests pass.
+- [ ] Repeat the runtime contract on KVM for live acceptance.
 
 ### 4. Enforce gateway and secret boundaries
 
 **Files** — `server/src/control/gateway.rs`, `server/src/lib.rs`, `server/src/control/gateway/tests.rs`.
 
-- [ ] Test `provider_during_start` by pausing a launch, adding a reachable host and asserting activation fails without consuming a generation. Repeat with an unreachable host, expecting publication and a compatible recheck.
-- [ ] In `split_echo` return a synthetic key split at each byte offset from a fake provider. Assert no full key in bytes sent, logs or errors. Test concurrent quota exhaustion, absent usage, conformance drift and mid-stream revocation.
+- [x] In `provider_publication_during_create_rechecks_the_network_generation`, pause a launch and try to enable a reachable provider. Confirm the refusal preserves the generation. Publish an unreachable provider and confirm the compatible launch records the new generation.
+- [x] In `split_echo` feed the streaming decoder a synthetic provider key split at each byte offset. Assert that the completed frame is rejected with a safe error. Test concurrent quota exhaustion, absent usage, conformance drift and mid-stream revocation.
 - [x] Wire model probes, encrypted write-only provider keys, port ownership and per-start tokens to the gateway. Use transactional reservation, bounded upstream requests, streaming usage and cancellation. Require the strict OpenCode template for the built-in flow.
-- [ ] Test secret rotation leaves the running version intact and stop or interrupted launch clears runtime bindings. Validate destinations against policy. Expose metadata only.
-- [ ] Run `cargo test -p msb-server` against fake upstreams. Commit gateway and secret operations separately. Require P0-1, P0-3, P0-5 and P1-7 evidence before claiming live coverage.
+- [x] Test that rotation leaves the running secret version intact and that normal stops and recovery clear simulated runtime bindings. Validate destinations against policy. Expose metadata only.
+- [x] Run `cargo test -p msb-server` against fake upstreams. Commit gateway and secret operations separately.
+- [ ] Require P0-1, P0-3, P0-5 and P1-7 evidence before claiming live coverage. Inspect received bytes, logs and errors for leaked credentials.
 
 ### 5. Exercise the same workload through both clients
 
@@ -83,15 +85,16 @@ Use the paths below to separate changes. Within each task write the named regres
 
 - [x] Test foreign owner access to terminal, files and logs, including a direct WebSocket handshake. Expect refusal before SDK access. Test a binary upload round trip and a 132 × 43 terminal resize.
 - [x] Implement the guest I/O contract, instance-scoped CLI credentials with mode 0600, lifecycle commands and administrative operations. Confirm an instance switch sends no existing bearer credential to a new origin.
-- [ ] Implement Overview, Sandboxes, Images and Models plus the role-appropriate management pages from section 6.10. Embed the compiled assets. Test policy editor round trips, write-only forms and user-scoped image associations.
-- [ ] In a browser test delay instance A's overview, switch to B, resolve A's response and assert only B's rows remain and A's terminal is closed. Cover sign-in, start, terminal, theme and accessibility in both modes.
-- [ ] Run `cargo test -p msbctl -p msb-server`. In `web/` run `npm ci`, `npm test`, `npm run build` and `npm run test:browser` with the test service. Commit each client after its checks pass. Verify the 30-minute idle terminal on a live host separately.
+- [x] Implement Overview, Sandboxes, Images and Models plus the role-appropriate management pages from section 6.10. Embed the compiled assets. Test policy editor round trips, write-only forms and user-scoped image associations.
+- [x] In a browser test delay instance A's overview, switch to B, resolve A's response and assert only B's rows remain and A's terminal is closed. Cover sign-in, start, terminal, theme and accessibility in both modes.
+- [x] Run `cargo test -p msbctl -p msb-server`. In `web/` run `npm ci`, `npm test`, `npm run build` and `npx playwright test --workers=1` with the test service. Commit each client after its checks pass.
+- [ ] Verify the 30-minute idle terminal on a live host separately.
 
 ### 6. Verify restore and release
 
 **Files** — `server/src/main.rs`, `server/tests/auth.rs`, `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `README.md`.
 
-- [ ] Test `restore_after_revocation` by issuing credentials, taking a backup, revoking them and restoring. Assert all old sessions and tokens fail, the password can sign in afresh and unmatched inventory is quarantined.
+- [x] Test `restore_after_revocation` by issuing credentials, taking a backup, revoking them and restoring. Assert all old sessions and tokens fail, the password can sign in afresh and unmatched inventory is quarantined.
 - [x] Implement online SQLite backup and offline restore with credential generation advancement. Document service-account isolation, TLS proxy configuration, encrypted runtime storage, separate master key recovery and excluded sandbox disks.
-- [ ] Build web assets first, then run `cargo test --workspace --locked` and `cargo build --release --workspace --locked`. Require zero failures and working embedded assets. Commit the release wiring.
+- [x] Build web assets first, then run `cargo test --workspace --locked` locally and `cargo build --release --workspace --locked` in CI. Require zero failures and working embedded assets. Commit the release wiring.
 - [ ] Verify Linux x86_64, Linux arm64 and macOS arm64 artifacts on target hosts. Record proof results and unresolved gates alongside the clean-install OpenCode and revocation tests. Keep optional remote-local linking separate from first-release instance switching.
