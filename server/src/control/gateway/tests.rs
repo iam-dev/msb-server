@@ -259,6 +259,7 @@ impl LoopbackGateway {
             vault,
             trusted: AtomicBool::new(true),
             operations: Default::default(),
+            template_writes: Default::default(),
             gateway: Gateway {
                 leases: Mutex::default(),
                 client: Some(client.clone()),

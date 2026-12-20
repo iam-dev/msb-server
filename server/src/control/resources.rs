@@ -69,7 +69,7 @@ async fn add(
     Extension(Kind(k)): Extension<Kind>,
     Json(v): Json<Value>,
 ) -> Reply {
-    change(&c, &cred, k, None, Some(v))
+    change(&c, &cred, k, None, Some(v)).await
 }
 async fn update(
     Extension(c): Extension<C>,
@@ -78,7 +78,7 @@ async fn update(
     Path(id): Path<String>,
     Json(v): Json<Value>,
 ) -> Reply {
-    change(&c, &cred, k, Some(id), Some(v))
+    change(&c, &cred, k, Some(id), Some(v)).await
 }
 async fn drop_record(
     Extension(c): Extension<C>,
@@ -86,15 +86,20 @@ async fn drop_record(
     Extension(Kind(k)): Extension<Kind>,
     Path(id): Path<String>,
 ) -> Reply {
-    change(&c, &cred, k, Some(id), None)
+    change(&c, &cred, k, Some(id), None).await
 }
-fn change(
+async fn change(
     c: &C,
     cred: &Credential,
     k: &'static str,
     id: Option<String>,
     input: Option<Value>,
 ) -> Reply {
+    let _guard = if k == "templates" {
+        Some(c.template_writes.lock().await)
+    } else {
+        None
+    };
     c.app.store.write(|tx| {
         let p = &recheck(c, tx, cred)?;
         admin(p)?;
@@ -245,23 +250,30 @@ pub(super) fn valid_name(s: &str) -> bool {
 }
 fn valid_env(s: &str) -> bool {
     !s.is_empty()
+        && !matches!(
+            s,
+            "MSB_GATEWAY_URL" | "MSB_GATEWAY_TOKEN" | "MSB_OPENCODE_GATEWAY_TOKEN"
+        )
         && !s.as_bytes()[0].is_ascii_digit()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 fn allowed(policy: &Value, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
     for r in policy["rules"].as_array().into_iter().flatten() {
-        if !matches!(num(r, "port"), 0 | 443) {
+        // The credential is sent over HTTPS. A UDP rule cannot admit or deny it.
+        if r["protocol"] == "udp" || !matches!(num(r, "port"), 0 | 443) {
             continue;
         }
-        let h = text(r, "host");
-        if h.eq_ignore_ascii_case(host)
-            || h.strip_prefix('*')
-                .is_some_and(|suffix| host.ends_with(suffix))
-            || matches!(h, "public" | "group:public" | "*")
+        let h = text(r, "host").to_ascii_lowercase();
+        if h.strip_prefix("domain:").unwrap_or(&h) == host
+            || h.strip_prefix("*.")
+                .or_else(|| h.strip_prefix("suffix:"))
+                .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
+            || matches!(h.as_str(), "public" | "group:public" | "*" | "any")
         {
             return r["action"] == "allow";
         }
-        if r["action"] == "deny" && !domain(h) {
+        if r["action"] == "deny" && !domain(&h) {
             return false;
         }
     }
@@ -270,13 +282,16 @@ fn allowed(policy: &Value, host: &str) -> bool {
 pub(super) fn bindings(db: &Connection, t: &Value, policy: &Value) -> Result<Vec<Value>> {
     let mut bindings = vec![];
     let mut vars = std::collections::HashSet::new();
+    let blocked = providers(db)?;
     for id in strings(&t["secret_ids"]) {
         let s = get(db, "secrets", id)?;
-        if !strings(&s["hosts"]).all(|host| allowed(policy, host)) {
+        if !strings(&s["hosts"]).all(|host| {
+            !blocked.iter().any(|h| h.eq_ignore_ascii_case(host)) && allowed(policy, host)
+        }) {
             return Err(Fault::bad("secret destination denied by policy"));
         }
         let env = text(&s, "env");
-        if !vars.insert(env.to_owned()) || t["env"].get(env).is_some() {
+        if !valid_env(env) || !vars.insert(env.to_owned()) || t["env"].get(env).is_some() {
             return Err(Fault::bad("duplicate environment variable"));
         }
         bindings.push(s);
@@ -300,10 +315,29 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
     let fields = match k {
         "templates" => {
             if text(v, "image").is_empty()
-                || !(1..=256).contains(&num(v, "cpu"))
+                || !(1..=255).contains(&num(v, "cpu"))
                 || !(64..=1048576).contains(&num(v, "memory_mb"))
             {
                 return Err(Fault::bad("invalid image or resources"));
+            }
+            for timer in ["idle_seconds", "lifetime_seconds"] {
+                if v.get(timer).is_some_and(|x| x.as_u64().is_none()) {
+                    return Err(Fault::bad("timeouts must be nonnegative whole seconds"));
+                }
+            }
+            if let Some(command) = v.get("command") {
+                let args = command
+                    .as_array()
+                    .ok_or_else(|| Fault::bad("expected a startup argument array"))?;
+                if args
+                    .iter()
+                    .any(|arg| arg.as_str().is_none_or(|s| s.contains('\0')))
+                    || args
+                        .first()
+                        .is_some_and(|s| s.as_str().is_none_or(str::is_empty))
+                {
+                    return Err(Fault::bad("invalid startup command"));
+                }
             }
             if !flexible
                 && !text(v, "image")
@@ -319,10 +353,10 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
                 get(db, "models", id)?;
             }
             if let Some(env) = v.get("env") {
-                if !env
-                    .as_object()
-                    .is_some_and(|o| o.iter().all(|(k, x)| valid_env(k) && x.is_string()))
-                {
+                if !env.as_object().is_some_and(|o| {
+                    o.iter()
+                        .all(|(k, x)| valid_env(k) && x.as_str().is_some_and(|s| !s.contains('\0')))
+                }) {
                     return Err(Fault::bad("invalid environment"));
                 }
             }

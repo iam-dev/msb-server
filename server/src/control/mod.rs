@@ -83,6 +83,7 @@ struct Control {
     vault: Vault,
     trusted: AtomicBool,
     operations: tokio::sync::Mutex<()>,
+    template_writes: tokio::sync::Mutex<()>,
     gateway: gateway::Gateway,
 }
 fn now() -> u64 {
@@ -148,6 +149,7 @@ pub async fn routes(
         vault: Vault::new(key)?,
         trusted: AtomicBool::new(false),
         operations: Default::default(),
+        template_writes: Default::default(),
         gateway,
     });
     if let Err(e) = reconcile(&c).await {

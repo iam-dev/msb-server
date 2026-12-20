@@ -464,3 +464,69 @@ async fn unrecognized_running_inventory_is_quarantined_only_on_the_server() {
         }
     }
 }
+
+#[tokio::test]
+async fn launch_contract_refuses_malformed_settings_and_gateway_variable_collisions() {
+    let d = Demo::new().await;
+    let template = d.template().await;
+    let path = format!("/templates/{}", template["id"].as_str().unwrap());
+    for (field, invalid) in [
+        ("command", json!("echo")),
+        ("command", json!(["", "arg"])),
+        ("command", json!(["echo", 17])),
+        ("command", json!(["echo", "a\0b"])),
+        ("env", json!({"MSB_GATEWAY_URL":"wrong"})),
+        ("env", json!({"MSB_GATEWAY_TOKEN":"wrong"})),
+        ("env", json!({"MSB_OPENCODE_GATEWAY_TOKEN":"wrong"})),
+        ("env", json!({"ENV":"a\0b"})),
+        ("idle_seconds", json!(-1)),
+        ("lifetime_seconds", json!("60")),
+        ("cpu", json!(256)),
+    ] {
+        let mut updated = template.clone();
+        updated[field] = invalid;
+        assert_eq!(d.call("PUT", &path, updated).await.0, 400, "{field}");
+    }
+    let body = json!({"name":"credential","env":"MSB_GATEWAY_TOKEN","hosts":["private.example.org"],"value":"fixture"});
+    assert_eq!(d.call("POST", "/secrets", body).await.0, 400);
+}
+
+#[tokio::test]
+async fn secret_bindings_require_a_permitted_https_connection() {
+    let d = Demo::new().await;
+    let mut template = d.template().await;
+    let secret = d.post("/secrets", json!({"name":"credential","env":"ACCESS","hosts":["private.example.org"],"value":"fixture"})).await;
+    template["secret_ids"] = json!([secret["id"]]);
+    let policy = format!("/policies/{}", template["policy_id"].as_str().unwrap());
+    let path = format!("/templates/{}", template["id"].as_str().unwrap());
+    let rules =
+        json!([{"action":"allow","host":"private.example.org","port":443,"protocol":"udp"}]);
+    d.ok(
+        "PUT",
+        &policy,
+        json!({"name":"internal","default":"deny","rules":rules}),
+    )
+    .await;
+    assert_eq!(d.call("PUT", &path, template.clone()).await.0, 400);
+    let rules =
+        json!([{"action":"allow","host":"private.example.org","port":443,"protocol":"tcp"}]);
+    d.ok(
+        "PUT",
+        &policy,
+        json!({"name":"internal","default":"deny","rules":rules}),
+    )
+    .await;
+    d.ok("PUT", &path, template.clone()).await;
+    d.post("/providers",json!({"name":"provider","url":"https://private.example.org","enabled":true,"key":"fixture"})).await;
+    assert_eq!(d.call("PUT", &path, template.clone()).await.0, 400);
+    assert_eq!(
+        d.call(
+            "POST",
+            "/sandboxes",
+            json!({"template_id":template["id"],"name":"test"})
+        )
+        .await
+        .0,
+        400
+    );
+}
