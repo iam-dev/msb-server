@@ -11,6 +11,7 @@ use crate::harness::{Expected, ProofReport};
 use crate::host::ProofCx;
 
 mod p0_1_gateway_port;
+mod p0_3_identity;
 mod p0_4_rule_precedence;
 
 pub enum FixtureNeed {
@@ -108,8 +109,8 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: true,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
-            expected: no_expected,
-            run: stub!("P0-3"),
+            expected: p0_3_identity::expected,
+            run: |cx| Box::pin(p0_3_identity::run(cx)),
         },
         ProofDef {
             id: "P0-4",

@@ -68,7 +68,7 @@ impl std::fmt::Debug for Hit {
 }
 
 #[derive(Clone, Copy)]
-struct Peer(SocketAddr);
+pub(crate) struct Peer(pub SocketAddr);
 
 thread_local! {
     /// The port of the listener whose `respond` is running; read by `ok_marker`.
