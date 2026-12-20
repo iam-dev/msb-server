@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::stream;
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::validate::{
     file_size, guest_path, normalize_ref, repository_digest, resources, terminal_size,
@@ -50,9 +50,49 @@ mod tests {
 #[derive(Default)]
 pub struct FakeRuntime {
     state: Arc<Mutex<State>>,
+    create_pause: PausePoint,
+    list_images_pause: PausePoint,
+}
+
+struct Pause {
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Default)]
+struct PausePoint(Mutex<Option<Pause>>);
+
+impl PausePoint {
+    async fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *self.0.lock().await = Some(Pause {
+            entered,
+            resume: paused,
+        });
+        (wait, resume)
+    }
+
+    async fn wait(&self) {
+        let pause = self.0.lock().await.take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.resume.await;
+        }
+    }
 }
 
 impl FakeRuntime {
+    /// Pause the next create before it adds a sandbox to inventory.
+    pub async fn pause_next_create(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.create_pause.arm().await
+    }
+
+    /// Pause the next image listing before it reads the catalog.
+    pub async fn pause_next_list_images(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.list_images_pause.arm().await
+    }
+
     /// Simulate an unavailable credential store across stop and reconciliation.
     pub async fn set_cleanup_unavailable(&self, unavailable: bool) {
         self.state.lock().await.cleanup_unavailable = unavailable;
@@ -148,6 +188,7 @@ impl Runtime for FakeRuntime {
 
     async fn create(&self, config: &LaunchConfig) -> Result<SandboxInfo> {
         resources(config)?;
+        self.create_pause.wait().await;
         let mut state = self.state.lock().await;
         if state.sandboxes.contains_key(&config.name) {
             return Err(RuntimeError::Conflict("sandbox already exists".into()));
@@ -246,6 +287,7 @@ impl Runtime for FakeRuntime {
     }
 
     async fn list_images(&self) -> Result<Vec<ImageInfo>> {
+        self.list_images_pause.wait().await;
         let state = self.state.lock().await;
         Ok(state
             .images

@@ -3,10 +3,12 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use futures_util::FutureExt;
 use msb_runtime::FakeRuntime;
 use msb_server::{AppState, Mode, app, control};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 
 struct Demo {
@@ -91,7 +93,8 @@ impl Demo {
 }
 #[tokio::test]
 async fn one_slot_then_stop_restart_and_delete() {
-    let d = Demo::new().await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
     let template = d.template().await;
     d.ok("PUT", "/settings", json!({"max_sandboxes":1})).await;
     let start = |name: &str| {
@@ -101,10 +104,31 @@ async fn one_slot_then_stop_restart_and_delete() {
             json!({"name":name,"template_id":template["id"]}),
         )
     };
-    let (a, b) = tokio::join!(start("one"), start("two"));
-    let (ok, bad) = if a.0.is_success() { (a, b) } else { (b, a) };
+    let (entered, resume) = runtime.pause_next_create().await;
+    let competing_request = async {
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("launch did not reach runtime create")
+            .unwrap();
+        let pending = d.get("/sandboxes").await;
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        assert_eq!(pending[0]["state"], "starting");
+        assert_eq!(d.get("/overview").await["reserved_cpu"], 1);
+
+        let mut second = std::pin::pin!(start("two"));
+        // Poll while the first launch holds the reservation. The second request
+        // can reject immediately or wait for the in-flight launch to finish.
+        let reply = second.as_mut().now_or_never();
+        resume.send(()).unwrap();
+        match reply {
+            Some(reply) => reply,
+            None => second.await,
+        }
+    };
+    let (ok, bad) = tokio::join!(start("one"), competing_request);
     assert_eq!(bad.0, 409, "{bad:?}");
     assert_eq!(ok.1["state"], "running");
+    assert_eq!(d.get("/sandboxes").await.as_array().unwrap().len(), 1);
     let path = format!("/sandboxes/{}", ok.1["id"].as_str().unwrap());
     assert_eq!(d.get("/overview").await["reserved_cpu"], 1);
     d.ok("PUT", &format!("{path}/files?path=/tmp/a"), json!("hello"))
@@ -131,7 +155,8 @@ async fn one_slot_then_stop_restart_and_delete() {
 }
 #[tokio::test]
 async fn write_only_and_destination_validation() {
-    let d = Demo::new().await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
     let secret=d.post("/secrets",json!({"name":"private","env":"ACCESS","hosts":["private.example.org"],"value":"example-credential"})).await;
     assert!(secret.get("value").is_none());
     for route in ["/secrets", "/audit"] {
@@ -152,22 +177,34 @@ async fn write_only_and_destination_validation() {
     let b = d
         .post("/sandboxes", json!({"template_id":tpl["id"],"name":"test"}))
         .await;
+    let secret_id = secret["id"].as_str().unwrap();
+    let runtime_id = b["runtime_id"].as_str().unwrap();
+    assert_eq!(b["secret_versions"][secret_id], 1);
     let provider = json!({"name":"demo","url":"https://private.example.org","key":"provider-credential","enabled":true});
     assert_eq!(d.call("POST", "/providers", provider).await.0, 409);
     assert!(d.get("/providers").await.as_array().unwrap().is_empty());
     let secret_path = format!("/secrets/{}", secret["id"].as_str().unwrap());
-    d.ok(
+    let rotated = d.ok(
         "PUT",
         &secret_path,
         json!({"name":"private","env":"ACCESS","hosts":["private.example.org"],"value":"rotated"}),
     )
     .await;
-    assert_eq!(d.get("/sandboxes").await[0]["outdated"], true);
+    assert_eq!(rotated["version"], 2);
+    assert!(rotated.get("value").is_none());
+    let running = &d.get("/sandboxes").await[0];
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["generation"], b["generation"]);
+    assert_eq!(running["secret_versions"][secret_id], 1);
+    assert_eq!(running["outdated"], true);
+    assert!(runtime.has_bindings(runtime_id).await);
     assert_eq!(
         d.post("/sandboxes/restart-outdated", Value::Null).await,
         json!([b["id"]])
     );
-    assert_eq!(d.get("/sandboxes").await[0]["outdated"], false);
+    let restarted = &d.get("/sandboxes").await[0];
+    assert_eq!(restarted["secret_versions"][secret_id], 2);
+    assert_eq!(restarted["outdated"], false);
 }
 
 #[tokio::test]
@@ -421,6 +458,77 @@ async fn provider_during_start_checks_the_reserved_policy_before_publishing() {
     assert_eq!(published["enabled"], true);
     assert_eq!(generation(), 1);
     assert_eq!(d.get("/providers").await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn provider_publication_during_create_rechecks_the_network_generation() {
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let template = d.template().await;
+    let policy = format!("/policies/{}", template["policy_id"].as_str().unwrap());
+    d.ok(
+        "PUT",
+        &policy,
+        json!({
+            "name":"internal", "default":"deny",
+            "rules":[{"action":"allow", "host":"reachable.example.org", "port":443}]
+        }),
+    )
+    .await;
+    let generation = || {
+        d.state
+            .store
+            .read::<_, rusqlite::Error>(|db| {
+                db.query_row("SELECT version FROM network_epoch", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+            })
+            .unwrap()
+    };
+    let provider = |domain: &str| {
+        json!({
+            "name":"Test","url":format!("https://{domain}/v1"),"key":"fixture-key","enabled":true
+        })
+    };
+    let (entered, resume) = runtime.pause_next_create().await;
+    let launch = d.post(
+        "/sandboxes",
+        json!({"template_id":template["id"],"name":"pending"}),
+    );
+    let publish = async {
+        entered.await.unwrap();
+        let rows = d.get("/sandboxes").await;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        let pending = &rows[0];
+        assert_eq!(pending["state"], "starting");
+        assert!(pending["runtime_id"].is_null());
+        let initial_generation = generation();
+        assert_eq!(pending["launch_network_generation"], initial_generation);
+
+        let (status, error) = d
+            .call("POST", "/providers", provider("reachable.example.org"))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["affected"], json!([pending["id"]]));
+        assert_eq!(generation(), initial_generation);
+        assert_eq!(d.get("/providers").await, json!([]));
+
+        let published = d.post("/providers", provider("isolated.example.org")).await;
+        assert_eq!(published["enabled"], true);
+        assert_eq!(generation(), initial_generation + 1);
+        resume.send(()).unwrap();
+        (pending["id"].clone(), initial_generation)
+    };
+    let (active, (id, initial_generation)) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(launch, publish)
+    })
+    .await
+    .expect("launch and provider publication did not complete");
+    assert_eq!(active["id"], id);
+    assert_eq!(active["state"], "running");
+    assert_eq!(active["outdated"], false);
+    assert_eq!(active["launch_network_generation"], initial_generation);
+    assert_eq!(active["network_generation"], initial_generation + 1);
 }
 
 #[tokio::test]
@@ -825,13 +933,13 @@ async fn image_cache_protects_template_digests_and_oci_aliases() {
 
 #[tokio::test]
 async fn image_associations_follow_template_grants_and_sandbox_ownership() {
-    async fn request(
+    async fn send(
         router: &Router,
         method: &str,
         path: &str,
         body: Value,
         session: Option<&(String, String)>,
-    ) -> (Option<String>, Value) {
+    ) -> axum::response::Response {
         let mut req = Request::builder()
             .method(method)
             .uri(format!("/api/v1{path}"))
@@ -842,7 +950,17 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
             req = req.header("cookie", cookie).header("x-csrf-token", csrf);
         }
         let req = req.body(Body::from(body.to_string())).unwrap();
-        let res = router.clone().oneshot(req).await.unwrap();
+        router.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn request(
+        router: &Router,
+        method: &str,
+        path: &str,
+        body: Value,
+        session: Option<&(String, String)>,
+    ) -> (Option<String>, Value) {
+        let res = send(router, method, path, body, session).await;
         let (parts, body) = res.into_parts();
         let body = to_bytes(body, 1024 * 1024).await.unwrap();
         assert!(
@@ -875,15 +993,10 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
         .store
         .init_admin("admin", "a sufficiently long password", false)
         .unwrap();
-    let routes = control::routes(
-        state.clone(),
-        Arc::new(FakeRuntime::default()),
-        true,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    let runtime = Arc::new(FakeRuntime::default());
+    let routes = control::routes(state.clone(), runtime.clone(), true, false, None)
+        .await
+        .unwrap();
     let router = app(state, routes);
     let admin = login(&router, "admin").await;
     let (_, operator) = request(
@@ -958,6 +1071,21 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
         assert_eq!(row["templates"], json!(["granted-template"]));
         assert_eq!(row["sandboxes"], json!(["owned-guest"]));
     }
+
+    let (entered, resume) = runtime.pause_next_list_images().await;
+    let listing = send(&router, "GET", "/images", Value::Null, Some(&admin));
+    let revoke = async {
+        entered.await.unwrap();
+        let logout = send(&router, "POST", "/logout", Value::Null, Some(&admin)).await;
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+        resume.send(()).unwrap();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(listing, revoke)
+    })
+    .await
+    .expect("image listing and logout did not complete");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
