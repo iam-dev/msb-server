@@ -149,6 +149,14 @@ def run(directory, mode, binaries):
             access = json.loads(cli('sandbox', 'show', guest_id))['last_admin_access']
             assert access['by'] == 'admin' and access['action'] == 'files.read'
             cli('instance', mode)
+            cli('sandbox', 'logs', guest_id)
+            cli('instance', 'guest')
+            access = json.loads(cli('sandbox', 'show', guest_id))['last_admin_access']
+            assert access['by'] == 'admin' and access['action'] == 'sandbox.logs', access
+            assert json.loads(cli('sandbox', 'gateway-refusals', guest_id)) == []
+            cli('sandbox', 'gateway-refusals', box, fail=404)
+            cli('instance', mode)
+            assert json.loads(cli('sandbox', 'gateway-refusals', guest_id)) == []
             assert sorted(post(stop_user, None)) == sorted([guest_id, guest_other])
             assert post(stop_user, None) == []
             assert json.loads(cli('sandbox', 'show', box))['state'] == 'running'
@@ -179,6 +187,7 @@ def run(directory, mode, binaries):
             assert outcome['affected'] == [guest_id], outcome
             assert json.loads(cli('sandbox', 'show', guest_id))['state'] == 'stopped'
         else:
+            assert json.loads(cli('sandbox', 'gateway-refusals', box)) == []
             cli('api', 'POST', 'users/local/stop-sandboxes', fail=404)
             cli('api', 'GET', 'quotas', fail=404)
         cli('sandbox', 'stop', box)

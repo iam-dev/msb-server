@@ -21,6 +21,14 @@ GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,errors:number,h
 - Outside demo mode, creating a model on an enabled provider triggers an authenticated conformance check that can incur charges. A failed check still returns the created model with `enforceable: false` and a safe `probe_reason`. Use `POST /models/{id}/probe` for a manual check. Create the model without a hard cap, verify conformance and then set its limit. An upstream usage overrun invalidates previous conformance.
 - To disable a provider without the master key, keep its name and URL unchanged, omit the key and set `enabled` to false. The encrypted credential is preserved. Re-enabling requires a working key.
 
+## Sandbox logs
+
+`GET /sandboxes/{id}/logs` returns plain-text runtime output. When an administrator reads another owner's logs, the server records the audit event and updates the owner's `last_admin_access` notice together.
+
+`GET /sandboxes/{id}/gateway-refusals` returns up to 50 retained gateway denials for the sandbox and its current owner, ordered by descending time and insertion order. Each object contains only `time` in Unix seconds and a server-defined `reason`. Unknown reasons use a generic refusal message. An empty array indicates that no matching events were retained.
+
+The current owner and administrators can read refusal history, including for stopped sandboxes. The server returns HTTP 404 for deleted sandboxes and for authenticated users outside that sandbox's access scope. Refusal history follows audit retention.
+
 ## Bulk sandbox operations
 
 - `POST /users/{id}/stop-sandboxes` is available to administrators in server mode. It requests stops for the user's active or unconfirmed managed sandboxes and cancels their gateway sessions. The account stays active if it was active before the request. Stopped sandboxes and their data are retained, and subsequent starts follow the usual admission checks. If a stop cannot be confirmed, the service keeps the stop intent and reconciles it with runtime inventory.

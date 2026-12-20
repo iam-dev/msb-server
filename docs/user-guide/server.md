@@ -40,6 +40,14 @@ binds to IPv4 loopback and has no account administration.
    policy until it stops. Stop and start it in demo mode to apply the new version.
    Deletion requires stopping first and removes the workspace.
 
+## Sandbox logs
+
+Open the **Logs** tab in a sandbox's details to see runtime output and the
+server's recent **Gateway refusals** separately. The refresh toggle controls
+both views. Owners and administrators can still see retained refusals after a
+sandbox stops. When an administrator reads another owner's runtime logs, the
+owner can see that access in the sandbox details.
+
 ## Team mode
 
 Use a different directory and a fresh admin password. Run the server as an
@@ -145,6 +153,8 @@ msbctl overview
 msbctl templates
 msbctl sandbox create example TEMPLATE_ID
 msbctl sandbox list
+msbctl sandbox logs SANDBOX_ID
+msbctl sandbox gateway-refusals SANDBOX_ID
 msbctl cp README.md SANDBOX_ID:/tmp/README.md
 msbctl term SANDBOX_ID
 msbctl sandbox stop SANDBOX_ID
@@ -159,6 +169,9 @@ applies to one command. The private config file defaults to
 like a password. For [API operations](../api.md) use paths relative to
 `/api/v1` and pass sensitive JSON on standard input with `--json -`.
 In the terminal Ctrl+] detaches.
+
+`msbctl sandbox gateway-refusals SANDBOX_ID` prints a JSON array with a Unix
+timestamp and server-defined reason for each retained refusal, newest first.
 
 `msbctl logout` clears the selected instance's local credential before it
 tries to revoke a CLI-issued token on the server. If revocation fails, the

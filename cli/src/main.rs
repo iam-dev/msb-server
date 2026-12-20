@@ -122,6 +122,10 @@ enum Sandbox {
     Logs {
         id: String,
     },
+    /// Show recent gateway refusals for a sandbox.
+    GatewayRefusals {
+        id: String,
+    },
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Config {
@@ -514,6 +518,11 @@ async fn main() -> Result<()> {
             Sandbox::Start { id } => ("POST", format!("sandboxes/{}/start", segment(&id)?), None),
             Sandbox::Stop { id } => ("POST", format!("sandboxes/{}/stop", segment(&id)?), None),
             Sandbox::Logs { id } => ("GET", format!("sandboxes/{}/logs", segment(&id)?), None),
+            Sandbox::GatewayRefusals { id } => (
+                "GET",
+                format!("sandboxes/{}/gateway-refusals", segment(&id)?),
+                None,
+            ),
             Sandbox::Delete { id } => ("DELETE", format!("sandboxes/{}", segment(&id)?), None),
         },
     };
