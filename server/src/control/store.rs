@@ -9,10 +9,19 @@ pub fn migrate(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS resources(
  kind TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,
  sealed TEXT, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,id,version));
+ CREATE TABLE IF NOT EXISTS network_epoch(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL);
+ INSERT OR IGNORE INTO network_epoch VALUES(1,0);
  CREATE TABLE IF NOT EXISTS instances(id TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS refusals(actor TEXT,reason TEXT,time INTEGER);",
     )?;
     Ok(())
+}
+pub fn epoch(db: &Connection) -> Result<u64> {
+    Ok(db.query_row(
+        "SELECT version FROM network_epoch WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?)
 }
 pub fn records(db: &Connection, kind: &str) -> Result<Vec<Value>> {
     let mut s=db.prepare("SELECT body FROM resources r WHERE kind=? AND deleted=0 AND version=(SELECT max(version) FROM resources WHERE kind=r.kind AND id=r.id) ORDER BY rowid")?;

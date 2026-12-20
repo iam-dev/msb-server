@@ -4,7 +4,19 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["sdk"]
+sdk = ["msb-runtime/sdk"]
+
 [dependencies]
+msb-runtime = { path = "runtime", default-features = false }
+futures-util = "0.3"
+ring = "0.17"
+mime_guess = "2"
+sysinfo = {version = "0.37",default-features = false,features = ["system"]}
+reqwest = {version = "0.13",default-features=false,features=["rustls","json","stream"]}
+async-stream = "0.3"
+
 anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["ws"] }

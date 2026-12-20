@@ -1,6 +1,6 @@
 //! Protected operations shared by local mode and the service.
 use crate::{
-    AppState, Principal,
+    AppState, Credential, Principal,
     audit::{AuditEvent, record},
 };
 use axum::{
@@ -107,7 +107,7 @@ fn grant(p: &Principal, v: &Value) -> bool {
         || strings(&v["groups"]).any(|id| p.groups.iter().any(|g| g == id))
 }
 fn event(p: &Principal, action: &'static str, id: &str) -> AuditEvent {
-    AuditEvent::new(&p.id, action, id, "success", "")
+    AuditEvent::new(&p.username, action, id, "success", "")
 }
 fn runtime_error<E>(_: E) -> Fault {
     Fault::unavailable("runtime operation failed; check host readiness")
@@ -123,6 +123,10 @@ pub async fn routes(
     app.store.write(|tx| -> rusqlite::Result<()> {
         migrate(tx).map_err(|_| rusqlite::Error::InvalidQuery)?;
         gateway::migrate(tx)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS runtime_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),demo INTEGER NOT NULL);")?;
+        tx.execute("INSERT OR IGNORE INTO runtime_binding VALUES(1,?)",[demo])?;
+        let persisted:bool=tx.query_row("SELECT demo FROM runtime_binding WHERE singleton=1",[],|row|row.get(0))?;
+        if persisted!=demo {return Err(rusqlite::Error::InvalidParameterName("use separate data directories for demo and live runtimes".into()))}
         Ok(())
     })?;
     let c = Arc::new(Control {
@@ -135,14 +139,18 @@ pub async fn routes(
         operations: Default::default(),
         gateway,
     });
-    let bg = c.clone();
+    if let Err(e) = reconcile(&c).await {
+        tracing::warn!("initial inventory unavailable: {}", e.1);
+    }
+    let bg = Arc::downgrade(&c);
     tokio::spawn(async move {
         loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let Some(bg) = bg.upgrade() else { break };
             if let Err(e) = reconcile(&bg).await {
                 bg.trusted.store(false, Ordering::Release);
                 tracing::warn!("reconciliation: {}", e.1);
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     });
     let r = Router::new()
@@ -157,7 +165,10 @@ pub async fn routes(
         .route("/sandboxes/{id}/terminal", get(terminal))
         .route(
             "/sandboxes/{id}/files",
-            get(files).put(upload).delete(delete_file),
+            get(files)
+                .put(upload)
+                .delete(delete_file)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/images", get(images).post(pull).delete(remove_image))
         .route("/images/prune", post(prune))
@@ -168,4 +179,15 @@ pub async fn routes(
         .merge(resource_routes())
         .layer(Extension(c));
     Ok(Router::new().nest("/api/v1", r))
+}
+
+fn ready(c: &Control) -> Result<()> {
+    if !c.trusted.load(Ordering::Acquire) || c.app.store.needs_restore_reconciliation()? {
+        return Err(Fault::unavailable("runtime inventory unavailable"));
+    }
+    Ok(())
+}
+
+fn recheck(c: &Control, db: &Connection, cred: &Credential) -> Result<Principal> {
+    cred.recheck_in(&c.app, db).map_err(|_| Fault::deny())
 }

@@ -225,13 +225,48 @@ async fn run(
 }
 
 async fn application(state: AppState, options: &RunOptions, data_dir: &Path) -> Result<Router> {
-    let _ = (
-        options.demo,
-        &options.master_key_file,
-        &options.runtime_home,
-        data_dir,
-    );
-    Ok(app(state, Router::new()))
+    use std::sync::Arc;
+    let local = state.mode == Mode::Local;
+    let key = options
+        .master_key_file
+        .as_ref()
+        .map(std::fs::read)
+        .transpose()
+        .context("read master key")?;
+    let rt: Arc<dyn msb_runtime::Runtime> = if options.demo {
+        ensure!(
+            options.runtime_home.is_none(),
+            "demo does not use a runtime home"
+        );
+        Arc::new(msb_runtime::FakeRuntime::default())
+    } else {
+        #[cfg(feature = "sdk")]
+        {
+            ensure!(
+                !local || options.runtime_home.is_none(),
+                "local uses the operator's catalog"
+            );
+            let home = if local {
+                None
+            } else {
+                Some(
+                    options
+                        .runtime_home
+                        .clone()
+                        .unwrap_or_else(|| data_dir.join("runtime")),
+                )
+            };
+            Arc::new(msb_runtime::MicrosandboxRuntime::new(home)?)
+        }
+        #[cfg(not(feature = "sdk"))]
+        {
+            let _ = data_dir;
+            bail!("rebuild with the SDK or explicitly select --demo")
+        }
+    };
+    let extra =
+        msb_server::control::routes(state.clone(), rt, options.demo, local, key.as_deref()).await?;
+    Ok(app(state, extra).fallback(msb_server::web::dashboard))
 }
 
 fn data_directory(override_path: Option<PathBuf>, mode: Mode) -> Result<PathBuf> {

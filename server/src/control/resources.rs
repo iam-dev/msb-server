@@ -65,38 +65,39 @@ pub(super) async fn versions(
 }
 async fn add(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Extension(Kind(k)): Extension<Kind>,
     Json(v): Json<Value>,
 ) -> Reply {
-    change(&c, &p, k, None, Some(v))
+    change(&c, &cred, k, None, Some(v))
 }
 async fn update(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Extension(Kind(k)): Extension<Kind>,
     Path(id): Path<String>,
     Json(v): Json<Value>,
 ) -> Reply {
-    change(&c, &p, k, Some(id), Some(v))
+    change(&c, &cred, k, Some(id), Some(v))
 }
 async fn drop_record(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Extension(Kind(k)): Extension<Kind>,
     Path(id): Path<String>,
 ) -> Reply {
-    change(&c, &p, k, Some(id), None)
+    change(&c, &cred, k, Some(id), None)
 }
 fn change(
     c: &C,
-    p: &Principal,
+    cred: &Credential,
     k: &'static str,
     id: Option<String>,
     input: Option<Value>,
 ) -> Reply {
-    admin(p)?;
     c.app.store.write(|tx| {
+        let p = &recheck(c, tx, cred)?;
+        admin(p)?;
         let old = id
             .as_deref()
             .map(|id| get(tx, k, id))
@@ -160,7 +161,15 @@ fn change(
         }
         v["id"] = json!(id);
         v["version"] = json!(num(&old, "version") + 1);
+        let before = if k == "providers" {
+            providers(tx)?
+        } else {
+            vec![]
+        };
         append(tx, k, &v, sealed, deleted)?;
+        if k == "providers" && before != providers(tx)? {
+            tx.execute("UPDATE network_epoch SET version=version+1", [])?;
+        }
         record(
             tx,
             &event(
@@ -177,7 +186,7 @@ fn change(
         Ok(Json(v))
     })
 }
-fn definitely_denied(v: &Value, host: &str) -> bool {
+pub(super) fn definitely_denied(v: &Value, host: &str) -> bool {
     if strings(&v["blocked_hosts"]).any(|h| h == host) {
         return true;
     }
@@ -346,6 +355,13 @@ fn validate(db: &Connection, k: &str, v: &mut Value, flexible: bool) -> Result<(
             if !valid_name(text(v, "upstream")) {
                 return Err(Fault::bad("upstream model required"));
             }
+            for key in ["daily_limit", "request_limit"] {
+                if v.get(key)
+                    .is_some_and(|x| x.as_u64().is_none_or(|n| n > i64::MAX as u64))
+                {
+                    return Err(Fault::bad("invalid model limit"));
+                }
+            }
             if num(v, "daily_limit") > 0
                 && !gateway::enforceable(db, v, &get(db, "providers", text(v, "provider_id"))?)?
             {
@@ -404,11 +420,12 @@ pub(super) async fn read_settings(
 }
 pub(super) async fn update_settings(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Json(v): Json<Value>,
 ) -> Reply {
-    admin(&p)?;
     c.app.store.write(|tx| {
+        let p = recheck(&c, tx, &cred)?;
+        admin(&p)?;
         let mut s = settings(tx)?;
         for key in [
             "max_sandboxes",

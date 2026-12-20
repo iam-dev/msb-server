@@ -340,3 +340,6 @@ pub(crate) fn now() -> i64 {
 pub(crate) fn uuid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
+
+pub mod control;
+pub mod web;

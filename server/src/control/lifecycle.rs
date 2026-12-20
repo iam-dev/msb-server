@@ -18,12 +18,15 @@ fn totals(list: &[Value], owner: Option<&str>, except: &str) -> Capacity {
         .map(|b| capacity(b).held(text(b, "state")))
         .fold(Capacity::default(), |a, b| a + b)
 }
-fn providers(db: &Connection) -> Result<Vec<String>> {
-    records(db, "providers")?
+pub(super) fn providers(db: &Connection) -> Result<Vec<String>> {
+    let mut hosts = records(db, "providers")?
         .iter()
         .filter(|v| v["enabled"] == true)
         .map(provider_host)
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    hosts.sort_unstable();
+    hosts.dedup();
+    Ok(hosts)
 }
 fn model_for(db: &Connection, p: &Principal, t: &Value, choice: &str) -> Result<Value> {
     for id in strings(&t["models"]) {
@@ -115,6 +118,9 @@ fn reserve(
             "managed server launches, restarts, secrets and gateway require live proof approval",
         ));
     }
+    if !m.is_null() {
+        c.vault.reveal(tx, "providers", text(&m, "provider_id"))?;
+    }
     let blocked = providers(tx)?;
     let mut cfg = LaunchConfig {
         name: format!("msb-{id}"),
@@ -193,7 +199,7 @@ fn reserve(
         .collect();
     let b = json!({"id":id,"name":input["name"],"owner":who,"username":user.username,
  "template_id":tid,"template":t["name"],"template_version":t["version"],"runtime_name":cfg.name,"runtime_id":old["runtime_id"],
- "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,
+ "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,"network_generation":epoch(tx)?,"launch_network_generation":epoch(tx)?,
  "secret_versions":versions,"image":cfg.image,"model_id":m["id"],"model":m["name"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
  "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
  "generation":num(old,"generation")+1,"mounts":input["mounts"]});
@@ -220,7 +226,7 @@ fn outdated(db: &Connection, b: &Value) -> Result<bool> {
             }
         }
     }
-    Ok(json!(providers(db)?) != b["blocked_hosts"])
+    Ok(providers(db)?.iter().any(|h| !definitely_denied(b, h)))
 }
 fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
     authorize(p, &b)?;
@@ -263,23 +269,24 @@ pub(super) async fn detail(
 }
 pub(super) async fn create(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Json(v): Json<Value>,
 ) -> Reply {
     if !valid_name(text(&v, "name")) {
         return Err(Fault::bad("invalid name"));
     }
-    launch(&c, &p, &Uuid::new_v4().to_string(), Some(v)).await
+    launch(&c, &cred, &Uuid::new_v4().to_string(), Some(v)).await
 }
 pub(super) async fn start(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Path(id): Path<String>,
 ) -> Reply {
-    launch(&c, &p, &id, None).await
+    launch(&c, &cred, &id, None).await
 }
-async fn launch(c: &C, p: &Principal, id: &str, new: Option<Value>) -> Reply {
+async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply {
     let _guard = c.operations.lock().await;
+    let p = &cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     if !c.trusted.load(Ordering::Acquire) {
         return Err(Fault::unavailable("runtime inventory unavailable"));
     }
@@ -310,7 +317,13 @@ async fn launch(c: &C, p: &Principal, id: &str, new: Option<Value>) -> Reply {
         input.as_object_mut().unwrap().remove("cpu");
         input.as_object_mut().unwrap().remove("memory_mb");
     }
-    let attempt = c.app.store.write(|tx| reserve(tx, c, p, id, &input, &old));
+    let attempt = c.app.store.write(|tx| {
+        let current = recheck(c, tx, cred)?;
+        if !old.is_null() {
+            authorize(&current, &old)?;
+        }
+        reserve(tx, c, &current, id, &input, &old)
+    });
     let (mut b, mut cfg) = match attempt {
         Ok(pair) => pair,
         Err(e) => {
@@ -347,12 +360,15 @@ async fn launch(c: &C, p: &Principal, id: &str, new: Option<Value>) -> Reply {
         Ok(Ok(info)) if info.state == SandboxState::Running => {
             b["runtime_id"] = json!(info.id);
             let result = c.app.store.write(|tx| {
+                let p = &recheck(c, tx, cred)?;
+                authorize(p, &b)?;
                 let user = owner(tx, c, p, text(&b, "owner"))?;
                 let template = get(tx, "templates", text(&b, "template_id"))?;
                 if outdated(tx, &b)? || !grant(&user, &template) {
                     return Err(Fault::conflict("configuration changed during launch"));
                 }
                 model_for(tx, &user, &template, text(&b, "model_id"))?;
+                b["network_generation"] = json!(epoch(tx)?);
                 b["state"] = json!("running");
                 save(tx, &b)?;
                 record(tx, &event(p, "sandbox.start", id))?;
@@ -401,10 +417,11 @@ fn confirmed(c: &C, b: &mut Value) -> Result<()> {
 }
 pub(super) async fn stop(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Path(id): Path<String>,
 ) -> Reply {
     let _guard = c.operations.lock().await;
+    let p = cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     let b = c.app.store.read(|db| sandbox(db, &id))?;
     authorize(&p, &b)?;
     let stopped = if b["state"] == "stopped" {
@@ -416,20 +433,38 @@ pub(super) async fn stop(
 }
 pub(super) async fn revoke(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Path(id): Path<String>,
 ) -> Reply {
+    let p = cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
-    stop(Extension(c), Extension(p), Path(id)).await
+    let (sandbox_id, generation) = id.rsplit_once('.').ok_or_else(Fault::missing)?;
+    let generation = generation.parse::<u64>().map_err(|_| Fault::missing())?;
+    c.app.store.read(|db| -> Result<()> {
+        let b = sandbox(db, sandbox_id)?;
+        if b["generation"] != generation || b["state"] != "running" || b["gateway_port"].is_null() {
+            return Err(Fault::missing());
+        }
+        gateway::cancel(&c, sandbox_id);
+        Ok(())
+    })?;
+    let _guard = c.operations.lock().await;
+    let b = c.app.store.read(|db| sandbox(db, sandbox_id))?;
+    if b["generation"] != generation || b["state"] == "stopped" {
+        return Ok(Json(json!({"revoked":true})));
+    }
+    halt(&c, &b, &p.id).await.map(Json)
 }
 pub(super) async fn remove(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
     Path(id): Path<String>,
 ) -> Reply {
     let _guard = c.operations.lock().await;
+    let p = cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     let b = c.app.store.read(|db| sandbox(db, &id))?;
     authorize(&p, &b)?;
+    ready(&c)?;
     if !matches!(text(&b, "state"), "stopped" | "error") {
         return Err(Fault::conflict("stop before deleting"));
     }
@@ -446,16 +481,28 @@ pub(super) async fn remove(
 }
 pub(super) async fn restart_outdated(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(cred): Extension<Credential>,
 ) -> Reply {
+    let p = cred.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
+    if !c.demo {
+        return Err(Fault::unavailable(
+            "managed restarts require live proof approval",
+        ));
+    }
+    ready(&c)?;
     let list = c.app.store.read(|db| boxes(db))?;
     let mut ids = vec![];
     for b in list {
         if b["state"] == "running" && c.app.store.read(|db| outdated(db, &b))? {
             let id = text(&b, "id").to_owned();
-            let _ = stop(Extension(c.clone()), Extension(p.clone()), Path(id.clone())).await?;
-            let _ = launch(&c, &p, &id, None).await?;
+            let _ = stop(
+                Extension(c.clone()),
+                Extension(cred.clone()),
+                Path(id.clone()),
+            )
+            .await?;
+            let _ = launch(&c, &cred, &id, None).await?;
             ids.push(id);
         }
     }

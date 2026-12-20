@@ -200,6 +200,19 @@ fn segment(id: &str) -> Result<&str> {
     );
     Ok(id)
 }
+trait RequireSuccess: Sized {
+    fn require_success(self) -> Result<Self>;
+}
+impl RequireSuccess for reqwest::Response {
+    fn require_success(self) -> Result<Self> {
+        ensure!(
+            self.status().is_success(),
+            "unexpected API status {}",
+            self.status()
+        );
+        Ok(self)
+    }
+}
 impl Instance {
     fn url(&self, path: &str) -> Result<Url> {
         let u = Url::parse(&format!(
@@ -226,7 +239,7 @@ impl Instance {
                 .json(&json!({"username":user,"password":secret}))
                 .send()
                 .await?
-                .error_for_status()?;
+                .require_success()?;
             let cookie = res
                 .headers()
                 .get("set-cookie")
@@ -252,7 +265,7 @@ impl Instance {
                 .send()
                 .await?;
             let _ = request("logout")?.send().await;
-            let result: Value = token.error_for_status()?.json().await?;
+            let result: Value = token.require_success()?.json().await?;
             self.token = result["token"]
                 .as_str()
                 .context("missing API token")?
@@ -264,7 +277,7 @@ impl Instance {
                 .bearer_auth(&secret)
                 .send()
                 .await?
-                .error_for_status()?;
+                .require_success()?;
             self.token = secret;
             self.token_id = None;
         }
@@ -312,7 +325,7 @@ impl Instance {
                 .body(std::fs::read(local)?)
                 .send()
                 .await?
-                .error_for_status()?;
+                .require_success()?;
         } else {
             let data = client
                 .get(u)
@@ -320,7 +333,7 @@ impl Instance {
                 .bearer_auth(&self.token)
                 .send()
                 .await?
-                .error_for_status()?
+                .require_success()?
                 .bytes()
                 .await?;
             std::fs::File::create_new(local)?.write_all(&data)?;
@@ -330,7 +343,7 @@ impl Instance {
     async fn term(&self, id: &str) -> Result<()> {
         use crossterm::terminal::*;
         use futures_util::{SinkExt, StreamExt};
-        use tokio::io::AsyncReadExt;
+
         use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
         let mut url = self.url(&format!("sandboxes/{}/terminal", segment(id)?))?;
         url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
@@ -353,14 +366,23 @@ impl Instance {
         }
         enable_raw_mode()?;
         let _raw = Raw;
-        let mut stdin = tokio::io::stdin();
-        let mut buf = [0; 4096];
+        // An idle stdin read must not hold Tokio shutdown open after remote revocation.
+        let (sender, mut input) = tokio::sync::mpsc::channel(8);
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0; 4096];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 || buf[..n] == [29] || sender.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut timer = tokio::time::interval(std::time::Duration::from_millis(300));
         let mut previous = (0, 0);
         loop {
             tokio::select! {
             _=timer.tick()=>{let (cols,rows)=size()?;if previous!=(cols,rows){previous=(cols,rows);socket.send(Message::Text(json!({"rows":rows,"cols":cols}).to_string().into())).await?;}}
-            n=stdin.read(&mut buf)=>{let n=n?;if n==0||buf[..n]==[29]{break}socket.send(Message::Binary(buf[..n].to_vec().into())).await?;}
+            data=input.recv()=>{let Some(data)=data else{break};socket.send(Message::Binary(data.into())).await?;}
             msg=socket.next()=>match msg.transpose()?{
             Some(Message::Binary(data))=>{let mut out=std::io::stdout();out.write_all(&data)?;out.flush()?;},
             None|Some(Message::Close(_))=>break,_=>{}
@@ -478,4 +500,28 @@ async fn main() -> Result<()> {
         },
     };
     i.request(&client, method, &path_api, body).await
+}
+
+#[tokio::test]
+async fn redirected_login_never_saves_a_token() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut i = Instance {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        token: String::new(),
+        token_id: None,
+    };
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.read(&mut [0; 4096]).await.unwrap();
+        s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    assert!(i.login(&client, None, "invalid".into()).await.is_err());
+    assert!(i.token.is_empty());
 }

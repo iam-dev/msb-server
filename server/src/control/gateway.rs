@@ -175,7 +175,7 @@ pub(super) async fn status(
                     params![id,since()],
                     |r| r.get(0),
                 )?;
-                sessions.push(json!({"id":id,"sandbox":row["name"],"model":row["model"],"used":used}));
+                sessions.push(json!({"id":format!("{id}.{}",num(&row,"generation")),"sandbox":row["name"],"model":row["model"],"used":used}));
             }
         }
         let (requests,errors) = db.query_row(

@@ -7,8 +7,10 @@ use axum::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 
-fn guest(c: &Control, p: &Principal, id: &str, action: &'static str) -> Result<Value> {
+fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Result<Value> {
+    ready(c)?;
     c.app.store.write(|tx| {
+        let p = &recheck(c, tx, cred)?;
         let mut b = sandbox(tx, id)?;
         authorize(p, &b)?;
         if b["state"] != "running" {
@@ -28,6 +30,7 @@ pub(super) async fn logs(
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<String> {
+    ready(&c)?;
     let b = c.app.store.read(|db| sandbox(db, &id))?;
     authorize(&p, &b)?;
     c.app.store.audit(&event(&p, "sandbox.logs", &id))?;
@@ -54,11 +57,11 @@ pub(super) struct FileQuery {
 }
 pub(super) async fn files(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response> {
-    let b = guest(&c, &p, &id, "files.read")?;
+    let b = guest(&c, &credential, &id, "files.read")?;
     let rid = text(&b, "runtime_id");
     if q.download {
         let data = c.rt.read_file(rid, &q.path).await.map_err(runtime_error)?;
@@ -77,12 +80,12 @@ pub(super) async fn files(
 }
 pub(super) async fn upload(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
     data: Bytes,
 ) -> Reply {
-    let b = guest(&c, &p, &id, "files.write")?;
+    let b = guest(&c, &credential, &id, "files.write")?;
     c.rt.write_file(text(&b, "runtime_id"), &q.path, &data)
         .await
         .map_err(runtime_error)?;
@@ -90,11 +93,11 @@ pub(super) async fn upload(
 }
 pub(super) async fn delete_file(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Reply {
-    let b = guest(&c, &p, &id, "files.delete")?;
+    let b = guest(&c, &credential, &id, "files.delete")?;
     c.rt.delete_file(text(&b, "runtime_id"), &q.path)
         .await
         .map_err(runtime_error)?;
@@ -102,7 +105,6 @@ pub(super) async fn delete_file(
 }
 pub(super) async fn terminal(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
     Extension(credential): Extension<crate::Credential>,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -111,7 +113,7 @@ pub(super) async fn terminal(
     credential
         .check_browser_csrf(&c.app, &headers)
         .map_err(|_| Fault::deny())?;
-    let b = guest(&c, &p, &id, "terminal.open")?;
+    let b = guest(&c, &credential, &id, "terminal.open")?;
     let mut term =
         c.rt.terminal(text(&b, "runtime_id"), &[], 24, 80)
             .await
@@ -177,20 +179,24 @@ pub(super) struct Image {
 }
 pub(super) async fn pull(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
     Json(q): Json<Image>,
 ) -> Reply {
+    let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
+    ready(&c)?;
     c.app.store.audit(&event(&p, "image.pull", "cache"))?;
     let image = c.rt.pull_image(&q.reference).await.map_err(runtime_error)?;
     Ok(Json(json!(image)))
 }
 pub(super) async fn remove_image(
     Extension(c): Extension<C>,
-    Extension(p): Extension<Principal>,
+    Extension(credential): Extension<Credential>,
     Query(q): Query<Image>,
 ) -> Reply {
+    let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
+    ready(&c)?;
     let keep = protected_images(&c)?;
     if keep.contains(&q.reference) {
         return Err(Fault::conflict("image referenced"));
@@ -208,8 +214,13 @@ fn protected_images(c: &C) -> Result<Vec<String>> {
         Ok(keep.iter().map(|v| text(v, "image").to_owned()).collect())
     })
 }
-pub(super) async fn prune(Extension(c): Extension<C>, Extension(p): Extension<Principal>) -> Reply {
+pub(super) async fn prune(
+    Extension(c): Extension<C>,
+    Extension(credential): Extension<Credential>,
+) -> Reply {
+    let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
+    ready(&c)?;
     c.app.store.audit(&event(&p, "image.prune", "cache"))?;
     let removed =
         c.rt.prune_images(&protected_images(&c)?)

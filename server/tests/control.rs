@@ -162,3 +162,32 @@ async fn write_only_and_destination_validation() {
     );
     assert_eq!(d.get("/sandboxes").await[0]["outdated"], false);
 }
+
+#[tokio::test]
+async fn demo_cannot_reconcile_a_live_catalog() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = AppState::open(tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
+    let rt = Arc::new(FakeRuntime::default());
+    let router = control::routes(state.clone(), rt.clone(), false, true, None)
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sandboxes/restart-outdated")
+        .header("host", "localhost")
+        .header(
+            "authorization",
+            format!("Bearer {}", state.local_token().unwrap()),
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app(state.clone(), router)
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    assert!(control::routes(state, rt, true, true, None).await.is_err());
+}
