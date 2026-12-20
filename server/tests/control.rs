@@ -1278,6 +1278,200 @@ async fn login(router: &Router, username: &str) -> (String, String) {
     (cookie.unwrap(), result["csrf"].as_str().unwrap().to_owned())
 }
 
+struct GatewayUsage {
+    _tmp: tempfile::TempDir,
+    state: AppState,
+    router: Router,
+    admin: (String, String),
+    member: (String, String),
+}
+
+impl GatewayUsage {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::open(tmp.path().join("db"), Mode::Server, "localhost".into()).unwrap();
+        state
+            .store
+            .init_admin("admin", "a sufficiently long password", false)
+            .unwrap();
+        let routes = control::routes(
+            state.clone(),
+            Arc::new(FakeRuntime::default()),
+            true,
+            false,
+            Some(&[1; 32]),
+        )
+        .await
+        .unwrap();
+        let router = app(state.clone(), routes);
+        let admin = login(&router, "admin").await;
+        request(
+            &router,
+            "POST",
+            "/providers",
+            json!({"name":"Provider","url":"https://provider.example.org","enabled":true,"key":"fixture-key"}),
+            Some(&admin),
+        )
+        .await;
+        state.store.write(|tx| tx.execute_batch(
+            r#"INSERT INTO users SELECT 'member-id', 'member', password_hash, 0, 1, created_at
+                   FROM users WHERE username = 'admin';
+               INSERT INTO resources(kind,id,version,body) VALUES
+                   ('models','capped',1,'{"id":"capped","version":1,"name":"Capped","upstream":"private-alias","users":["member-id"],"request_limit":4,"daily_limit":100}'),
+                   ('models','unlimited',1,'{"id":"unlimited","version":1,"name":"Unlimited","upstream":"another-alias","public":true}'),
+                   ('models','hidden',1,'{"id":"hidden","version":1,"name":"Hidden","upstream":"hidden-alias"}'),
+                   ('policies','deny',1,'{"id":"deny","version":1,"name":"Deny","rules":[],"default":"deny"}'),
+                   ('templates','gateway',1,'{"id":"gateway","version":1,"name":"Gateway","image":"alpine:latest","cpu":1,"memory_mb":256,"disk_mb":1024,"policy_id":"deny","models":["capped"],"public":true}');
+               UPDATE resources SET body=json_set(body,'$.provider_id',(SELECT id FROM resources WHERE kind='providers'))
+                   WHERE kind='models';
+               INSERT INTO gateway_probes(model,provider,version,upstream,factor)
+                   SELECT 'capped',id,1,'private-alias',1 FROM resources WHERE kind='providers';"#,
+        )).unwrap();
+        let member = login(&router, "member").await;
+        let launch = |name, session| {
+            request(
+                &router,
+                "POST",
+                "/sandboxes",
+                json!({"template_id":"gateway","name":name}),
+                Some(session),
+            )
+        };
+        let (_, own) = launch("member-box", &member).await;
+        let (_, other) = launch("admin-box", &admin).await;
+        state.store.write(|tx| tx.execute(
+            "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome) VALUES
+                ('member-id',?1,'capped',unixepoch(),13,8,5,'pending'),
+                ('member-id',?1,'capped',unixepoch()-5,5,4,1,'success'),
+                ('member-id','former-box','capped',unixepoch()-120,7,5,2,'interrupted'),
+                ('member-id',?1,'capped',unixepoch()-86500,91,90,1,'interrupted'),
+                ('member-id','former-box','hidden',unixepoch()-3600,12,10,2,'drift'),
+                ((SELECT id FROM users WHERE admin=1),?2,'capped',unixepoch(),11,9,2,'success'),
+                ((SELECT id FROM users WHERE admin=1),'former-box','hidden',unixepoch(),19,15,4,'interrupted'),
+                ((SELECT id FROM users WHERE admin=1),'former-box','unlimited',unixepoch()+120,8,7,1,'success')",
+            [own["id"].as_str().unwrap(), other["id"].as_str().unwrap()],
+        )).unwrap();
+        state
+            .store
+            .audit(&msb_server::audit::AuditEvent::new(
+                "member-id",
+                "gateway.refuse",
+                own["id"].as_str().unwrap(),
+                "deny",
+                "model allowance exhausted",
+            ))
+            .unwrap();
+        Self {
+            _tmp: tmp,
+            state,
+            router,
+            admin,
+            member,
+        }
+    }
+
+    async fn get(&self, path: &str, session: &(String, String)) -> Value {
+        request(&self.router, "GET", path, Value::Null, Some(session))
+            .await
+            .1
+    }
+}
+
+#[tokio::test]
+async fn gateway_usage_reports_recent_calls_and_scoped_sessions() {
+    let d = GatewayUsage::new().await;
+    let member = d.get("/gateway", &d.member).await;
+    assert_eq!(member["requests_last_minute"], 2);
+    assert_eq!(member["requests"], 4);
+    assert_eq!(member["errors"], 2);
+    assert!(member.get("models_with_drift").is_none());
+    assert_eq!(member["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(member["sessions"][0]["sandbox"], "member-box");
+    assert_eq!(member["sessions"][0]["used"], 18);
+
+    let admin = d.get("/gateway", &d.admin).await;
+    assert_eq!(admin["requests_last_minute"], 4);
+    assert_eq!(admin["requests"], 7);
+    assert_eq!(admin["errors"], 3);
+    assert_eq!(admin["models_with_drift"], json!(["hidden"]));
+    assert_eq!(admin["sessions"].as_array().unwrap().len(), 2);
+    let other = admin["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["sandbox"] == "admin-box")
+        .unwrap();
+    assert_eq!(other["used"], 11);
+}
+
+#[tokio::test]
+async fn model_usage_is_per_caller_and_includes_pending_reservations() {
+    let d = GatewayUsage::new().await;
+    let member = d.get("/models", &d.member).await;
+    assert_eq!(
+        member,
+        json!([
+            {"id":"capped","name":"Capped","version":1,"request_limit":4,"requests_used":3,"daily_limit":100,"used":25},
+            {"id":"unlimited","name":"Unlimited","version":1,"request_limit":0,"requests_used":0,"daily_limit":0,"used":0},
+        ])
+    );
+
+    let admin = d.get("/models", &d.admin).await;
+    let capped = &admin[0];
+    assert_eq!(capped["requests_used"], 1);
+    assert_eq!(capped["used"], 11);
+    assert_eq!(capped["users"], json!(["member-id"]));
+    assert_eq!(admin[1]["request_limit"], 0);
+    assert_eq!(admin[2]["id"], "hidden");
+    assert_eq!(admin[2]["requests_used"], 1);
+    assert_eq!(admin[2]["used"], 19);
+
+    d.state
+        .store
+        .write(|tx| {
+            tx.execute_batch(
+        "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
+         SELECT 'member-id','former-box','capped',unixepoch(),9223372036854775807,0,0,'drift'
+         FROM gateway_calls WHERE user='member-id' AND model='capped' LIMIT 3;",
+    )
+        })
+        .unwrap();
+    let member = d.get("/models", &d.member).await;
+    assert_eq!(member[0]["requests_used"], 6);
+    assert_eq!(member[0]["used"], u64::MAX);
+}
+
+#[tokio::test]
+async fn model_usage_fields_allow_grant_removal_after_probe_drift() {
+    let d = GatewayUsage::new().await;
+    d.state.store.write(|tx| tx.execute_batch(
+        "UPDATE resources SET body=json_remove(body,'$.request_limit') WHERE kind='models' AND id='capped';
+         UPDATE gateway_probes SET factor=NULL WHERE model='capped';",
+    )).unwrap();
+    let mut model = d.get("/models", &d.admin).await[0].clone();
+    model["users"] = json!([]);
+    model["request_limit"] = json!(0);
+
+    let mut renamed = model.clone();
+    renamed["name"] = json!("Renamed");
+    assert_eq!(
+        send(&d.router, "PUT", "/models/capped", renamed, Some(&d.admin))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST,
+    );
+
+    let (_, updated) = request(&d.router, "PUT", "/models/capped", model, Some(&d.admin)).await;
+    assert_eq!(updated["users"], json!([]));
+    for derived in ["requests_used", "used", "enforceable"] {
+        assert!(updated.get(derived).is_none());
+    }
+    let member = d.get("/models", &d.member).await;
+    assert_eq!(member.as_array().unwrap().len(), 1);
+    assert_eq!(member[0]["id"], "unlimited");
+}
+
 struct SandboxLogs {
     _tmp: tempfile::TempDir,
     state: AppState,

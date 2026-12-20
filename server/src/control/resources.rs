@@ -25,6 +25,7 @@ async fn list(
         admin(&p)?
     }
     c.app.store.read(|db| {
+        let as_of = now();
         let mut values = records(db, k)?;
         values.retain(|v| grant(&p, v));
         for v in &mut values {
@@ -32,7 +33,11 @@ async fn list(
                 v["enforceable"] = json!(get(db, "providers", text(v, "provider_id")).is_ok_and(
                     |provider| { gateway::enforceable(db, v, &provider).unwrap_or(false) }
                 ));
-                v["used"] = json!(gateway::usage(db, &p.id, text(v, "id"))?);
+                let (requests, tokens) = gateway::model_usage(db, &p.id, text(v, "id"), as_of)?;
+                v["used"] = json!(tokens);
+                v["daily_limit"] = json!(num(v, "daily_limit"));
+                v["requests_used"] = json!(requests);
+                v["request_limit"] = json!(num(v, "request_limit"));
             }
             if !p.admin {
                 v.as_object_mut().unwrap().retain(|k, _| {
@@ -46,6 +51,8 @@ async fn list(
                             | "models"
                             | "used"
                             | "daily_limit"
+                            | "requests_used"
+                            | "request_limit"
                     )
                 });
             }
@@ -126,8 +133,13 @@ async fn change(
         let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let deleted = input.is_none();
         let mut v = input.unwrap_or_else(|| old.clone());
-        if !v.is_object() {
-            return Err(Fault::bad("expected an object"));
+        let fields = v
+            .as_object_mut()
+            .ok_or_else(|| Fault::bad("expected an object"))?;
+        if k == "models" {
+            for field in ["enforceable", "used", "requests_used"] {
+                fields.remove(field);
+            }
         }
         let mut sealed = None;
         let replacing_key = v
@@ -286,6 +298,13 @@ fn strict_grant_removal(kind: &str, old: &Value, next: &Value) -> bool {
         if let Some(map) = copy.as_object_mut() {
             for field in ["version", "public", "users", "groups"] {
                 map.remove(field);
+            }
+            if kind == "models" {
+                for field in ["daily_limit", "request_limit"] {
+                    if map.get(field).and_then(Value::as_u64) == Some(0) {
+                        map.remove(field);
+                    }
+                }
             }
         }
         copy

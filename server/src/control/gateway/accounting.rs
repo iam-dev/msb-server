@@ -96,18 +96,29 @@ pub(super) fn invalidate_probe(db: &Connection, binding: &Binding) -> rusqlite::
     Ok(())
 }
 
-pub(super) fn since() -> u64 {
-    now().saturating_sub(86400)
+pub(super) fn rolling_day_start(as_of: u64) -> u64 {
+    as_of.saturating_sub(86400)
 }
 
-pub(in super::super) fn usage(db: &Connection, user: &str, model: &str) -> rusqlite::Result<u64> {
+pub(in super::super) fn model_usage(
+    db: &Connection,
+    user: &str,
+    model: &str,
+    as_of: u64,
+) -> rusqlite::Result<(u64, u64)> {
     let mut query =
         db.prepare("SELECT charged FROM gateway_calls WHERE user=? AND model=? AND started>=?")?;
     query
-        .query_map(params![user, model, since()], |r| r.get::<_, u64>(0))?
-        .try_fold(0_u64, |sum, value| {
-            value.map(|value| sum.saturating_add(value))
+        .query_map(params![user, model, rolling_day_start(as_of)], |r| {
+            r.get::<_, u64>(0)
+        })?
+        .try_fold((0, 0_u64), |(requests, tokens), charged| {
+            Ok((requests + 1, tokens.saturating_add(charged?)))
         })
+}
+
+pub(super) fn usage(db: &Connection, user: &str, model: &str) -> rusqlite::Result<u64> {
+    model_usage(db, user, model, now()).map(|(_, tokens)| tokens)
 }
 
 #[derive(Debug)]
@@ -140,7 +151,7 @@ pub(super) fn reserve(
     if request_limit > 0 {
         let requests: u64 = db.query_row(
             "SELECT count(*) FROM gateway_calls WHERE user=? AND model=? AND started>=?",
-            params![user, model, since()],
+            params![user, model, rolling_day_start(now())],
             |r| r.get(0),
         )?;
         if requests >= request_limit {

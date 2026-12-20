@@ -19,10 +19,12 @@ use tokio::{net::TcpListener, sync::watch, task::AbortHandle};
 mod accounting;
 #[path = "gateway/upstream.rs"]
 mod upstream;
+#[cfg(test)]
+use accounting::usage;
 use accounting::{
-    Binding, Meter, Reservation, invalidate_probe, reserve, save_probe, settle, since,
+    Binding, Meter, Reservation, invalidate_probe, reserve, rolling_day_start, save_probe, settle,
 };
-pub(super) use accounting::{migrate, usage};
+pub(super) use accounting::{migrate, model_usage};
 #[cfg(test)]
 use upstream::Frames;
 use upstream::{Endpoint, UpstreamProblem};
@@ -168,32 +170,44 @@ pub(super) async fn status(
     Extension(p): Extension<Principal>,
 ) -> Reply {
     c.app.store.read(|db| {
+        let as_of = now();
+        let day_start = rolling_day_start(as_of);
+        let minute_start = as_of.saturating_sub(60);
         let mut sessions = Vec::new();
         for row in boxes(db)? {
             let id = text(&row, "id");
             if row["state"] == "running" && (p.admin || row["owner"] == p.id) && active(&c, id) {
                 let used: u64 = db.query_row(
-                    "SELECT coalesce(sum(charged),0) FROM gateway_calls WHERE sandbox=? AND started>=?",
-                    params![id,since()],
+                    "SELECT coalesce(sum(charged),0) FROM gateway_calls
+                     WHERE sandbox=? AND started>=? AND (? OR user=?)",
+                    params![id, day_start, p.admin, p.id],
                     |r| r.get(0),
                 )?;
                 sessions.push(json!({"id":format!("{id}.{}",num(&row,"generation")),"sandbox":row["name"],"model":row["model"],"used":used}));
             }
         }
-        let (requests,errors) = db.query_row(
-            "SELECT count(*), coalesce(sum(outcome NOT IN ('success','pending')),0)
+        let (requests, errors, requests_last_minute): (u64, u64, u64) = db.query_row(
+            "SELECT count(*),
+                    count(*) FILTER (WHERE outcome NOT IN ('success','pending')),
+                    count(*) FILTER (WHERE started BETWEEN ? AND ?)
              FROM gateway_calls WHERE started>=? AND (? OR user=?)",
-            params![since(),p.admin,p.id],
-            |r| Ok((r.get::<_,u64>(0)?, r.get::<_,u64>(1)?)),
+            params![minute_start, as_of, day_start, p.admin, p.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let healthy = c.demo && c.gateway.client.is_some()
             && records(db, "providers")?.iter().any(|provider| provider["enabled"] == true);
-        let mut result = json!({"sessions":sessions,"requests":requests,"errors":errors,"healthy":healthy});
+        let mut result = json!({
+            "sessions": sessions,
+            "requests": requests,
+            "errors": errors,
+            "requests_last_minute": requests_last_minute,
+            "healthy": healthy,
+        });
         if p.admin {
             let mut query = db.prepare(
                 "SELECT DISTINCT model FROM gateway_calls WHERE outcome='drift' AND started>=?",
             )?;
-            let models = query.query_map([since()], |r| r.get::<_, String>(0))?
+            let models = query.query_map([day_start], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             result["models_with_drift"] = json!(models);
         }
