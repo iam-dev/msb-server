@@ -1,0 +1,596 @@
+use super::admission::{Capacity, admit};
+use super::*;
+use msb_runtime::{
+    LaunchConfig, MountConfig, NetworkAction, NetworkProtocol, NetworkRule, SecretBinding,
+};
+
+fn capacity(b: &Value) -> Capacity {
+    Capacity {
+        count: 1,
+        cpu: num(b, "cpu"),
+        memory: num(b, "memory_mb"),
+        disk: num(b, "disk_mb"),
+    }
+}
+fn totals(list: &[Value], owner: Option<&str>, except: &str) -> Capacity {
+    list.iter()
+        .filter(|b| b["id"] != except && owner.is_none_or(|id| b["owner"] == id))
+        .map(|b| capacity(b).held(text(b, "state")))
+        .fold(Capacity::default(), |a, b| a + b)
+}
+fn providers(db: &Connection) -> Result<Vec<String>> {
+    records(db, "providers")?
+        .iter()
+        .filter(|v| v["enabled"] == true)
+        .map(provider_host)
+        .collect()
+}
+fn model_for(db: &Connection, p: &Principal, t: &Value, choice: &str) -> Result<Value> {
+    for id in strings(&t["models"]) {
+        let Ok(m) = get(db, "models", id) else {
+            continue;
+        };
+        if !choice.is_empty() && choice != id && choice != m["name"] {
+            continue;
+        }
+        if grant(p, &m)
+            && get(db, "providers", text(&m, "provider_id")).is_ok_and(|v| v["enabled"] == true)
+        {
+            return Ok(m);
+        }
+    }
+    if !choice.is_empty() || strings(&t["models"]).next().is_some() {
+        return Err(Fault::bad("no granted model with enabled provider"));
+    }
+    Ok(Value::Null)
+}
+fn owner(db: &Connection, c: &Control, p: &Principal, id: &str) -> Result<Principal> {
+    if c.local && id == p.id {
+        return Ok(p.clone());
+    }
+    crate::store::lookup_principal(db, id)?.ok_or_else(Fault::deny)
+}
+fn reserve(
+    tx: &Transaction,
+    c: &Control,
+    p: &Principal,
+    id: &str,
+    input: &Value,
+    old: &Value,
+) -> Result<(Value, LaunchConfig)> {
+    let who = if old.is_null() {
+        &p.id
+    } else {
+        text(old, "owner")
+    };
+    let user = owner(tx, c, p, who)?;
+    let tid = text(input, "template_id");
+    let t = get(tx, "templates", tid)?;
+    if !grant(&user, &t) {
+        return Err(Fault::deny());
+    }
+    let policy = get(tx, "policies", text(&t, "policy_id"))?;
+    check_gateway_policy(&t, &policy)?;
+    let secrets = bindings(tx, &t, &policy)?;
+    let all = boxes(tx)?;
+    if all
+        .iter()
+        .any(|b| b["owner"] == who && b["name"] == input["name"] && b["id"] != id)
+    {
+        return Err(Fault::conflict("name in use"));
+    }
+    let s = settings(tx)?;
+    let host = Capacity {
+        count: num(&s, "max_sandboxes"),
+        cpu: num(&s, "max_cpu"),
+        memory: num(&s, "max_memory_mb"),
+        disk: num(&s, "max_disk_mb"),
+    };
+    let limit = Capacity {
+        count: num(&s, "max_per_user"),
+        cpu: s["user_cpu"].as_u64().unwrap_or(host.cpu),
+        memory: s["user_memory_mb"].as_u64().unwrap_or(host.memory),
+        disk: s["user_disk_mb"].as_u64().unwrap_or(host.disk),
+    };
+    let mut req = capacity(&t);
+    for (field, val) in [("cpu", &mut req.cpu), ("memory_mb", &mut req.memory)] {
+        if let Some(n) = input.get(field).and_then(Value::as_u64) {
+            if n == 0 || n > *val {
+                return Err(Fault::bad("invalid resource reduction"));
+            }
+            *val = n;
+        }
+    }
+    admit(
+        totals(&all, Some(who), id),
+        totals(&all, None, id),
+        req,
+        limit,
+        host,
+    )
+    .map_err(Fault::conflict)?;
+    let m = model_for(tx, &user, &t, text(input, "model"))?;
+    if !c.demo && (!c.local || !m.is_null() || !secrets.is_empty() || !old.is_null()) {
+        return Err(Fault::unavailable(
+            "managed server launches, restarts, secrets and gateway require live proof approval",
+        ));
+    }
+    let blocked = providers(tx)?;
+    let mut cfg = LaunchConfig {
+        name: format!("msb-{id}"),
+        image: text(&t, "image").into(),
+        cpu: req.cpu as u32,
+        memory_mib: req.memory,
+        disk_mib: req.disk,
+        command: strings(&t["command"]).map(str::to_owned).collect(),
+        env: serde_json::from_value(t["env"].clone()).unwrap_or_default(),
+        ..Default::default()
+    };
+    if let Some(mounts) = input.get("mounts").and_then(Value::as_array) {
+        if !c.local && !mounts.is_empty() {
+            return Err(Fault::deny());
+        }
+        for mount in mounts {
+            let path = std::path::Path::new(text(mount, "host"));
+            if !path.is_absolute() || !path.is_dir() || !text(mount, "guest").starts_with('/') {
+                return Err(Fault::bad("invalid mount"));
+            }
+            cfg.mounts.push(MountConfig {
+                host: path.into(),
+                guest: text(mount, "guest").into(),
+                read_only: mount["read_only"] == true,
+            });
+        }
+    }
+    for h in &blocked {
+        cfg.rules.push(NetworkRule {
+            action: NetworkAction::Deny,
+            destination: h.clone(),
+            protocol: None,
+            port: None,
+        });
+    }
+    for r in policy["rules"].as_array().into_iter().flatten() {
+        cfg.rules.push(NetworkRule {
+            action: if r["action"] == "allow" {
+                NetworkAction::Allow
+            } else {
+                NetworkAction::Deny
+            },
+            destination: text(r, "host").into(),
+            protocol: match text(r, "protocol") {
+                "tcp" => Some(NetworkProtocol::Tcp),
+                "udp" => Some(NetworkProtocol::Udp),
+                _ => None,
+            },
+            port: match num(r, "port") {
+                0 => None,
+                n => Some(n as u16),
+            },
+        });
+    }
+    if policy["default"] == "allow" {
+        for h in ["group:public", "group:private"] {
+            cfg.rules.push(NetworkRule {
+                action: NetworkAction::Allow,
+                destination: h.into(),
+                protocol: None,
+                port: None,
+            });
+        }
+    }
+    for secret in &secrets {
+        cfg.secrets.push(SecretBinding {
+            name: text(secret, "name").into(),
+            env: text(secret, "env").into(),
+            value: c.vault.reveal(tx, "secrets", text(secret, "id"))?,
+            hosts: strings(&secret["hosts"]).map(str::to_owned).collect(),
+        });
+    }
+    let versions: Value = secrets
+        .iter()
+        .map(|s| (text(s, "id").to_owned(), s["version"].clone()))
+        .collect();
+    let b = json!({"id":id,"name":input["name"],"owner":who,"username":user.username,
+ "template_id":tid,"template":t["name"],"template_version":t["version"],"runtime_name":cfg.name,"runtime_id":old["runtime_id"],
+ "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,
+ "secret_versions":versions,"image":cfg.image,"model_id":m["id"],"model":m["name"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
+ "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
+ "generation":num(old,"generation")+1,"mounts":input["mounts"]});
+    save(tx, &b)?;
+    record(tx, &event(p, "sandbox.reserve", id))?;
+    Ok((b, cfg))
+}
+fn outdated(db: &Connection, b: &Value) -> Result<bool> {
+    if b["external"] == true || b["template_id"].is_null() {
+        return Ok(false);
+    }
+    for (k, key, version) in [
+        ("templates", "template_id", "template_version"),
+        ("policies", "policy_id", "policy_version"),
+    ] {
+        if !get(db, k, text(b, key)).is_ok_and(|v| v["version"] == b[version]) {
+            return Ok(true);
+        }
+    }
+    if let Some(map) = b["secret_versions"].as_object() {
+        for (id, ver) in map {
+            if !get(db, "secrets", id).is_ok_and(|s| &s["version"] == ver) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(json!(providers(db)?) != b["blocked_hosts"])
+}
+fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
+    authorize(p, &b)?;
+    b["outdated"] = json!(outdated(db, &b)?);
+    if !p.admin {
+        for field in [
+            "blocked_hosts",
+            "secret_versions",
+            "runtime_id",
+            "runtime_name",
+            "gateway_port",
+            "mounts",
+        ] {
+            b.as_object_mut().unwrap().remove(field);
+        }
+    }
+    Ok(b)
+}
+pub(super) async fn list_boxes(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+) -> Reply {
+    c.app.store.read(|db| {
+        let values = boxes(db)?
+            .into_iter()
+            .filter(|b| authorize(&p, b).is_ok())
+            .map(|b| visible(db, &p, b))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Json(json!(values)))
+    })
+}
+pub(super) async fn detail(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Reply {
+    c.app
+        .store
+        .read(|db| visible(db, &p, sandbox(db, &id)?).map(Json))
+}
+pub(super) async fn create(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+    Json(v): Json<Value>,
+) -> Reply {
+    if !valid_name(text(&v, "name")) {
+        return Err(Fault::bad("invalid name"));
+    }
+    launch(&c, &p, &Uuid::new_v4().to_string(), Some(v)).await
+}
+pub(super) async fn start(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Reply {
+    launch(&c, &p, &id, None).await
+}
+async fn launch(c: &C, p: &Principal, id: &str, new: Option<Value>) -> Reply {
+    let _guard = c.operations.lock().await;
+    if !c.trusted.load(Ordering::Acquire) {
+        return Err(Fault::unavailable("runtime inventory unavailable"));
+    }
+    let old = if new.is_none() {
+        c.app.store.read(|db| sandbox(db, id))?
+    } else {
+        Value::Null
+    };
+    if !old.is_null() {
+        authorize(p, &old)?;
+        if !matches!(text(&old, "state"), "stopped" | "error") {
+            return Err(Fault::conflict("stop before starting"));
+        }
+        if c.local && old["external"] == true {
+            c.app.store.audit(&event(p, "external.start", id))?;
+            c.rt.start(text(&old, "runtime_id"), None)
+                .await
+                .map_err(runtime_error)?;
+            let mut b = old;
+            b["state"] = json!("running");
+            c.app.store.write(|tx| save(tx, &b))?;
+            return Ok(Json(b));
+        }
+    }
+    let mut input = new.unwrap_or_else(|| old.clone());
+    if !old.is_null() {
+        input["model"] = old["model_id"].clone();
+        input.as_object_mut().unwrap().remove("cpu");
+        input.as_object_mut().unwrap().remove("memory_mb");
+    }
+    let attempt = c.app.store.write(|tx| reserve(tx, c, p, id, &input, &old));
+    let (mut b, mut cfg) = match attempt {
+        Ok(pair) => pair,
+        Err(e) => {
+            c.app.store.write(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO refusals VALUES(?,?,?)",
+                    params![p.username, e.1, now()],
+                )?;
+                record(
+                    tx,
+                    &AuditEvent::new(&p.id, "sandbox.start", id, "denied", e.1),
+                )?;
+                Ok(())
+            })?;
+            return Err(e);
+        }
+    };
+    if !b["model_id"].is_null() {
+        let session = gateway::launch(c, id).await?;
+        b["gateway_port"] = json!(session.port);
+        c.app.store.write(|tx| save(tx, &b))?;
+        cfg.gateway = Some(session);
+    }
+    let existing = text(&old, "runtime_id");
+    let launched = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        if existing.is_empty() {
+            c.rt.create(&cfg).await
+        } else {
+            c.rt.start(existing, Some(&cfg)).await
+        }
+    })
+    .await;
+    match launched {
+        Ok(Ok(info)) if info.state == SandboxState::Running => {
+            b["runtime_id"] = json!(info.id);
+            let result = c.app.store.write(|tx| {
+                let user = owner(tx, c, p, text(&b, "owner"))?;
+                let template = get(tx, "templates", text(&b, "template_id"))?;
+                if outdated(tx, &b)? || !grant(&user, &template) {
+                    return Err(Fault::conflict("configuration changed during launch"));
+                }
+                model_for(tx, &user, &template, text(&b, "model_id"))?;
+                b["state"] = json!("running");
+                save(tx, &b)?;
+                record(tx, &event(p, "sandbox.start", id))?;
+                visible(tx, p, b.clone()).map(Json)
+            });
+            if result.is_err() {
+                let _ = halt(c, &b, "launch.rollback").await;
+            }
+            result
+        }
+        _ => {
+            c.trusted.store(false, Ordering::Release);
+            gateway::cancel(c, id);
+            b["state"] = json!("quarantined");
+            c.app.store.write(|tx| save(tx, &b))?;
+            Err(Fault::unavailable(
+                "launch unconfirmed; awaiting reconciliation",
+            ))
+        }
+    }
+}
+async fn halt(c: &C, b: &Value, actor: &str) -> Result<Value> {
+    let mut b = b.clone();
+    let id = text(&b, "id").to_owned();
+    gateway::cancel(c, &id);
+    b["state"] = json!("stopping");
+    c.app.store.audit_safety(&AuditEvent::new(
+        actor,
+        "sandbox.stop",
+        &id,
+        "requested",
+        "",
+    ));
+    c.app.store.write(|tx| save(tx, &b))?;
+    c.rt.stop(text(&b, "runtime_id"))
+        .await
+        .map_err(runtime_error)?;
+    confirmed(c, &mut b)?;
+    Ok(b)
+}
+fn confirmed(c: &C, b: &mut Value) -> Result<()> {
+    gateway::release(c, text(b, "id"));
+    b["state"] = json!("stopped");
+    b["gateway_port"] = Value::Null;
+    c.app.store.write(|tx| save(tx, b))
+}
+pub(super) async fn stop(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Reply {
+    let _guard = c.operations.lock().await;
+    let b = c.app.store.read(|db| sandbox(db, &id))?;
+    authorize(&p, &b)?;
+    let stopped = if b["state"] == "stopped" {
+        b
+    } else {
+        halt(&c, &b, &p.id).await?
+    };
+    c.app.store.read(|db| visible(db, &p, stopped).map(Json))
+}
+pub(super) async fn revoke(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Reply {
+    admin(&p)?;
+    stop(Extension(c), Extension(p), Path(id)).await
+}
+pub(super) async fn remove(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Reply {
+    let _guard = c.operations.lock().await;
+    let b = c.app.store.read(|db| sandbox(db, &id))?;
+    authorize(&p, &b)?;
+    if !matches!(text(&b, "state"), "stopped" | "error") {
+        return Err(Fault::conflict("stop before deleting"));
+    }
+    c.app.store.audit(&event(&p, "sandbox.delete", &id))?;
+    if !text(&b, "runtime_id").is_empty() {
+        c.rt.delete(text(&b, "runtime_id"))
+            .await
+            .map_err(runtime_error)?;
+    }
+    c.app
+        .store
+        .write(|tx| tx.execute("DELETE FROM instances WHERE id=?", [&id]))?;
+    Ok(Json(json!({"id":id})))
+}
+pub(super) async fn restart_outdated(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+) -> Reply {
+    admin(&p)?;
+    let list = c.app.store.read(|db| boxes(db))?;
+    let mut ids = vec![];
+    for b in list {
+        if b["state"] == "running" && c.app.store.read(|db| outdated(db, &b))? {
+            let id = text(&b, "id").to_owned();
+            let _ = stop(Extension(c.clone()), Extension(p.clone()), Path(id.clone())).await?;
+            let _ = launch(&c, &p, &id, None).await?;
+            ids.push(id);
+        }
+    }
+    Ok(Json(json!(ids)))
+}
+fn expired(b: &Value) -> bool {
+    [
+        ("idle_seconds", "last_activity"),
+        ("lifetime_seconds", "started_at"),
+    ]
+    .iter()
+    .any(|(limit, since)| {
+        let duration = num(b, limit);
+        duration > 0 && now().saturating_sub(num(b, since)) >= duration
+    })
+}
+pub(super) async fn reconcile(c: &C) -> Result<()> {
+    let _guard = c.operations.lock().await;
+    let mut inventory = c.rt.inventory().await.map_err(runtime_error)?;
+    let mut trusted = true;
+    let restored = c.app.store.needs_restore_reconciliation()?;
+    for mut b in c.app.store.read(|db| boxes(db))? {
+        let id = text(&b, "id").to_owned();
+        let rid = text(&b, "runtime_id");
+        let index = inventory.iter().position(|i| {
+            if rid.is_empty() {
+                i.name == text(&b, "runtime_name")
+            } else {
+                i.id == rid
+            }
+        });
+        let Some(index) = index else {
+            if b["external"] == true {
+                c.app
+                    .store
+                    .write(|tx| tx.execute("DELETE FROM instances WHERE id=?", [id]))?;
+            } else if !rid.is_empty() || b["state"] != "error" {
+                gateway::cancel(c, &id);
+                gateway::release(c, &id);
+                b["runtime_id"] = Value::Null;
+                b["gateway_port"] = Value::Null;
+                b["state"] = json!("error");
+                c.app.store.write(|tx| save(tx, &b))?;
+            }
+            continue;
+        };
+        let info = inventory.swap_remove(index);
+        b["runtime_id"] = json!(info.id);
+        match info.state {
+            SandboxState::Unknown => {
+                trusted = false;
+                gateway::cancel(c, &id);
+                b["state"] = json!("quarantined");
+                c.app.store.write(|tx| save(tx, &b))?;
+            }
+            SandboxState::Stopped => {
+                if b["state"] != "stopped" {
+                    gateway::cancel(c, &id);
+                    confirmed(c, &mut b)?;
+                }
+            }
+            SandboxState::Running => {
+                if b["external"] == true && c.local {
+                    if b["state"] != "running" {
+                        b["state"] = json!("running");
+                        c.app.store.write(|tx| save(tx, &b))?;
+                    }
+                    continue;
+                }
+                if restored
+                    || b["state"] != "running"
+                    || expired(&b)
+                    || (!c.local && c.app.store.lookup_principal(text(&b, "owner"))?.is_none())
+                    || (!b["model_id"].is_null() && !gateway::active(c, &id))
+                {
+                    if halt(c, &b, "reconciler").await.is_err() {
+                        trusted = false
+                    }
+                }
+            }
+        }
+    }
+    for info in inventory {
+        let id = Uuid::new_v4().to_string();
+        let state = if c.local {
+            match info.state {
+                SandboxState::Running => "running",
+                SandboxState::Stopped => "stopped",
+                SandboxState::Unknown => "quarantined",
+            }
+        } else {
+            "quarantined"
+        };
+        let b = json!({"id":id,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"owner":"local","username":"local","state":state,"external":c.local,"outdated":false});
+        c.app.store.write(|tx| save(tx, &b))?;
+        if !c.local {
+            c.app.store.audit_safety(&AuditEvent::new(
+                "reconciler",
+                "sandbox.quarantine",
+                &id,
+                "requested",
+                "unknown inventory",
+            ));
+            if info.state == SandboxState::Running && halt(c, &b, "reconciler").await.is_err() {
+                trusted = false
+            }
+        }
+        if info.state == SandboxState::Unknown {
+            trusted = false
+        }
+    }
+    if restored && trusted {
+        c.app.store.finish_restore_reconciliation()?;
+    }
+    c.trusted.store(trusted, Ordering::Release);
+    Ok(())
+}
+pub(super) async fn overview(
+    Extension(c): Extension<C>,
+    Extension(p): Extension<Principal>,
+) -> Reply {
+    let (used, total, cpu) = super::metrics::snapshot().await;
+    c.app.store.read(|db|{
+ let mut list=boxes(db)?;
+ list.retain(|b|authorize(&p,b).is_ok());
+ let reserved=totals(&list,None,"");
+ let running=list.iter().filter(|b|b["state"]=="running").count();
+ let mut refusals=vec![];
+ if p.admin{
+ let mut s=db.prepare("SELECT actor,reason,time FROM refusals ORDER BY rowid DESC LIMIT 10")?;
+ for r in s.query_map([],|r|Ok(json!({"username":r.get::<_,String>(0)?,"reason":r.get::<_,String>(1)?,"time":r.get::<_,u64>(2)?})))?{refusals.push(r?);}
+ }
+ Ok(Json(json!({"runtime":if c.demo{"demo"}else{"microsandbox"},"inventory_trusted":c.trusted.load(Ordering::Acquire),
+ "gateway":c.demo&&records(db,"providers")?.iter().any(|x|x["enabled"]==true),
+ "running":running,"reserved_cpu":reserved.cpu,"reserved_memory_mb":reserved.memory,"reserved_disk_mb":reserved.disk,
+ "cpu_total":std::thread::available_parallelism().ok().map(|n|n.get()),"cpu_percent":cpu,"memory_used_mb":used,"memory_total_mb":total,"refusals":refusals})))
+ })
+}
