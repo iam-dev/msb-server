@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -22,6 +22,8 @@ use crate::{
 const AUTH_MIGRATION: &str = include_str!("../migrations/auth-001.sql");
 pub const DATABASE_NAME: &str = "control.sqlite3";
 const FALLBACK_PREFIX: &str = "audit-fallback";
+const CATALOG_MARKER: &str = ".msb-server-catalog";
+const CATALOG_LOCK: &str = ".msb-server.lock";
 
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
@@ -30,6 +32,7 @@ struct Inner {
     connection: Mutex<Connection>,
     path: PathBuf,
     fallback: PathBuf,
+    catalog_lease: OnceLock<File>,
 }
 
 impl Store {
@@ -48,11 +51,82 @@ impl Store {
             connection: Mutex::new(connection),
             path: path.into(),
             fallback,
+            catalog_lease: OnceLock::new(),
         })))
     }
 
     pub fn path(&self) -> &Path {
         &self.0.path
+    }
+
+    /// Claim the isolated team catalog before handing its path to the runtime.
+    /// All clones of the store, including the reconciler, retain the lease.
+    pub fn bind_server_catalog(&self, home: impl AsRef<Path>) -> Result<PathBuf> {
+        let home = home.as_ref();
+        if self.read(check_catalog_binding)?.is_none() {
+            create_data_dir(home)?;
+        }
+        let home = home
+            .canonicalize()
+            .context("opening the server runtime home")?;
+        let lock_path = home.join(CATALOG_LOCK);
+        require_regular_file(&lock_path)?;
+        let lease = secure_open(&lock_path)?;
+        lease.try_lock().context("runtime catalog is in use")?;
+        self.write(|tx| -> Result<()> {
+            let expected = check_catalog_binding(tx)?;
+            let marker_path = home.join(CATALOG_MARKER);
+            require_regular_file(&marker_path)?;
+            let marker = match fs::read_to_string(&marker_path) {
+                Ok(contents) => Some(
+                    serde_json::from_str::<CatalogMarker>(&contents)
+                        .context("invalid runtime catalog marker")?,
+                ),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error).context("reading runtime catalog marker"),
+            };
+            if let Some(expected) = expected {
+                ensure!(
+                    marker.is_some_and(|marker| marker.identity == expected),
+                    "database belongs to a different runtime catalog"
+                );
+                return Ok(());
+            }
+            let claimant: String =
+                tx.query_row("SELECT id FROM instance WHERE singleton = 1", [], |row| {
+                    row.get(0)
+                })?;
+            let identity = if let Some(marker) = marker {
+                ensure!(
+                    marker.claimant == claimant,
+                    "runtime catalog belongs to another database"
+                );
+                marker.identity
+            } else {
+                // Save the claimant before committing SQLite so an interrupted first
+                // claim can be retried by the original database only.
+                let marker = CatalogMarker {
+                    identity: uuid(),
+                    claimant,
+                };
+                let mut staging = tempfile::NamedTempFile::new_in(&home)?;
+                serde_json::to_writer(&mut staging, &marker)?;
+                staging.as_file().sync_all()?;
+                staging.persist_noclobber(marker_path)?;
+                sync_dir(&home)?;
+                marker.identity
+            };
+            uuid::Uuid::parse_str(&identity).context("invalid runtime catalog identity")?;
+            if runtime_binding(tx)?.is_none() {
+                write_runtime_binding(tx, false)?;
+            }
+            write_catalog_binding(tx, &identity)
+        })?;
+        self.0
+            .catalog_lease
+            .set(lease)
+            .map_err(|_| anyhow::anyhow!("runtime catalog already open"))?;
+        Ok(home)
     }
 
     pub fn read<T, E>(&self, read: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E>
@@ -277,10 +351,11 @@ impl Store {
             integrity == "ok",
             "backup did not pass SQLite's consistency check"
         );
-        let snapshot_mode: String =
-            prepared.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
-                row.get(0)
-            })?;
+        let (snapshot_id, snapshot_mode): (String, String) = prepared.query_row(
+            "SELECT id, mode FROM instance WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         ensure!(
             snapshot_mode == mode.as_str(),
             "backup belongs to {snapshot_mode} mode"
@@ -288,6 +363,11 @@ impl Store {
         migrate(&mut prepared, mode)?;
         let snapshot_binding =
             runtime_binding(&prepared).context("checking backup runtime binding")?;
+        let snapshot_catalog = catalog_binding(&prepared)?;
+        ensure!(
+            snapshot_catalog.is_none() || (mode == Mode::Server && snapshot_binding == Some(false)),
+            "backup runtime catalog requires a live server binding"
+        );
         let (instance_id, previous_generation) = if path.exists() {
             let original = readonly(path)?;
             let (id, original_mode, generation): (String, String, i64) = original.query_row(
@@ -299,9 +379,9 @@ impl Store {
                 original_mode == mode.as_str(),
                 "destination belongs to {original_mode} mode"
             );
-            if let Some(binding) =
-                runtime_binding(&original).context("checking destination runtime binding")?
-            {
+            let original_binding =
+                runtime_binding(&original).context("checking destination runtime binding")?;
+            if let Some(binding) = original_binding {
                 if let Some(snapshot_binding) = snapshot_binding {
                     ensure!(
                         snapshot_binding == binding,
@@ -309,14 +389,32 @@ impl Store {
                     );
                 } else {
                     // Snapshots from before the first service run do not have a binding.
-                    prepared.execute_batch(
-                        "CREATE TABLE runtime_binding (
-                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                        demo INTEGER NOT NULL CHECK (demo IN (0, 1))
-                    )",
-                    )?;
-                    prepared.execute("INSERT INTO runtime_binding VALUES (1, ?1)", [binding])?;
+                    write_runtime_binding(&prepared, binding)?;
                 }
+            }
+            let original_catalog = catalog_binding(&original)?;
+            ensure!(
+                original_catalog.is_none()
+                    || (mode == Mode::Server && original_binding == Some(false)),
+                "destination runtime catalog requires a live server binding"
+            );
+            match (original_catalog, snapshot_catalog.as_deref()) {
+                (Some(original), Some(snapshot)) => ensure!(
+                    original == snapshot,
+                    "backup and destination use different runtime catalogs"
+                ),
+                (Some(original), None) => {
+                    ensure!(
+                        id == snapshot_id || !has_sandbox_records(&prepared)?,
+                        "backup has sandbox records from an unverified runtime catalog"
+                    );
+                    write_catalog_binding(&prepared, &original)?;
+                }
+                (None, Some(_)) => ensure!(
+                    id == snapshot_id || !has_sandbox_records(&original)?,
+                    "destination has sandbox records from an unverified runtime catalog"
+                ),
+                (None, None) => (),
             }
             (id, generation)
         } else {
@@ -356,6 +454,89 @@ fn runtime_binding(db: &Connection) -> Result<Option<bool>> {
     )?;
     ensure!(matches!(demo, 0 | 1), "invalid runtime binding value");
     Ok(Some(demo == 1))
+}
+
+fn write_runtime_binding(db: &Connection, demo: bool) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE runtime_binding (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        demo INTEGER NOT NULL CHECK (demo IN (0, 1))
+    )",
+    )?;
+    db.execute("INSERT INTO runtime_binding VALUES (1, ?1)", [demo])?;
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CatalogMarker {
+    identity: String,
+    claimant: String,
+}
+
+fn catalog_binding(db: &Connection) -> Result<Option<String>> {
+    if !db.table_exists(None, "runtime_catalog_binding")? {
+        return Ok(None);
+    }
+    let identity: String = db.query_row(
+        "SELECT identity FROM runtime_catalog_binding WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    uuid::Uuid::parse_str(&identity).context("invalid database runtime catalog identity")?;
+    Ok(Some(identity))
+}
+
+fn write_catalog_binding(db: &Connection, identity: &str) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE runtime_catalog_binding (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        identity TEXT NOT NULL
+    )",
+    )?;
+    db.execute(
+        "INSERT INTO runtime_catalog_binding VALUES (1, ?1)",
+        [identity],
+    )?;
+    Ok(())
+}
+
+fn has_sandbox_records(db: &Connection) -> rusqlite::Result<bool> {
+    if !db.table_exists(None, "instances")? {
+        return Ok(false);
+    }
+    db.query_row("SELECT EXISTS(SELECT 1 FROM instances)", [], |row| {
+        row.get(0)
+    })
+}
+
+fn check_catalog_binding(db: &Connection) -> Result<Option<String>> {
+    let mode: String =
+        db.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
+            row.get(0)
+        })?;
+    ensure!(
+        mode == Mode::Server.as_str(),
+        "a catalog lease requires server mode"
+    );
+    ensure!(
+        runtime_binding(db)? != Some(true),
+        "use separate data directories for demo and live runtimes"
+    );
+    let binding = catalog_binding(db)?;
+    ensure!(
+        binding.is_some() || !has_sandbox_records(db)?,
+        "cannot establish the runtime catalog for legacy sandbox records"
+    );
+    Ok(binding)
+}
+
+fn require_regular_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(metadata.is_file(), "invalid runtime catalog file"),
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => return Err(error).context("checking runtime catalog file"),
+    }
+    Ok(())
 }
 
 fn update_restored(db: &mut Connection, instance_id: &str, minimum: i64) -> Result<()> {

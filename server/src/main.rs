@@ -251,12 +251,11 @@ async fn application(state: AppState, options: &RunOptions, data_dir: &Path) -> 
             let home = if local {
                 None
             } else {
-                Some(
-                    options
-                        .runtime_home
-                        .clone()
-                        .unwrap_or_else(|| data_dir.join("runtime")),
-                )
+                let home = options
+                    .runtime_home
+                    .clone()
+                    .unwrap_or_else(|| data_dir.join("runtime"));
+                Some(state.store.bind_server_catalog(home)?)
             };
             Arc::new(msb_runtime::MicrosandboxRuntime::new(home)?)
         }

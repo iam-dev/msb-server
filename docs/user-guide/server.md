@@ -130,7 +130,12 @@ disable response buffering for streams and protect the private listener from
 direct access. Do not expose the guest gateway through that proxy.
 
 Use `msb-server --data-dir DIR backup SNAPSHOT` with a fresh output path.
-Back up the matching runtime volume separately while workloads are stopped.
+Back up the matching runtime home separately while workloads are stopped,
+including its `.msb-server-catalog` marker. A live team instance leases this
+catalog exclusively. Startup refuses a different catalog or a catalog
+claimed by an independent database. If you use `--runtime-home`, point it
+at the restored copy of the same catalog. Older live databases with sandbox
+records and no catalog binding require catalog verification before startup.
 A SQLite snapshot alone excludes sandbox disks and the master key. Stop the
 service before `msb-server --data-dir DIR restore SNAPSHOT`. Restore the
 corresponding volume and master file, start the service, inspect quarantined
