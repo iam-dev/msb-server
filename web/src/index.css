@@ -426,7 +426,8 @@ button.file-name:hover { text-decoration: underline; }
   .breadcrumb { gap: 5px; }
   .breadcrumb > svg:first-child { display: none; }
   .search-trigger { min-width: 0; padding: 0 7px; border-color: transparent; background: transparent; }
-  .search-trigger span, .search-trigger kbd { display: none; }
+  .search-trigger kbd { display: none; }
+  .search-label { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .page-heading, .overview-intro { flex-direction: column; align-items: flex-start; }
   .overview-intro { padding: 17px; gap: 13px; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

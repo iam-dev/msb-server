@@ -118,8 +118,8 @@ export function Shell({ children, instances, onChange, onSwitch, logout, theme }
             <div className="breadcrumb"><CircuitBoard size={16} /><span>Control plane</span><ChevronRight size={13} /><strong>{active?.label ?? 'Dashboard'}</strong></div>
           </div>
           <div className="topbar-tools">
-            <Button className="search-trigger" variant="secondary" size="sm" onClick={() => setPalette(true)} aria-label="Search pages Ctrl K" aria-keyshortcuts="Control+k Meta+k">
-              <Search size={16} /><span>Search pages</span><kbd>Ctrl K</kbd>
+            <Button className="search-trigger" variant="secondary" size="sm" onClick={() => setPalette(true)} aria-keyshortcuts="Control+k Meta+k">
+              <Search size={16} /><span className="search-label">Search pages</span><kbd aria-hidden="true">Ctrl K</kbd>
             </Button>
             <ThemeButton {...theme} />
           </div>
