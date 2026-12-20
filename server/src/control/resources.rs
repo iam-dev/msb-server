@@ -6,7 +6,7 @@ pub(super) fn resource_routes() -> Router<AppState> {
     let mut r = Router::new();
     for kind in KINDS {
         let collection = Router::new()
-            .route(&format!("/{kind}"), get(list).post(add))
+            .route(&format!("/{kind}"), route_get(list).post(add))
             .route(
                 &format!("/{kind}/{{id}}"),
                 axum::routing::put(update).delete(drop_record),

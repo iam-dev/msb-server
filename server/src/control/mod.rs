@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get as route_get, post},
 };
 use msb_runtime::{Runtime, SandboxState};
 use rusqlite::{Connection, Transaction, params};
@@ -181,28 +181,28 @@ pub async fn routes(
         }
     });
     let r = Router::new()
-        .route("/overview", get(overview))
-        .route("/settings", get(read_settings).put(update_settings))
-        .route("/sandboxes", get(list_boxes).post(create))
+        .route("/overview", route_get(overview))
+        .route("/settings", route_get(read_settings).put(update_settings))
+        .route("/sandboxes", route_get(list_boxes).post(create))
         .route("/sandboxes/restart-outdated", post(restart_outdated))
-        .route("/sandboxes/{id}", get(detail).delete(remove))
+        .route("/sandboxes/{id}", route_get(detail).delete(remove))
         .route("/sandboxes/{id}/start", post(start))
         .route("/sandboxes/{id}/stop", post(stop))
-        .route("/sandboxes/{id}/logs", get(logs))
-        .route("/sandboxes/{id}/terminal", get(terminal))
+        .route("/sandboxes/{id}/logs", route_get(logs))
+        .route("/sandboxes/{id}/terminal", route_get(terminal))
         .route(
             "/sandboxes/{id}/files",
-            get(files)
+            route_get(files)
                 .put(upload)
                 .delete(delete_file)
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
-        .route("/images", get(images).post(pull).delete(remove_image))
+        .route("/images", route_get(images).post(pull).delete(remove_image))
         .route("/images/prune", post(prune))
-        .route("/gateway", get(gateway::status))
+        .route("/gateway", route_get(gateway::status))
         .route("/models/{id}/probe", post(gateway::probe))
         .route("/gateway/sessions/{id}", delete(revoke))
-        .route("/policies/{id}/history", get(versions))
+        .route("/policies/{id}/history", route_get(versions))
         .merge(resource_routes())
         .layer(Extension(c));
     Ok(Router::new().nest("/api/v1", r))

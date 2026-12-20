@@ -305,6 +305,9 @@ struct Charge {
 }
 
 impl Charge {
+    fn revoked(&mut self) {
+        self.outcome = "revoked";
+    }
     fn meter(&mut self, meter: Option<Meter>) -> bool {
         if let Some(meter) = meter {
             self.meter = Some(self.meter.map_or(meter, |previous| previous.merge(meter)));
@@ -447,7 +450,7 @@ async fn chat(
         Some(Ok(response)) => response,
         Some(Err(problem)) => return Err(charge.failure(problem)),
         None => {
-            charge.outcome = "revoked";
+            charge.revoked();
             return Err(Fault::deny());
         }
     };
@@ -475,7 +478,7 @@ async fn chat(
         }
         Some(Err(problem)) => Err(charge.failure(problem)),
         None => {
-            charge.outcome = "revoked";
+            charge.revoked();
             Err(Fault::deny())
         }
     }
@@ -507,7 +510,7 @@ fn stream_response(
                             break;
                         }
                         None => {
-                            charge.outcome = "revoked";
+                            charge.revoked();
                             break;
                         }
                     }
@@ -522,7 +525,7 @@ fn stream_response(
                 break;
             }
             if !still_live(&c, &session, &charge.scope) {
-                charge.outcome = "revoked";
+                charge.revoked();
                 break;
             }
             if frame.done {
