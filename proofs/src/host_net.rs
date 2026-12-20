@@ -787,6 +787,11 @@ mod tests {
         assert_eq!(parse_start_time(stat), Some(987654));
         assert_eq!(parse_start_time("garbage"), None);
         assert_eq!(parse_start_time("1 (x) S 1 2"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_time_is_readable_from_proc_self_stat() {
         let own = std::fs::read_to_string("/proc/self/stat").unwrap();
         assert!(parse_start_time(&own).is_some_and(|t| t > 0), "{own}");
     }
