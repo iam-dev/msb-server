@@ -44,7 +44,8 @@ export function Audit() {
     queryKey: ['/audit', location.origin, query, before],
     queryFn: ({ signal }) => api.request<AuditEvent[]>('/audit?' + params, { signal }),
     staleTime: 0,
-    refetchInterval: before ? false : 10000,
+    refetchInterval: before || query ? false : 10000,
+    refetchOnWindowFocus: !query,
   })
   const expired = before !== undefined && log.error instanceof ApiError && log.error.status === 400
   const events = expired ? undefined : log.data?.slice(0, pageSize)

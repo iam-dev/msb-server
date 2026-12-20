@@ -153,3 +153,23 @@ test('resets audit search and paging when switching instances', async ({ context
   expect(latest?.query.has('q')).toBe(false)
   expect(latest?.query.has('before')).toBe(false)
 })
+
+test('only the unfiltered first page polls for new audit events', async ({ context, page }) => {
+  const { requests } = await auditFixture(context)
+  await page.clock.install()
+  await page.goto('/audit')
+  await expect(page.getByText('sandbox-1002', { exact: true })).toBeVisible()
+  await page.clock.fastForward(11000)
+  await expect.poll(() => requests.length).toBeGreaterThan(1)
+  const search = page.getByRole('searchbox', { name: 'Search audit events' })
+  await search.fill('no matching retained event')
+  await search.press('Enter')
+  await expect(page.getByText('No matching events', { exact: true })).toBeVisible()
+  const searches = () => requests.filter(({ query }) => query.has('q')).length
+  expect(searches()).toBe(1)
+  await page.clock.fastForward(11000)
+  await search.press('Enter')
+  await expect.poll(searches).toBe(2)
+  await expect(page.getByText('No matching events', { exact: true })).toBeVisible()
+  expect(searches()).toBe(2)
+})
