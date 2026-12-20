@@ -63,7 +63,7 @@ impl FakeRuntime {
         let state = self.state.lock().await;
         state
             .sandbox_key(id)
-            .is_ok_and(|key| state.sandboxes[&key].has_bindings)
+            .is_ok_and(|key| state.sandboxes[&key].info.has_managed_bindings)
     }
 }
 
@@ -79,7 +79,6 @@ struct FakeSandbox {
     info: SandboxInfo,
     files: BTreeMap<String, Vec<u8>>,
     running: watch::Sender<bool>,
-    has_bindings: bool,
     history: VecDeque<LogEntry>,
     logs: broadcast::Sender<LogEntry>,
 }
@@ -160,6 +159,7 @@ impl Runtime for FakeRuntime {
             name: config.name.clone(),
             image: Some(image.reference),
             image_digest: Some(image.digest),
+            has_managed_bindings: has_bindings(config),
             state: SandboxState::Running,
         };
         state.sandboxes.insert(
@@ -168,7 +168,6 @@ impl Runtime for FakeRuntime {
                 info: info.clone(),
                 files: BTreeMap::new(),
                 running: watch::channel(true).0,
-                has_bindings: has_bindings(config),
                 history: VecDeque::new(),
                 logs: broadcast::channel(64).0,
             },
@@ -193,7 +192,7 @@ impl Runtime for FakeRuntime {
         }
         if sandbox.info.state != SandboxState::Running {
             if let Some(config) = config {
-                sandbox.has_bindings = has_bindings(config);
+                sandbox.info.has_managed_bindings = has_bindings(config);
             }
             sandbox.info.state = SandboxState::Running;
             sandbox.running = watch::channel(true).0;
@@ -230,7 +229,7 @@ impl Runtime for FakeRuntime {
         if sandbox.info.state != SandboxState::Stopped {
             return Err(RuntimeError::Conflict("sandbox is not stopped".into()));
         }
-        sandbox.has_bindings = false;
+        sandbox.info.has_managed_bindings = false;
         Ok(())
     }
 

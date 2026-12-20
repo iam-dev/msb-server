@@ -547,12 +547,12 @@ async fn finish_stop(c: &C, mut b: Value) -> Result<Value> {
 }
 fn needs_cleanup(b: &Value) -> bool {
     b["external"] != true
-        && !text(b, "template_id").is_empty()
         && b["bindings_pending"].as_bool().unwrap_or_else(|| {
-            !b["model_id"].is_null()
-                || b["secret_versions"]
-                    .as_object()
-                    .is_some_and(|map| !map.is_empty())
+            !text(b, "template_id").is_empty()
+                && (!b["model_id"].is_null()
+                    || b["secret_versions"]
+                        .as_object()
+                        .is_some_and(|map| !map.is_empty()))
         })
 }
 async fn confirmed(c: &C, b: &mut Value) -> Result<()> {
@@ -906,14 +906,24 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         };
         let info = inventory.swap_remove(index);
         b["runtime_id"] = json!(info.id);
-        if let Some(digest) = info.image_digest
-            && b["image_digest"] != digest
-        {
-            b["image_digest"] = json!(digest);
-            c.app.store.write(|tx| {
+        let pending =
+            info.has_managed_bindings && b["external"] != true && b["bindings_pending"] != true;
+        let digest = info
+            .image_digest
+            .filter(|digest| b["image_digest"] != *digest);
+        if pending || digest.is_some() {
+            b = c.app.store.write(|tx| -> Result<_> {
                 let mut current = sandbox(tx, &id)?;
-                current["image_digest"] = b["image_digest"].clone();
-                save(tx, &current)
+                current["runtime_id"] = b["runtime_id"].clone();
+                if let Some(value) = digest {
+                    current["image_digest"] = json!(value);
+                }
+                if pending {
+                    current["bindings_pending"] = json!(true);
+                    current["confirmed_stopped"] = json!(false);
+                }
+                save(tx, &current)?;
+                Ok(current)
             })?;
         }
         match info.state {
@@ -973,7 +983,7 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         } else {
             "quarantined"
         };
-        let b = json!({"id":id,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"image_digest":info.image_digest,"owner":"local","username":"local","state":state,"external":c.local,"quarantined":!c.local,"outdated":false});
+        let mut b = json!({"id":id,"bindings_pending":!c.local && info.has_managed_bindings,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"image_digest":info.image_digest,"owner":"local","username":"local","state":state,"external":c.local,"quarantined":!c.local,"outdated":false});
         c.app.store.write(|tx| save(tx, &b))?;
         if !c.local {
             c.app.store.audit_safety(&AuditEvent::new(
@@ -983,8 +993,13 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                 "requested",
                 "unknown inventory",
             ));
-            if info.state == SandboxState::Running && halt(c, &b, "reconciler").await.is_err() {
-                trusted = false
+            let result = match info.state {
+                SandboxState::Running => halt(c, &b, "reconciler").await.map(|_| ()),
+                SandboxState::Stopped => confirmed(c, &mut b).await,
+                SandboxState::Unknown => Ok(()),
+            };
+            if result.is_err() {
+                trusted = false;
             }
         }
         if info.state == SandboxState::Unknown {

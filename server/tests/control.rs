@@ -432,6 +432,10 @@ async fn unrecognized_running_inventory_is_quarantined_only_on_the_server() {
             .create(&LaunchConfig {
                 name: "unrelated".into(),
                 image: "alpine:latest".into(),
+                gateway: Some(msb_runtime::GatewayConfig {
+                    port: 41900,
+                    token: "synthetic".into(),
+                }),
                 ..Default::default()
             })
             .await
@@ -451,6 +455,7 @@ async fn unrecognized_running_inventory_is_quarantined_only_on_the_server() {
         let row: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(row["runtime_id"], guest.id);
         assert_eq!(row["external"], local);
+        assert_eq!(runtime.has_bindings(&guest.id).await, local);
         assert_eq!(row["quarantined"], !local);
         let inventory = runtime.inventory().await.unwrap();
         assert_eq!(inventory.len(), 1);
@@ -989,6 +994,11 @@ async fn managed_bindings_are_cleared_on_stop_and_during_recovery() {
     assert!(runtime.has_bindings(rid).await);
 
     // Loss of the server between the runtime stop and durable finalization.
+    // An older database snapshot can say that the previous start was
+    // already cleaned up. The runtime still has the newer bindings.
+    d.state.store.write::<_,rusqlite::Error>(|db|
+        db.execute_batch("UPDATE instances SET body=json_set(body,'$.bindings_pending',json('false'),'$.state','stopped','$.confirmed_stopped',json('true'))")
+    ).unwrap();
     let tmp = d.close();
     runtime.stop(rid).await.unwrap();
     assert!(runtime.has_bindings(rid).await);

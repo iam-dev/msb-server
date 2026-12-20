@@ -891,11 +891,20 @@ fn info(record: &SandboxRecord) -> Result<SandboxInfo> {
         RootfsSource::Oci(image) => Some(image.reference.clone()),
         _ => None,
     };
+    // A snapshot can predate the current launch. Treat malformed ownership
+    // metadata on a managed record conservatively, without failing inventory
+    // for other sandboxes or inspecting credentials on external records.
+    let has_managed_bindings = config.spec.labels.get(MANAGED).map(String::as_str) == Some("1")
+        && config.spec.labels.contains_key(bindings::LABEL)
+        && BindingKeys::from_config(&config)
+            .and_then(|keys| keys.present_in(&config))
+            .map_or(true, |keys| !keys.is_empty());
     Ok(SandboxInfo {
         id: record.id().to_string(),
         name: record.name().to_owned(),
         image,
         image_digest: config.manifest_digest().map(str::to_owned),
+        has_managed_bindings,
         state: state(record.status_snapshot()),
     })
 }

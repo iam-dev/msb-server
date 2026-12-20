@@ -37,6 +37,9 @@ pub struct SandboxInfo {
     pub image: Option<String>,
     /// The resolved OCI manifest digest reported by the runtime.
     pub image_digest: Option<String>,
+    /// Only the presence of runtime-owned credentials, never their values.
+    #[serde(default)]
+    pub has_managed_bindings: bool,
     pub state: SandboxState,
 }
 
