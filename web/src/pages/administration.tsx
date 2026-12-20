@@ -1,11 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Copy, KeyRound, Pencil, Plus, Settings2, Square, Trash2, UserPlus, Users as UsersIcon } from 'lucide-react'
+import { Copy, KeyRound, Pencil, Plus, Square, Trash2, UserPlus, Users as UsersIcon } from 'lucide-react'
 import { useState } from 'react'
-import { type Group, type IssuedToken, type Settings as SettingsData, type Token, type User, identifier } from '@/lib/api'
+import { type Group, type IssuedToken, type Token, type User, identifier } from '@/lib/api'
 import { useDashboard, useResource } from '@/lib/dashboard'
 import { useSandboxBatch } from '@/components/sandbox-batch'
 import { DataTable } from '@/components/data-table'
-import { type Entry, type FormField, ResourceForm } from '@/components/resource-form'
+import { type Entry, ResourceForm } from '@/components/resource-form'
 import { TeamCapacity } from '@/components/team-capacity'
 import { AccountTokens, TokenTable, useTokenRevocation } from '@/components/token-list'
 import { Button } from '@/components/ui/button'
@@ -136,39 +136,6 @@ export function Users() {
       {dialog?.type === 'delete-group' && <div className="form-footer"><Button variant="danger" disabled={mutation.isPending}
         onClick={() => mutation.mutate(undefined)}>Delete group</Button></div>}
     </Modal>
-  </div>
-}
-
-export function Settings() {
-  const { mode, api } = useDashboard()
-  const cache = useQueryClient()
-  const settings = useResource<SettingsData>('/settings')
-  const mutate = useMutation({
-    mutationFn: (value: Entry) => api.request<SettingsData>('/settings', { method: 'PUT', json: value }),
-    onSuccess: (value) => cache.setQueryData(['/settings'], value),
-  })
-  const limits: FormField[] = [
-    { key: 'max_sandboxes', label: 'Maximum active sandboxes' },
-    { key: 'max_cpu', label: 'Maximum CPU cores' },
-    { key: 'max_memory_mb', label: 'Maximum memory (MB)' },
-    { key: 'max_disk_mb', label: 'Maximum allocated disk (MB)' },
-    ...(mode === 'server' ? [
-      { key: 'max_per_user', label: 'Active sandboxes per user' },
-      { key: 'user_cpu', label: 'CPU cores per user' },
-      { key: 'user_memory_mb', label: 'Memory per user (MB)' },
-      { key: 'user_disk_mb', label: 'Allocated disk per user (MB)' },
-    ] : []),
-  ].map((field) => ({ ...field, kind: 'number', min: 1, max: 1_000_000_000 }))
-  return <div className="page-stack">
-    <PageHeading title="Settings" description="Configure resource ceilings and account credentials for this instance." />
-    <Panel title="Capacity limits" icon={<Settings2 size={17} />}>
-      {settings.isPending ? <Loading /> : <div className="panel-body">
-        <ErrorMessage error={settings.error || mutate.error} />
-        {mutate.isSuccess && <p className="callout" role="status">Settings saved.</p>}
-        {settings.data && <ResourceForm fields={limits} value={{ ...settings.data }} onSave={(value) => mutate.mutate(value)} busy={mutate.isPending} />}
-      </div>}
-    </Panel>
-    {mode === 'server' && <ApiTokens />}
   </div>
 }
 

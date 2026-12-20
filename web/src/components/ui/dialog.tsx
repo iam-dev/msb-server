@@ -3,15 +3,16 @@ import { X } from 'lucide-react'
 import type { ReactNode } from 'react'
 
 export function Modal({
-  open, onOpenChange, title, description, children,
+  open, onOpenChange, onCloseAutoFocus, title, description, children,
 }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; description: string; children: ReactNode
+  onCloseAutoFocus?: (event: Event) => void
 }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay" />
-        <Dialog.Content className="dialog-content">
+        <Dialog.Content className="dialog-content" onCloseAutoFocus={onCloseAutoFocus}>
           <Dialog.Title className="dialog-title">{title}</Dialog.Title>
           <Dialog.Description className="dialog-description">{description}</Dialog.Description>
           <Dialog.Close asChild>

@@ -28,7 +28,14 @@ export type Overview = {
   cpu_total: number | null
   refusals: { username: string; reason: string; time: string | number }[]
 }
-export type Settings = {
+export type AuditRetentionSettings = {
+  version: number
+  audit_retention_days: number
+  gateway_audit_retention_days: number
+  audit_retention_locked: boolean
+  gateway_audit_retention_locked: boolean
+}
+export type Settings = Partial<AuditRetentionSettings> & {
   max_sandboxes: number
   max_cpu: number
   max_memory_mb: number

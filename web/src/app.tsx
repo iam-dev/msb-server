@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ArrowRight, Box, CircuitBoard, Layers3, ShieldCheck } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Api, ApiError, type Login, type Mode, type Session } from '@/lib/api'
 import { DashboardContext, Link } from '@/lib/dashboard'
 import { instanceUrl, saveDirectory, startupContext, type Instance } from '@/lib/instances'
@@ -9,7 +9,7 @@ import { Brand, findPage, Shell, ThemeButton, useTheme } from '@/components/shel
 import { Button } from '@/components/ui/button'
 import { Empty, ErrorMessage, Loading } from '@/components/ui/display'
 import { Field, Input } from '@/components/ui/form'
-import { Settings, Users } from '@/pages/administration'
+import { Users } from '@/pages/administration'
 import { Audit } from '@/pages/audit'
 import { Images } from '@/pages/images'
 import { Overview } from '@/pages/overview'
@@ -17,6 +17,7 @@ import { Policies } from '@/pages/policies'
 import { Gateway, Models, Secrets, Templates } from '@/pages/resources'
 import { SandboxDetail, Sandboxes } from '@/pages/sandboxes'
 
+const Settings = lazy(() => import('@/pages/settings'))
 const start = startupContext()
 const currentPath = () => location.pathname.replace(/\/$/, '') + location.search || '/'
 window.addEventListener("pageshow", (event) => { if (event.persisted) location.reload() })
@@ -183,7 +184,7 @@ function View({ path, user, mode }: { path: string; user: Session; mode: Mode })
     case '/secrets': return <Secrets />
     case '/users': return <Users />
     case '/audit': return <Audit />
-    case '/settings': return <Settings />
+    case '/settings': return <Suspense fallback={<Loading />}><Settings /></Suspense>
     default: return <Empty title="Page unavailable" />
   }
 }
