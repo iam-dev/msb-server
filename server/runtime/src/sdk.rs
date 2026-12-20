@@ -547,9 +547,9 @@ impl Runtime for MicrosandboxRuntime {
         let config = record
             .config()
             .map_err(|error| sdk_error("read saved bindings", error))?;
-        let Some(keys) = BindingKeys::from_config(&config)? else {
-            return Ok(());
-        };
+        // This is invoked only for managed launches with pending bindings.
+        // Missing ownership metadata cannot establish that cleanup succeeded.
+        let keys = BindingKeys::from_config(&config)?;
         let before = keys.present_in(&config)?;
         let verify_inactive = |record: &SandboxRecord| -> Result<()> {
             if let Some(active) = record
@@ -1318,7 +1318,7 @@ mod tests {
         let launch = with_secret();
         let mut config = runtime.build_sdk_config(&launch).await.unwrap();
         config.spec.network.tls.as_mut().unwrap().verify_upstream = false;
-        let owned = BindingKeys::from_config(&config).unwrap().unwrap();
+        let owned = BindingKeys::from_config(&config).unwrap();
         let encoded = &config.spec.labels[bindings::LABEL];
         let env = BTreeMap::new();
         let hosts = secret_hosts(&launch, &env).unwrap();
@@ -1359,15 +1359,18 @@ mod tests {
         other.value.clear();
         other.source = Some(SecretSource::store("user/fixture"));
         secrets.push(other);
-        let owned = BindingKeys::from_config(&config).unwrap().unwrap();
+        let owned = BindingKeys::from_config(&config).unwrap();
         let bindings = owned.present_in(&config).unwrap();
         assert_eq!(
             bindings.gateway_env,
             BTreeSet::from(["SANDBOX_GATEWAY_TOKEN".into(), "SANDBOX_GATEWAY_URL".into()])
         );
         assert_eq!(bindings.secret_env, BTreeSet::from(["TEST_KEY".into()]));
+        let label = config.spec.labels.remove(bindings::LABEL).unwrap();
+        assert!(BindingKeys::from_config(&config).is_err());
+        config.spec.labels.insert(bindings::LABEL.to_owned(), label);
         config.spec.labels.remove(MANAGED);
-        assert!(BindingKeys::from_config(&config).unwrap().is_none());
+        assert!(BindingKeys::from_config(&config).is_err());
     }
 
     #[tokio::test]

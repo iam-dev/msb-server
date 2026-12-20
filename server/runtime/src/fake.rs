@@ -53,6 +53,11 @@ pub struct FakeRuntime {
 }
 
 impl FakeRuntime {
+    /// Simulate an unavailable credential store across stop and reconciliation.
+    pub async fn set_cleanup_unavailable(&self, unavailable: bool) {
+        self.state.lock().await.cleanup_unavailable = unavailable;
+    }
+
     /// Report whether a test sandbox has bindings without keeping their values.
     pub async fn has_bindings(&self, id: &str) -> bool {
         let state = self.state.lock().await;
@@ -64,6 +69,7 @@ impl FakeRuntime {
 
 #[derive(Default)]
 struct State {
+    cleanup_unavailable: bool,
     next_id: u64,
     sandboxes: BTreeMap<String, FakeSandbox>,
     images: BTreeMap<String, ImageInfo>,
@@ -211,6 +217,11 @@ impl Runtime for FakeRuntime {
 
     async fn clear_bindings(&self, id: &str) -> Result<()> {
         let mut state = self.state.lock().await;
+        if state.cleanup_unavailable {
+            return Err(RuntimeError::Conflict(
+                "credential store unavailable".into(),
+            ));
+        }
         let key = state.sandbox_key(id)?;
         let sandbox = state
             .sandboxes

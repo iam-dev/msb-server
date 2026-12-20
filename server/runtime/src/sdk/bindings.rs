@@ -27,13 +27,17 @@ pub(super) struct BindingKeys {
 }
 
 impl BindingKeys {
-    pub(super) fn from_config(config: &SandboxConfig) -> Result<Option<Self>> {
+    pub(super) fn from_config(config: &SandboxConfig) -> Result<Self> {
         let labels = &config.spec.labels;
         if labels.get(super::MANAGED).map(String::as_str) != Some("1") {
-            return Ok(None);
+            return Err(RuntimeError::Unavailable(
+                "saved binding ownership is missing".into(),
+            ));
         }
         let Some(label) = labels.get(LABEL) else {
-            return Ok(None);
+            return Err(RuntimeError::Unavailable(
+                "saved binding ownership is missing".into(),
+            ));
         };
         let invalid = || RuntimeError::Unavailable("saved binding ownership is invalid".into());
         let keys: Self = serde_json::from_str(label).map_err(|_| invalid())?;
@@ -46,7 +50,7 @@ impl BindingKeys {
         }) {
             return Err(invalid());
         }
-        Ok(Some(keys))
+        Ok(keys)
     }
 
     pub(super) fn present_in(&self, config: &SandboxConfig) -> Result<Self> {

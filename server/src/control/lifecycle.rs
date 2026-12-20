@@ -223,7 +223,7 @@ fn reserve(
     let b = json!({"id":id,"name":input["name"],"owner":who,"username":user.username,
  "template_id":tid,"template":t["name"],"template_version":t["version"],"runtime_name":cfg.name,"runtime_id":old["runtime_id"],
  "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,"network_generation":epoch(tx)?,"launch_network_generation":epoch(tx)?,
- "secret_versions":versions,"image":cfg.image,"image_digest":image_digest,"model_id":m["id"],"model":m["name"],"provider_id":m["provider_id"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
+ "secret_versions":versions,"bindings_pending":!secrets.is_empty() || !m.is_null(),"image":cfg.image,"image_digest":image_digest,"model_id":m["id"],"model":m["name"],"provider_id":m["provider_id"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
  "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
  "generation":num(old,"generation")+1,
  "runtime_version":c.rt.version(),"admission_decision":"allowed",
@@ -270,6 +270,7 @@ fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
         for field in [
             "blocked_hosts",
             "secret_versions",
+            "bindings_pending",
             "provider_id",
             "runtime_id",
             "runtime_name",
@@ -400,15 +401,24 @@ async fn launch_locked(
         }
     };
     if !b["model_id"].is_null() {
-        let session = gateway::launch(c, id).await?;
+        let session = match gateway::launch(c, id).await {
+            Ok(session) => session,
+            Err(error) => {
+                rollback_reservation(c, &old, &b, p)?;
+                return Err(error);
+            }
+        };
         b["gateway_port"] = json!(session.port);
-        c.app.store.write(|tx| {
+        if let Err(error) = c.app.store.write(|tx| {
             if sandbox(tx, id)?["state"] != "starting" {
-                gateway::cancel(c, id);
                 return Err(Fault::deny());
             }
             save(tx, &b)
-        })?;
+        }) {
+            gateway::release(c, id);
+            rollback_reservation(c, &old, &b, p)?;
+            return Err(error);
+        }
         if b["template_id"] == opencode::TEMPLATE_ID {
             opencode::configure(&mut cfg, &b, &session);
         }
@@ -456,6 +466,7 @@ async fn launch_locked(
             gateway::release(c, id);
             b["gateway_port"] = Value::Null;
             b["state"] = json!("error");
+            b["bindings_pending"] = json!(false);
             b["failure"] = json!("runtime rejected launch before creation");
             c.app.store.write(|tx| save(tx, &b))?;
             c.app.store.audit_safety(&AuditEvent::new(
@@ -480,6 +491,31 @@ async fn launch_locked(
         }
     }
 }
+// Only before dispatch, when no VM operation can still be in flight.
+fn rollback_reservation(c: &C, old: &Value, b: &Value, actor: &Principal) -> Result<()> {
+    let id = text(b, "id");
+    c.app.store.write(|tx| -> Result<()> {
+        let current = sandbox(tx, id)?;
+        if current["generation"] != b["generation"] {
+            return Err(Fault::conflict("launch generation changed"));
+        }
+        if old.is_null() {
+            tx.execute("DELETE FROM instances WHERE id=?", [id])?;
+        } else {
+            save(tx, old)?;
+        }
+        Ok(())
+    })?;
+    c.app.store.audit_safety(&AuditEvent::new(
+        &actor.id,
+        "sandbox.start",
+        id,
+        "failed",
+        "gateway setup failed before launch",
+    ));
+    Ok(())
+}
+
 async fn halt(c: &C, b: &Value, actor: &str) -> Result<Value> {
     let id = text(b, "id");
     gateway::cancel(c, id);
@@ -506,10 +542,47 @@ async fn finish_stop(c: &C, mut b: Value) -> Result<Value> {
         ));
     }
     c.rt.stop(id).await.map_err(runtime_error)?;
-    confirmed(c, &mut b)?;
+    confirmed(c, &mut b).await?;
     Ok(b)
 }
-fn confirmed(c: &C, b: &mut Value) -> Result<()> {
+fn needs_cleanup(b: &Value) -> bool {
+    b["external"] != true
+        && !text(b, "template_id").is_empty()
+        && b["bindings_pending"].as_bool().unwrap_or_else(|| {
+            !b["model_id"].is_null()
+                || b["secret_versions"]
+                    .as_object()
+                    .is_some_and(|map| !map.is_empty())
+        })
+}
+async fn confirmed(c: &C, b: &mut Value) -> Result<()> {
+    if needs_cleanup(b) {
+        if c.rt.clear_bindings(text(b, "runtime_id")).await.is_err() {
+            c.trusted.store(false, Ordering::Release);
+            let id = text(b, "id").to_owned();
+            gateway::cancel(c, &id);
+            let first_failure = b["cleanup_failed"] != true;
+            b["cleanup_failed"] = json!(true);
+            b["bindings_pending"] = json!(true);
+            b["confirmed_stopped"] = json!(false);
+            b["state"] = json!("stopping");
+            c.app.store.write(|tx| save(tx, b))?;
+            if first_failure {
+                c.app.store.audit_safety(&AuditEvent::new(
+                    "reconciler",
+                    "sandbox.cleanup",
+                    &id,
+                    "pending",
+                    "runtime binding cleanup unconfirmed",
+                ));
+            }
+            return Err(Fault::unavailable(
+                "binding cleanup unconfirmed; awaiting reconciliation",
+            ));
+        }
+        b["bindings_pending"] = json!(false);
+        b.as_object_mut().unwrap().remove("cleanup_failed");
+    }
     gateway::release(c, text(b, "id"));
     b["state"] = if b["quarantined"] == true {
         json!("quarantined")
@@ -802,8 +875,9 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                     .store
                     .write(|tx| tx.execute("DELETE FROM instances WHERE id=?", [id]))?;
             } else if !c.demo
-                && matches!(text(&b, "state"), "starting" | "stopping" | "quarantined")
-                && b["confirmed_stopped"] != true
+                && (needs_cleanup(&b)
+                    || (matches!(text(&b, "state"), "starting" | "stopping" | "quarantined")
+                        && b["confirmed_stopped"] != true))
             {
                 // A create may finish after a timeout or crash. A missing catalog entry
                 // alone cannot establish that the in-flight operation has terminated.
@@ -851,9 +925,12 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                 c.app.store.write(|tx| save(tx, &b))?;
             }
             SandboxState::Stopped => {
-                if b["state"] != "stopped" && b["confirmed_stopped"] != true {
+                if needs_cleanup(&b) || (b["state"] != "stopped" && b["confirmed_stopped"] != true)
+                {
                     gateway::cancel(c, &id);
-                    confirmed(c, &mut b)?;
+                    if confirmed(c, &mut b).await.is_err() {
+                        trusted = false;
+                    }
                 }
             }
             SandboxState::Running => {

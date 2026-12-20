@@ -954,3 +954,97 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
         assert_eq!(row["sandboxes"], json!(["owned-guest"]));
     }
 }
+
+#[tokio::test]
+async fn managed_bindings_are_cleared_on_stop_and_during_recovery() {
+    use msb_runtime::Runtime;
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let secret = d
+        .post(
+            "/secrets",
+            json!({
+                "name":"private", "env":"ACCESS", "hosts":["private.example.org"], "value":"fixture"
+            }),
+        )
+        .await;
+    let mut template = d.template().await;
+    let policy = format!("/policies/{}", template["policy_id"].as_str().unwrap());
+    d.ok("PUT", &policy, json!({"name":"internal","rules":[{"action":"allow","host":"private.example.org","port":443}],"default":"deny"})).await;
+    template["secret_ids"] = json!([secret["id"]]);
+    let path = format!("/templates/{}", template["id"].as_str().unwrap());
+    d.ok("PUT", &path, template.clone()).await;
+    let b = d
+        .post(
+            "/sandboxes",
+            json!({"template_id":template["id"],"name":"test"}),
+        )
+        .await;
+    let rid = b["runtime_id"].as_str().unwrap();
+    let path = format!("/sandboxes/{}", b["id"].as_str().unwrap());
+    assert!(runtime.has_bindings(rid).await);
+    d.post(&format!("{path}/stop"), Value::Null).await;
+    assert!(!runtime.has_bindings(rid).await);
+    d.post(&format!("{path}/start"), Value::Null).await;
+    assert!(runtime.has_bindings(rid).await);
+
+    // Loss of the server between the runtime stop and durable finalization.
+    let tmp = d.close();
+    runtime.stop(rid).await.unwrap();
+    assert!(runtime.has_bindings(rid).await);
+    let reopened = Demo::open(tmp, runtime.clone(), true).await;
+    assert!(!runtime.has_bindings(rid).await);
+    assert_eq!(reopened.get(&path).await["state"], "stopped");
+}
+
+#[tokio::test]
+async fn managed_bindings_cleanup_failure_retains_the_port_and_capacity_until_retry() {
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let provider = d.post("/providers", json!({
+        "name":"Test","url":"https://provider.example.org","enabled":true,"key":"fixture-key"
+    })).await;
+    let model = d
+        .post(
+            "/models",
+            json!({
+                "name":"Model", "provider_id":provider["id"], "upstream":"model"
+            }),
+        )
+        .await;
+    let mut t = d.template().await;
+    t["models"] = json!([model["id"]]);
+    let template = format!("/templates/{}", t["id"].as_str().unwrap());
+    d.ok("PUT", &template, t.clone()).await;
+    let request = json!({"template_id":t["id"],"name":"test"});
+    let db = rusqlite::Connection::open(d.state.store.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_launch BEFORE UPDATE ON instances WHEN json_extract(NEW.body,'$.gateway_port') IS NOT NULL BEGIN SELECT RAISE(ABORT,'no space'); END;").unwrap();
+    assert_eq!(d.call("POST", "/sandboxes", request.clone()).await.0, 500);
+    db.execute_batch("DROP TRIGGER fail_launch").unwrap();
+    drop(db);
+    assert_eq!(d.get("/sandboxes").await, json!([]));
+    let b = d.post("/sandboxes", request).await;
+    let rid = b["runtime_id"].as_str().unwrap();
+    let path = format!("/sandboxes/{}", b["id"].as_str().unwrap());
+    assert!(runtime.has_bindings(rid).await);
+    assert!(b["gateway_port"].is_number());
+    runtime.set_cleanup_unavailable(true).await;
+    assert_eq!(
+        d.call("POST", &format!("{path}/stop"), Value::Null).await.0,
+        503
+    );
+    let stopped = d.get(&path).await;
+    assert_eq!(stopped["state"], "stopping");
+    assert_eq!(stopped["gateway_port"], b["gateway_port"]);
+    assert_eq!(stopped["confirmed_stopped"], false);
+    assert_eq!(d.get("/overview").await["reserved_cpu"], 1);
+    assert!(runtime.has_bindings(rid).await);
+    let tmp = d.close();
+    runtime.set_cleanup_unavailable(false).await;
+    let reopened = Demo::open(tmp, runtime.clone(), true).await;
+    assert!(!runtime.has_bindings(rid).await);
+    let clean = reopened.get(&path).await;
+    assert_eq!(clean["state"], "stopped");
+    assert!(clean["gateway_port"].is_null());
+    assert_eq!(reopened.get("/overview").await["reserved_cpu"], 0);
+}
