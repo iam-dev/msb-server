@@ -338,6 +338,13 @@ async fn gateway_only_forwards_the_owning_token_and_resolves_the_model_alias() {
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(gateway.usage(), 0);
+    gateway.control.app.store.read(|db| -> rusqlite::Result<()> {
+        let denials: u64 = db.query_row("SELECT count(*) FROM audit_events WHERE action='gateway.refuse' AND outcome='deny' AND target='a'", [], |row| row.get(0))?;
+        assert_eq!(denials, 1);
+        let reason: String = db.query_row("SELECT reason FROM refusals WHERE actor='local'", [], |row| row.get(0))?;
+        assert!(!reason.contains("provider/concrete-model"));
+        Ok(())
+    }).unwrap();
 
     let accepted = gateway
         .chat(a.port, &a.token, "Workspace model", false)

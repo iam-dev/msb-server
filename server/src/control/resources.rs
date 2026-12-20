@@ -100,7 +100,7 @@ async fn change(
     } else {
         None
     };
-    c.app.store.write(|tx| {
+    let (result, safety) = c.app.store.write(|tx| -> Result<_> {
         let p = &recheck(c, tx, cred)?;
         admin(p)?;
         let old = id
@@ -115,6 +115,9 @@ async fn change(
             return Err(Fault::bad("expected an object"));
         }
         let mut sealed = None;
+        let replacing_key = v
+            .get("key")
+            .is_some_and(|key| key.as_str().is_some_and(|s| !s.is_empty()));
         if !deleted {
             let field = match k {
                 "secrets" => Some("value"),
@@ -145,7 +148,11 @@ async fn change(
                 sealed = Some(c.vault.seal(&id, &value)?);
             }
             v["id"] = json!(id);
-            validate(tx, k, &mut v, c.local || c.demo)?;
+            // Revoking grants must remain possible if a provider has drifted or
+            // another dependency became unavailable since the previous version.
+            if !strict_grant_removal(k, &old, &v) {
+                validate(tx, k, &mut v, c.local || c.demo)?;
+            }
             if records(tx, k)?
                 .iter()
                 .any(|other| other["id"] != id && other["name"] == v["name"])
@@ -158,6 +165,7 @@ async fn change(
                     .iter()
                     .filter(|b| {
                         !matches!(text(b, "state"), "stopped" | "error")
+                            && !(b["state"] == "quarantined" && b["confirmed_stopped"] == true)
                             && !definitely_denied(b, &host)
                     })
                     .map(|b| text(b, "id").to_owned())
@@ -182,21 +190,74 @@ async fn change(
         if k == "providers" && before != providers(tx)? {
             tx.execute("UPDATE network_epoch SET version=version+1", [])?;
         }
-        record(
-            tx,
-            &event(
-                p,
-                if deleted {
-                    "resource.delete"
-                } else {
-                    "resource.save"
-                },
-                &id,
-            )
-            .with_version(k, &v["version"].to_string()),
-        )?;
-        Ok(Json(v))
-    })
+        let event = event(
+            p,
+            if deleted {
+                "resource.delete"
+            } else {
+                "resource.save"
+            },
+            &id,
+        )
+        .with_version(k, &v["version"].to_string());
+        let safety = if deleted {
+            matches!(k, "providers" | "templates" | "models" | "secrets")
+        } else {
+            strict_grant_removal(k, &old, &v)
+                || (k == "providers"
+                    && old["enabled"] == true
+                    && v["enabled"] == false
+                    && !replacing_key
+                    && old["url"] == v["url"]
+                    && old["name"] == v["name"])
+        };
+        if !safety {
+            record(tx, &event)?;
+        }
+        Ok((Json(v), safety.then_some(event)))
+    })?;
+    if let Some(event) = safety {
+        c.app.store.audit_safety(&event);
+    }
+    Ok(result)
+}
+
+// Compare sets in both directions. A request that removes one membership but
+// grants another must still have a successful transactional audit write.
+fn strict_grant_removal(kind: &str, old: &Value, next: &Value) -> bool {
+    if !matches!(kind, "templates" | "models") || old.is_null() {
+        return false;
+    }
+    let public = |v: &Value| v["public"] == true;
+    if next.get("public").is_some_and(|v| !v.is_boolean()) || (!public(old) && public(next)) {
+        return false;
+    }
+    let mut reduced = public(old) && !public(next);
+    for field in ["users", "groups"] {
+        if next.get(field).is_some_and(|values| {
+            !values
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string))
+        }) {
+            return false;
+        }
+        let before = strings(&old[field]).collect::<std::collections::BTreeSet<_>>();
+        let after = strings(&next[field]).collect::<std::collections::BTreeSet<_>>();
+        if !after.is_subset(&before) {
+            return false;
+        }
+        reduced |= before != after;
+    }
+    let fixed = |v: &Value| {
+        let mut copy = v.clone();
+        if let Some(map) = copy.as_object_mut() {
+            for field in ["version", "public", "users", "groups"] {
+                map.remove(field);
+            }
+        }
+        copy
+    };
+    reduced && fixed(old) == fixed(next)
 }
 pub(super) fn definitely_denied(v: &Value, host: &str) -> bool {
     if strings(&v["blocked_hosts"]).any(|h| h == host) {
@@ -250,9 +311,10 @@ pub(super) fn valid_name(s: &str) -> bool {
 }
 fn valid_env(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with("MSB_")
         && !matches!(
             s,
-            "MSB_GATEWAY_URL" | "MSB_GATEWAY_TOKEN" | "MSB_OPENCODE_GATEWAY_TOKEN"
+            "SANDBOX_GATEWAY_URL" | "SANDBOX_GATEWAY_TOKEN" | "OPENCODE_GATEWAY_TOKEN"
         )
         && !s.as_bytes()[0].is_ascii_digit()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

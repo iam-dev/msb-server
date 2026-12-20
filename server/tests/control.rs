@@ -475,9 +475,10 @@ async fn launch_contract_refuses_malformed_settings_and_gateway_variable_collisi
         ("command", json!(["", "arg"])),
         ("command", json!(["echo", 17])),
         ("command", json!(["echo", "a\0b"])),
-        ("env", json!({"MSB_GATEWAY_URL":"wrong"})),
-        ("env", json!({"MSB_GATEWAY_TOKEN":"wrong"})),
-        ("env", json!({"MSB_OPENCODE_GATEWAY_TOKEN":"wrong"})),
+        ("env", json!({"MSB_RESERVED":"wrong"})),
+        ("env", json!({"SANDBOX_GATEWAY_URL":"wrong"})),
+        ("env", json!({"SANDBOX_GATEWAY_TOKEN":"wrong"})),
+        ("env", json!({"OPENCODE_GATEWAY_TOKEN":"wrong"})),
         ("env", json!({"ENV":"a\0b"})),
         ("idle_seconds", json!(-1)),
         ("lifetime_seconds", json!("60")),
@@ -487,7 +488,7 @@ async fn launch_contract_refuses_malformed_settings_and_gateway_variable_collisi
         updated[field] = invalid;
         assert_eq!(d.call("PUT", &path, updated).await.0, 400, "{field}");
     }
-    let body = json!({"name":"credential","env":"MSB_GATEWAY_TOKEN","hosts":["private.example.org"],"value":"fixture"});
+    let body = json!({"name":"credential","env":"SANDBOX_GATEWAY_TOKEN","hosts":["private.example.org"],"value":"fixture"});
     assert_eq!(d.call("POST", "/secrets", body).await.0, 400);
 }
 
@@ -529,4 +530,118 @@ async fn secret_bindings_require_a_permitted_https_connection() {
         .0,
         400
     );
+}
+
+#[tokio::test]
+async fn audit_outage_allows_only_strict_resource_revocations() {
+    let d = Demo::new().await;
+    let provider = d.post("/providers", json!({
+        "name":"Test","url":"https://provider.example.org","enabled":true,"key":"fixture-key"
+    })).await;
+    let model = d.post("/models",json!({
+        "name":"Model", "provider_id":provider["id"], "upstream":"model", "public":true, "users":["one"]
+    })).await;
+    let mut template = d.template().await;
+    template["groups"] = json!(["team"]);
+    let template_path = format!("/templates/{}", template["id"].as_str().unwrap());
+    d.ok("PUT", &template_path, template.clone()).await;
+    let model_path = format!("/models/{}", model["id"].as_str().unwrap());
+    let provider_path = format!("/providers/{}", provider["id"].as_str().unwrap());
+    let sql = |statement: &str| {
+        d.state
+            .store
+            .write::<_, rusqlite::Error>(|db| db.execute_batch(statement))
+            .unwrap()
+    };
+    sql(
+        "CREATE TRIGGER broken_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END",
+    );
+    let mut reduced = model.clone();
+    reduced["public"] = json!(false);
+    reduced["users"] = json!(["new-member"]);
+    assert_eq!(d.call("PUT", &model_path, reduced.clone()).await.0, 500);
+    reduced["users"] = json!([]);
+    d.ok("PUT", &model_path, reduced).await;
+    assert_eq!(d.call("PUT", &model_path, model).await.0, 500);
+    template["groups"] = json!([]);
+    d.ok("PUT", &template_path, template).await;
+    let mut disabled = provider;
+    disabled["enabled"] = json!(false);
+    disabled["key"] = json!("new-key");
+    assert_eq!(d.call("PUT", &provider_path, disabled.clone()).await.0, 500);
+    disabled.as_object_mut().unwrap().remove("key");
+    d.ok("PUT", &provider_path, disabled).await;
+    d.ok("DELETE", &model_path, Value::Null).await;
+    sql("DROP TRIGGER broken_audit");
+    assert_eq!(d.state.store.retry_fallback().unwrap(), 4);
+    assert_eq!(d.state.store.retry_fallback().unwrap(), 0);
+    assert_eq!(d.get("/providers").await[0]["enabled"], false);
+    assert_eq!(d.get("/models").await, json!([]));
+}
+
+#[tokio::test]
+async fn stale_conformance_never_selects_an_unusable_capped_model() {
+    let d = Demo::new().await;
+    let provider = d.post("/providers", json!({
+        "name":"Test","url":"https://provider.example.org","enabled":true,"key":"fixture-key"
+    })).await;
+    let mut capped = d
+        .post(
+            "/models",
+            json!({
+                "name":"Capped", "provider_id":provider["id"], "upstream":"capped"
+            }),
+        )
+        .await;
+    let other = d
+        .post(
+            "/models",
+            json!({
+                "name":"Other", "provider_id":provider["id"], "upstream":"other"
+            }),
+        )
+        .await;
+    let db = rusqlite::Connection::open(d.state.store.path()).unwrap();
+    db.execute("INSERT INTO gateway_probes(model,provider,version,upstream,factor) VALUES(?,?,1,'capped',2)",
+      rusqlite::params![capped["id"].as_str(),provider["id"].as_str()]).unwrap();
+    capped["daily_limit"] = json!(10000);
+    d.ok(
+        "PUT",
+        &format!("/models/{}", capped["id"].as_str().unwrap()),
+        capped.clone(),
+    )
+    .await;
+    let mut template = d.template().await;
+    template["models"] = json!([capped["id"], other["id"]]);
+    d.ok(
+        "PUT",
+        &format!("/templates/{}", template["id"].as_str().unwrap()),
+        template.clone(),
+    )
+    .await;
+    let mut rotated = provider;
+    rotated["key"] = json!("rotated-key");
+    d.ok(
+        "PUT",
+        &format!("/providers/{}", rotated["id"].as_str().unwrap()),
+        rotated,
+    )
+    .await;
+    assert_eq!(
+        d.call(
+            "POST",
+            "/sandboxes",
+            json!({"template_id":template["id"],"name":"refuse","model":capped["id"]})
+        )
+        .await
+        .0,
+        400
+    );
+    let b = d
+        .post(
+            "/sandboxes",
+            json!({"template_id":template["id"],"name":"usable"}),
+        )
+        .await;
+    assert_eq!(b["model_id"], other["id"]);
 }

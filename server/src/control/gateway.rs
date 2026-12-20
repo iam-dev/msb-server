@@ -372,6 +372,34 @@ impl Drop for Charge {
     }
 }
 
+fn audit_refusal(c: &C, session: &Session, error: &Fault) {
+    // The failed reservation has rolled back. Resolve the actor independently,
+    // and never log any guest request field or caller-supplied model name.
+    let Ok(row) = c.app.store.read(|db| sandbox(db, &session.sandbox)) else {
+        return;
+    };
+    let owner = text(&row, "owner");
+    let reason = match error.0 {
+        StatusCode::TOO_MANY_REQUESTS => "model allowance exhausted",
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => "gateway access denied",
+        StatusCode::BAD_REQUEST => "invalid gateway request",
+        _ => "gateway unavailable",
+    };
+    c.app.store.audit_safety(&AuditEvent::new(
+        owner,
+        "gateway.refuse",
+        &session.sandbox,
+        "deny",
+        reason,
+    ));
+    let _ = c.app.store.write(|tx| {
+        tx.execute(
+            "INSERT INTO refusals(actor,reason,time) SELECT username,?,? FROM users WHERE id=?",
+            params![reason, now(), owner],
+        )
+    });
+}
+
 async fn chat(
     Extension(session): Extension<Session>,
     headers: HeaderMap,
@@ -393,8 +421,10 @@ async fn chat(
         .as_ref()
         .ok_or_else(|| Fault::unavailable("gateway unavailable"))?;
     let Json(input) = body.map_err(|_| Fault::bad("invalid chat completion request"))?;
-    let (scope, endpoint, request, streaming, reservation) =
-        c.app.store.write(|tx| -> Result<_> {
+    let (scope, endpoint, request, streaming, reservation) = c
+        .app
+        .store
+        .write(|tx| -> Result<_> {
             let (scope, model, provider) = authorize_session(tx, &session)?;
             let model_name = text(&input, "model");
             if model_name != model["id"] && model_name != model["name"] {
@@ -434,7 +464,8 @@ async fn chat(
                 .with_version("sandbox", &session.sandbox),
             )?;
             Ok((scope, endpoint, request, streaming, reservation))
-        })?;
+        })
+        .inspect_err(|error| audit_refusal(&c, &session, error))?;
     let mut charge = Charge {
         control: c.clone(),
         scope,

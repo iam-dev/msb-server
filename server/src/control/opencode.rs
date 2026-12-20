@@ -10,7 +10,7 @@ const STARTUP_COMMAND: &[&str] = &[
     "-c",
     "mkdir -p /workspace && exec /bin/sleep infinity",
 ];
-const GATEWAY_TOKEN_ENV: &str = "MSB_OPENCODE_GATEWAY_TOKEN";
+const GATEWAY_TOKEN_ENV: &str = "OPENCODE_GATEWAY_TOKEN";
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
@@ -153,12 +153,9 @@ mod tests {
             gateway["options"]["baseURL"],
             "http://host.microsandbox.internal:41000/v1"
         );
-        assert_eq!(
-            gateway["options"]["apiKey"],
-            "{env:MSB_OPENCODE_GATEWAY_TOKEN}"
-        );
+        assert_eq!(gateway["options"]["apiKey"], "{env:OPENCODE_GATEWAY_TOKEN}");
         assert!(!config.to_string().contains("sandbox-session"));
-        assert_eq!(launch.env["MSB_OPENCODE_GATEWAY_TOKEN"], "sandbox-session");
+        assert_eq!(launch.env["OPENCODE_GATEWAY_TOKEN"], "sandbox-session");
         assert_eq!(launch.env["OPENCODE_DISABLE_MODELS_FETCH"], "1");
         assert_eq!(launch.env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
         assert!(launch.secrets.is_empty());

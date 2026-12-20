@@ -43,8 +43,12 @@ fn model_for(db: &Connection, p: &Principal, t: &Value, choice: &str) -> Result<
         if !choice.is_empty() && choice != id && choice != m["name"] {
             continue;
         }
+        let Ok(provider) = get(db, "providers", text(&m, "provider_id")) else {
+            continue;
+        };
         if grant(p, &m)
-            && get(db, "providers", text(&m, "provider_id")).is_ok_and(|v| v["enabled"] == true)
+            && provider["enabled"] == true
+            && (num(&m, "daily_limit") == 0 || gateway::enforceable(db, &m, &provider)?)
         {
             return Ok(m);
         }
@@ -55,7 +59,9 @@ fn model_for(db: &Connection, p: &Principal, t: &Value, choice: &str) -> Result<
         ));
     }
     if !choice.is_empty() || strings(&t["models"]).next().is_some() {
-        return Err(Fault::bad("no granted model with enabled provider"));
+        return Err(Fault::bad(
+            "no usable granted model with an enabled provider",
+        ));
     }
     Ok(Value::Null)
 }
