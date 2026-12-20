@@ -13,6 +13,9 @@ use crate::host::ProofCx;
 mod p0_1_gateway_port;
 mod p0_3_identity;
 mod p0_4_rule_precedence;
+mod p1_7_opencode;
+mod p1_8_terminal;
+mod p2_9_denied_feed;
 
 pub enum FixtureNeed {
     Controlled,
@@ -35,8 +38,6 @@ pub struct ProofDef {
     pub id: &'static str,
     /// The proof's title, from the plan's task heading.
     pub title: &'static str,
-    // Read by the completeness check in the report command.
-    #[allow(dead_code)]
     pub mandatory: bool,
     pub image_family: &'static str,
     pub runs: &'static [RunSpec],
@@ -161,8 +162,8 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: false,
             image_family: "node",
             runs: &[LINUX_UNUSED],
-            expected: no_expected,
-            run: stub!("P1-7"),
+            expected: p1_7_opencode::expected,
+            run: |cx| Box::pin(p1_7_opencode::run(cx)),
         },
         ProofDef {
             id: "P1-8",
@@ -170,8 +171,8 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: false,
             image_family: "alpine",
             runs: &[LINUX_UNUSED],
-            expected: no_expected,
-            run: stub!("P1-8"),
+            expected: p1_8_terminal::expected,
+            run: |cx| Box::pin(p1_8_terminal::run(cx)),
         },
         ProofDef {
             id: "P2-9",
@@ -179,8 +180,48 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: false,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
-            expected: no_expected,
-            run: stub!("P2-9"),
+            expected: p2_9_denied_feed::expected,
+            run: |cx| Box::pin(p2_9_denied_feed::run(cx)),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_requests_have_their_own_inventory() {
+        let manifest = registry();
+        let proof = manifest.iter().find(|proof| proof.id == "P1-7").unwrap();
+        let expected = (proof.expected)(&Fixtures::none());
+        assert_eq!(expected.len(), 13);
+        assert!(expected.iter().any(|check| check.id == "second-turn"));
+    }
+
+    #[test]
+    fn terminal_inventory_requires_exit_and_resize() {
+        let manifest = registry();
+        let proof = manifest.iter().find(|proof| proof.id == "P1-8").unwrap();
+        let ids = (proof.expected)(&Fixtures::none());
+        for id in ["exit-status", "resize", "idle-120s"] {
+            assert!(ids.iter().any(|entry| entry.id == id), "missing {id}");
+        }
+    }
+
+    #[test]
+    fn denied_feed_checks_both_verbosity_paths() {
+        let manifest = registry();
+        let proof = manifest.iter().find(|proof| proof.id == "P2-9").unwrap();
+        let expected = (proof.expected)(&Fixtures::none());
+        for path in ["default-level", "debug-level"] {
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|check| { check.path == Some(path) && check.id.ends_with("/visible") })
+                    .count(),
+                5
+            );
+        }
+    }
 }

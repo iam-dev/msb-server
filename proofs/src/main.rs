@@ -6,6 +6,7 @@ mod host_net;
 mod listener;
 mod probe;
 mod proofs;
+mod report;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +55,11 @@ enum Command {
     /// Remove every `proof-*` sandbox under the proof homes.
     Cleanup,
     /// Build the results matrix from stored reports.
-    Report,
+    Report {
+        /// Run id under the report directory. Place Apple Silicon reports in its mac/ directory.
+        #[arg(long)]
+        run: String,
+    },
     /// Run the secret receiver (plain HTTP; put your own TLS in front) with admin endpoints.
     Receiver {
         /// Address to listen on, e.g. 127.0.0.1:8080.
@@ -122,9 +127,14 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Command::Report => {
-            eprintln!("not implemented");
-            Ok(1)
+        Command::Report { run } => {
+            let default = Path::new("proofs/fixtures.toml");
+            let path = cli
+                .fixtures
+                .as_deref()
+                .or_else(|| (!cli.public_fixtures && default.is_file()).then_some(default));
+            let fixtures = fixtures::load(path, cli.public_fixtures)?;
+            report::run(&cli.out, run, &fixtures)
         }
     }
 }
@@ -516,5 +526,15 @@ mod tests {
             ]
         );
         assert_eq!(proofs::registry().iter().filter(|d| d.mandatory).count(), 7);
+    }
+}
+
+#[cfg(test)]
+mod report_cli_tests {
+    use super::*;
+
+    #[test]
+    fn report_accepts_an_explicit_run_id() {
+        assert!(Cli::try_parse_from(["msb-proofs", "report", "--run", "c0ffee00"]).is_ok());
     }
 }
