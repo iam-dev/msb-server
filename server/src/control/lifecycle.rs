@@ -334,17 +334,14 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
     launch_locked(c, cred, id, new, false).await
 }
 fn record_launch_refusal(c: &Control, p: &Principal, id: &str, reason: &'static str) -> Result<()> {
-    c.app.store.write(|tx| {
-        tx.execute(
-            "INSERT INTO refusals VALUES(?,?,?)",
-            params![p.username, reason, now()],
-        )?;
-        record(
-            tx,
-            &AuditEvent::new(&p.id, "sandbox.start", id, "denied", reason),
-        )?;
-        Ok(())
-    })
+    c.app.store.audit(&AuditEvent::new(
+        &p.id,
+        "sandbox.start",
+        id,
+        "denied",
+        reason,
+    ))?;
+    Ok(())
 }
 async fn launch_locked(
     c: &C,
@@ -1047,20 +1044,60 @@ pub(super) async fn overview(
     Extension(credential): Extension<Credential>,
 ) -> Reply {
     let (used, total, cpu) = super::metrics::snapshot().await;
-    c.app.store.read(|db|{
- let p = recheck(&c, db, &credential)?;
- let mut list=boxes(db)?;
- list.retain(|b|authorize(&p,b).is_ok());
- let reserved=totals(&list,None,"");
- let running=list.iter().filter(|b|b["state"]=="running").count();
- let mut refusals=vec![];
- {
- let mut s=db.prepare("SELECT actor,reason,time FROM refusals WHERE ? OR actor=? ORDER BY rowid DESC LIMIT 10")?;
- for r in s.query_map(params![p.admin,p.username],|r|Ok(json!({"username":r.get::<_,String>(0)?,"reason":r.get::<_,String>(1)?,"time":r.get::<_,u64>(2)?})))?{refusals.push(r?);}
- }
- Ok(Json(json!({"runtime":if c.demo{"demo"}else{"microsandbox"},"inventory_trusted":c.trusted.load(Ordering::Acquire),
- "gateway":c.demo&&records(db,"providers")?.iter().any(|x|x["enabled"]==true),
- "running":running,"reserved_cpu":reserved.cpu,"reserved_memory_mb":reserved.memory,"reserved_disk_mb":reserved.disk,
- "cpu_total":std::thread::available_parallelism().ok().map(|n|n.get()),"cpu_percent":cpu,"memory_used_mb":used,"memory_total_mb":total,"refusals":refusals})))
- })
+    c.app.store.read(|db| {
+        let tx = db.unchecked_transaction()?;
+        let p = recheck(&c, &tx, &credential)?;
+        let mut list = boxes(&tx)?;
+        list.retain(|b| authorize(&p, b).is_ok());
+        let reserved = totals(&list, None, "");
+        let running = list.iter().filter(|b| b["state"] == "running").count();
+        let gateway = c.demo
+            && records(&tx, "providers")?
+                .iter()
+                .any(|x| x["enabled"] == true);
+        let refusals = recent_refusals(&tx, &p)?;
+        Ok(Json(json!({
+            "runtime": if c.demo { "demo" } else { "microsandbox" },
+            "inventory_trusted": c.trusted.load(Ordering::Acquire),
+            "gateway": gateway,
+            "running": running,
+            "reserved_cpu": reserved.cpu,
+            "reserved_memory_mb": reserved.memory,
+            "reserved_disk_mb": reserved.disk,
+            "cpu_total": std::thread::available_parallelism().ok().map(|n| n.get()),
+            "cpu_percent": cpu,
+            "memory_used_mb": used,
+            "memory_total_mb": total,
+            "refusals": refusals,
+        })))
+    })
+}
+
+fn recent_refusals(db: &Connection, p: &Principal) -> rusqlite::Result<Vec<Value>> {
+    let actor = (!p.admin).then_some(p.id.as_str());
+    let actor_filter = if actor.is_some() {
+        "AND events.actor = ?1"
+    } else {
+        ""
+    };
+    let mut query = db.prepare(&format!(
+        "SELECT users.username, events.reason, events.time, events.action
+         FROM audit_events AS events JOIN users ON users.id = events.actor
+         WHERE {OVERVIEW_REFUSALS} {actor_filter}
+         ORDER BY events.time DESC, events.sequence DESC LIMIT 10"
+    ))?;
+    query
+        .query_map(rusqlite::params_from_iter(actor), |row| {
+            let username = row.get::<_, String>(0)?;
+            let reason = row.get::<_, String>(1)?;
+            let time = row.get::<_, u64>(2)?;
+            let action = row.get::<_, String>(3)?;
+            let reason = if action == "gateway.refuse" {
+                gateway::refusal_reason(&reason)
+            } else {
+                &reason
+            };
+            Ok(json!({"username": username, "reason": reason, "time": time}))
+        })?
+        .collect()
 }

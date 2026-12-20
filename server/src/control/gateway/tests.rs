@@ -431,13 +431,26 @@ async fn gateway_only_forwards_the_owning_token_and_resolves_the_model_alias() {
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(gateway.usage(), 0);
-    gateway.control.app.store.read(|db| -> rusqlite::Result<()> {
-        let denials: u64 = db.query_row("SELECT count(*) FROM audit_events WHERE action='gateway.refuse' AND outcome='deny' AND target='a'", [], |row| row.get(0))?;
-        assert_eq!(denials, 1);
-        let reason: String = db.query_row("SELECT reason FROM refusals WHERE actor='local'", [], |row| row.get(0))?;
-        assert!(!reason.contains("provider/concrete-model"));
-        Ok(())
-    }).unwrap();
+    gateway
+        .control
+        .app
+        .store
+        .read(|db| -> rusqlite::Result<()> {
+            let mut query = db.prepare(
+                "SELECT actor, target, outcome, reason FROM audit_events WHERE action = 'gateway.refuse'",
+            )?;
+            let mut rows = query.query([])?;
+            let refusal = rows.next()?.expect("gateway refusal");
+            assert_eq!(refusal.get::<_, String>(0)?, "local");
+            assert_eq!(refusal.get::<_, String>(1)?, "a");
+            assert_eq!(refusal.get::<_, String>(2)?, "deny");
+            assert_eq!(refusal.get::<_, String>(3)?, "gateway access denied");
+            assert!(rows.next()?.is_none());
+            let cached: u64 = db.query_row("SELECT count(*) FROM refusals", [], |row| row.get(0))?;
+            assert_eq!(cached, 0);
+            Ok(())
+        })
+        .unwrap();
 
     let accepted = gateway
         .chat(a.port, &a.token, "Workspace model", false)
@@ -454,6 +467,69 @@ async fn gateway_only_forwards_the_owning_token_and_resolves_the_model_alias() {
     assert_eq!(outbound["model"], "provider/concrete-model");
     assert_eq!(outbound["max_tokens"], 5);
     assert_eq!(gateway.usage(), 13);
+}
+
+#[tokio::test]
+async fn malformed_gateway_requests_are_audited_only_for_bound_sessions() {
+    let gateway = LoopbackGateway::new().await;
+    let owner = gateway.launch("owner").await;
+    let foreign = gateway.launch("foreign").await;
+    let post = |token: &str| {
+        gateway
+            .client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                owner.port
+            ))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(5))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"messages":[{"content":"synthetic private payload"}"#)
+            .send()
+    };
+    let store = &gateway.control.app.store;
+    let denials = || {
+        store.read(|db| -> rusqlite::Result<Vec<Value>> {
+        let mut query = db.prepare(
+            "SELECT actor, target, outcome, reason, versions FROM audit_events WHERE action = 'gateway.refuse'",
+        )?;
+        query.query_map([], |row| {
+            Ok(json!([
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, String>(4)?,
+            ]))
+        })?.collect()
+    }).unwrap()
+    };
+
+    assert_eq!(
+        post(&foreign.token).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(denials().is_empty());
+
+    let malformed = post(&owner.token).await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        malformed.json::<Value>().await.unwrap(),
+        json!({"error":"invalid chat completion request"})
+    );
+    let event = json!(["local", "owner", "deny", "invalid gateway request", "{}"]);
+    assert_eq!(denials(), [event.clone()]);
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE instance SET credential_generation = credential_generation + 1",
+                [],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        post(&owner.token).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(denials(), [event]);
 }
 
 async fn streaming_fixture(upstream: &str) -> LoopbackGateway {

@@ -4,6 +4,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(super) const OVERVIEW_REFUSALS: &str = "((action = 'gateway.refuse' AND outcome = 'deny')
+    OR (action = 'sandbox.start' AND outcome = 'denied'))";
+
 pub fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS resources(
@@ -14,6 +17,12 @@ pub fn migrate(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS instances(id TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS refusals(actor TEXT,reason TEXT,time INTEGER);",
     )?;
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS overview_refusals_time
+             ON audit_events(time DESC, sequence DESC) WHERE {OVERVIEW_REFUSALS};
+         CREATE INDEX IF NOT EXISTS overview_refusals_actor
+             ON audit_events(actor, time DESC, sequence DESC) WHERE {OVERVIEW_REFUSALS};"
+    ))?;
     Ok(())
 }
 pub fn epoch(db: &Connection) -> Result<u64> {
@@ -153,6 +162,8 @@ mod tests {
     #[test]
     fn versions_are_immutable() {
         let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../migrations/auth-001.sql"))
+            .unwrap();
         migrate(&db).unwrap();
         for i in 1..=3 {
             append(

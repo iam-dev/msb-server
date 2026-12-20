@@ -349,6 +349,9 @@ impl Store {
         self.write(|tx| {
             tx.execute("DELETE FROM audit_events WHERE
                 (action = 'gateway.call' AND time < ?1) OR (action <> 'gateway.call' AND time < ?2)", params![gateway_before,general_before])?;
+            if tx.table_exists(None, "refusals")? {
+                tx.execute("DELETE FROM refusals WHERE time < ?", [general_before])?;
+            }
             Ok(())
         })
     }

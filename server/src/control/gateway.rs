@@ -211,7 +211,7 @@ struct Scope {
     factor: Option<u64>,
 }
 
-fn authorize_session(db: &Connection, session: &Session) -> Result<(Scope, Value, Value)> {
+fn session_sandbox(db: &Connection, session: &Session) -> Result<Value> {
     if *session.revoked.borrow() || crate::store::generation(db)? != session.generation {
         return Err(Fault::deny());
     }
@@ -219,6 +219,11 @@ fn authorize_session(db: &Connection, session: &Session) -> Result<(Scope, Value
     if sandbox["state"] != "running" || num(&sandbox, "gateway_port") != u64::from(session.port) {
         return Err(Fault::deny());
     }
+    Ok(sandbox)
+}
+
+fn authorize_session(db: &Connection, session: &Session) -> Result<(Scope, Value, Value)> {
+    let sandbox = session_sandbox(db, session)?;
     let user =
         crate::store::lookup_principal(db, text(&sandbox, "owner"))?.ok_or_else(Fault::deny)?;
     let model = get(db, "models", text(&sandbox, "model_id"))?;
@@ -374,9 +379,7 @@ impl Drop for Charge {
 }
 
 fn audit_refusal(c: &C, session: &Session, error: &Fault) {
-    // The failed reservation has rolled back. Resolve the actor independently,
-    // and never log any guest request field or caller-supplied model name.
-    let Ok(row) = c.app.store.read(|db| sandbox(db, &session.sandbox)) else {
+    let Ok(row) = c.app.store.read(|db| session_sandbox(db, session)) else {
         return;
     };
     let owner = text(&row, "owner");
@@ -393,12 +396,16 @@ fn audit_refusal(c: &C, session: &Session, error: &Fault) {
         "deny",
         reason,
     ));
-    let _ = c.app.store.write(|tx| {
-        tx.execute(
-            "INSERT INTO refusals(actor,reason,time) SELECT username,?,? FROM users WHERE id=?",
-            params![reason, now(), owner],
-        )
-    });
+}
+
+pub(super) fn refusal_reason(reason: &str) -> &str {
+    match reason {
+        "model allowance exhausted"
+        | "gateway access denied"
+        | "invalid gateway request"
+        | "gateway unavailable" => reason,
+        _ => "gateway request refused",
+    }
 }
 
 async fn chat(
@@ -421,7 +428,9 @@ async fn chat(
         .client
         .as_ref()
         .ok_or_else(|| Fault::unavailable("gateway unavailable"))?;
-    let Json(input) = body.map_err(|_| Fault::bad("invalid chat completion request"))?;
+    let Json(input) = body
+        .map_err(|_| Fault::bad("invalid chat completion request"))
+        .inspect_err(|error| audit_refusal(&c, &session, error))?;
     let (scope, endpoint, request, streaming, reservation) = c
         .app
         .store
