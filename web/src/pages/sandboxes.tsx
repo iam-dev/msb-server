@@ -3,7 +3,7 @@ import { ArrowLeft, Box, Clock, Folder, Play, Plus, Search, ShieldCheck, Square,
 import { lazy, Suspense, useState } from 'react'
 import { type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
 import { granted, Link, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
-import { memory, number } from '@/lib/utils'
+import { dateTime, memory, number } from '@/lib/utils'
 import { SandboxFiles } from '@/components/files'
 import { SandboxForm } from '@/components/sandbox-form'
 import { SandboxState, SandboxTable } from '@/components/sandbox-table'
@@ -113,6 +113,10 @@ export function SandboxDetail({ id }: { id: string }) {
   const running = sandbox.state === 'running'
   const startable = ['stopped', 'error', 'failed', 'external'].includes(sandbox.state)
   const removable = startable || sandbox.state === 'quarantined'
+  const diskOnly = ['stopped', 'error', 'failed'].includes(sandbox.state)
+  const cpu = sandbox.cpu == null ? undefined : number.format(sandbox.cpu) + ' vCPU'
+  const ram = sandbox.memory_mb == null ? undefined : memory(sandbox.memory_mb)
+  const access = sandbox.last_admin_access
 
   return <div className="page-stack">
     <div><Button asChild size="sm" variant="ghost"><Link href="/sandboxes"><ArrowLeft size={16} /> Sandboxes</Link></Button></div>
@@ -127,6 +131,10 @@ export function SandboxDetail({ id }: { id: string }) {
       {sandbox.external && <Badge>External</Badge>}
     </div>
     {!deleting && <ErrorMessage error={change.error || result.error} />}
+    {access && <div className="callout inline-callout">
+      <span><strong>Last administrator access</strong> · {access.by} · <code>{access.action}</code></span>
+      <time>{dateTime(access.time)}</time>
+    </div>}
     <div className="detail-tabs" aria-label="Sandbox views" role="group">
       {detailViews.map(({ label, icon: Icon }) => <button key={label} type="button" aria-pressed={tab === label} onClick={() => setTab(label)}>{Icon && <Icon size={16} />}{label}</button>)}
     </div>
@@ -141,8 +149,8 @@ export function SandboxDetail({ id }: { id: string }) {
       <Detail term="Session generation" value={sandbox.session_generation ?? sandbox.generation} />
       <Detail term="Runtime version" value={sandbox.runtime_version ?? sandbox.microsandbox_version} />
       <Detail term="Admission decision" value={sandbox.admission_decision} />
-      <Detail term="CPU" value={number.format(sandbox.cpu) + ' vCPU'} />
-      <Detail term="Memory" value={memory(sandbox.memory_mb)} />
+      <Detail term="CPU" value={cpu} />
+      <Detail term="Memory" value={ram} />
       <Detail term="Disk reservation" value={typeof sandbox.disk_mb === 'number' ? memory(sandbox.disk_mb) : undefined} />
     </dl></Panel>}
     {tab === 'Terminal' && (running
@@ -150,14 +158,15 @@ export function SandboxDetail({ id }: { id: string }) {
       : <Panel title="Terminal"><Empty title="Start the sandbox to open a terminal" /></Panel>)}
     {tab === 'Files' && <SandboxFiles sandbox={id} writable={running} />}
     {tab === 'Logs' && <SandboxLogs endpoint={endpoint} />}
-    {tab === 'Policy' && <Panel title="Effective network rules"><RuleList rules={sandbox.rules ?? []} /></Panel>}
+    {tab === 'Policy' && <SandboxPolicy sandbox={sandbox} />}
     {tab === 'Usage' && <Panel title="Sandbox usage"><dl className="details-grid">
       <Detail term="Active model" value={sandbox.model} />
       <Detail term="Gateway requests" value={sandbox.requests ?? sandbox.gateway_requests} />
       <Detail term="Input tokens" value={sandbox.input_tokens} />
       <Detail term="Output tokens" value={sandbox.output_tokens} />
-      <Detail term="Reserved CPU" value={number.format(sandbox.cpu) + ' vCPU'} />
-      <Detail term="Reserved memory" value={memory(sandbox.memory_mb)} />
+      <Detail term="Reserved CPU" value={diskOnly ? '0 vCPU' : cpu} />
+      <Detail term="Reserved memory" value={diskOnly ? '0 MB' : ram} />
+      <Detail term="Reserved disk" value={typeof sandbox.disk_mb === 'number' ? memory(sandbox.disk_mb) : undefined} />
     </dl></Panel>}
     <Modal open={deleting} onOpenChange={setDeleting} title="Delete sandbox"
       description={'Permanently remove ' + sandbox.name + ' and its files?'}>
@@ -189,4 +198,27 @@ export function RuleList({ rules }: { rules: Rule[] }) {
     <Badge tone={rule.action === 'allow' ? 'green' : 'amber'}>{rule.action}</Badge>
     <code>{rule.host}</code><code>{rule.protocol?.toUpperCase() || 'Any protocol'}</code><code>{rule.port || 'Any port'}</code>
   </li>)}</ol>
+}
+
+function SandboxPolicy({ sandbox }: { sandbox: Sandbox }) {
+  const overview = useResource<Overview>('/overview')
+  if (!sandbox.default) return <Panel title="Effective network rules"><Empty title="No launch policy recorded" /></Panel>
+  const hosts = sandbox.blocked_hosts ?? []
+  const providerBlocks = sandbox.provider_block_count ?? hosts.length
+  const simulated = overview.data?.runtime === 'demo'
+  return <Panel title="Effective network rules"
+    description={simulated ? 'Configured rules for the demo simulator' : 'Rules recorded at launch'}
+    action={<Badge tone={sandbox.default === 'deny' ? 'green' : 'amber'}>Default: {sandbox.default}</Badge>}>
+    <div className="panel-body policy-layers">
+      <h3>Mandatory rules</h3>
+      <ul>
+        <li>DNS is confined to the Microsandbox DNS gateway.</li>
+        <li>Cloud metadata and loopback are blocked.</li>
+        <li>Direct host access is blocked outside the DNS gateway{sandbox.model ? ' and the sandbox’s gateway listener' : ''}.</li>
+        {providerBlocks > 0 && <li>{hosts.length ? 'Provider destinations are blocked: ' + hosts.join(', ') : 'Configured provider destinations are blocked.'}</li>}
+      </ul>
+    </div>
+    <div className="panel-note">Template rules in evaluation order</div>
+    <RuleList rules={sandbox.rules ?? []} />
+  </Panel>
 }

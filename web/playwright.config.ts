@@ -8,7 +8,7 @@ export default defineConfig({
     launchOptions: { executablePath: process.env.CHROMIUM_PATH },
   },
   webServer: [
-    { command: 'npm run preview -- --host 127.0.0.1 --port 4173 --strictPort --bypass-lock', port: 4173, reuseExistingServer: !process.env.CI },
-    { command: 'npm run preview -- --host 127.0.0.1 --port 4174 --strictPort --bypass-lock', port: 4174, reuseExistingServer: !process.env.CI },
+    { command: 'npm run preview -- --host 127.0.0.1 --port 4173 --strictPort --bypass-lock', port: 4173, reuseExistingServer: false },
+    { command: 'npm run preview -- --host 127.0.0.1 --port 4174 --strictPort --bypass-lock', port: 4174, reuseExistingServer: false },
   ],
 })

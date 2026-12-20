@@ -48,8 +48,10 @@ export type Model = Versioned & {
 export type Sandbox = {
   id: string; name: string; owner: string; username: string; state: SandboxState
   template: string; template_id: string; image: string; model?: string | null
-  policy_version: number; cpu: number; memory_mb: number; outdated: boolean
-  external: boolean; rules?: Rule[]
+  policy_version?: number; cpu?: number | null; memory_mb?: number | null; outdated: boolean
+  external: boolean; rules?: Rule[]; default?: 'allow' | 'deny'; blocked_hosts?: string[]
+  provider_block_count?: number
+  last_admin_access?: { by: string; time: string | number; action: string }
   [key: string]: unknown
 }
 export type SandboxState = 'running' | 'stopped' | 'starting' | 'stopping' | 'quarantined' | 'external' | 'error' | 'failed' | 'deleting'

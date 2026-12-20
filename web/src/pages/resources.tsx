@@ -72,7 +72,7 @@ export function Secrets() {
     <ResourceManager<Secret> endpoint="/secrets" title="Secret store" single="secret" fields={(editing) => [
       name,
       { key: 'env', label: 'Environment variable', required: true },
-      { key: 'hosts', label: 'Allowed hosts', kind: 'list', required: true, wide: true, hint: 'Separate exact domain names with commas.' },
+      { key: 'hosts', label: 'Allowed hosts', kind: 'list', required: true, wide: true, hint: 'An allowed destination can receive and disclose the credential. Enter exact domain names separated by commas.' },
       { key: 'value', label: editing ? 'New secret value' : 'Secret value', kind: 'password', required: !editing, wide: true, hint: editing ? 'Leave blank to retain the current value.' : undefined },
     ]} columns={[
       { accessorKey: 'name', header: 'Secret' },
@@ -177,9 +177,9 @@ export function Gateway() {
         { accessorKey: 'enabled', header: 'Status', cell: ({ row }) => <Badge tone={row.original.enabled ? 'green' : 'neutral'}>{row.original.enabled ? 'Enabled' : 'Disabled'}</Badge> },
       ]} />
     <Modal open={revoke !== null} onOpenChange={(open) => { if (!open) setRevoke(null) }}
-      title="Revoke gateway session" description="Close the session and interrupt its requests in progress.">
+      title="Revoke gateway session" description="Stop the sandbox, close its gateway session, and interrupt requests in progress.">
       <ErrorMessage error={mutation.error} />
-      <div className="form-footer"><Button variant="danger" disabled={mutation.isPending} onClick={() => revoke && mutation.mutate(revoke)}>Revoke session</Button></div>
+      <div className="form-footer"><Button variant="danger" disabled={mutation.isPending} onClick={() => revoke && mutation.mutate(revoke)}>Revoke and stop sandbox</Button></div>
     </Modal>
   </div>
 }
