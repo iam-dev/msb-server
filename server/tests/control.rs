@@ -933,13 +933,13 @@ async fn image_cache_protects_template_digests_and_oci_aliases() {
 
 #[tokio::test]
 async fn image_associations_follow_template_grants_and_sandbox_ownership() {
-    async fn request(
+    async fn send(
         router: &Router,
         method: &str,
         path: &str,
         body: Value,
         session: Option<&(String, String)>,
-    ) -> (Option<String>, Value) {
+    ) -> axum::response::Response {
         let mut req = Request::builder()
             .method(method)
             .uri(format!("/api/v1{path}"))
@@ -950,7 +950,17 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
             req = req.header("cookie", cookie).header("x-csrf-token", csrf);
         }
         let req = req.body(Body::from(body.to_string())).unwrap();
-        let res = router.clone().oneshot(req).await.unwrap();
+        router.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn request(
+        router: &Router,
+        method: &str,
+        path: &str,
+        body: Value,
+        session: Option<&(String, String)>,
+    ) -> (Option<String>, Value) {
+        let res = send(router, method, path, body, session).await;
         let (parts, body) = res.into_parts();
         let body = to_bytes(body, 1024 * 1024).await.unwrap();
         assert!(
@@ -983,15 +993,10 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
         .store
         .init_admin("admin", "a sufficiently long password", false)
         .unwrap();
-    let routes = control::routes(
-        state.clone(),
-        Arc::new(FakeRuntime::default()),
-        true,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    let runtime = Arc::new(FakeRuntime::default());
+    let routes = control::routes(state.clone(), runtime.clone(), true, false, None)
+        .await
+        .unwrap();
     let router = app(state, routes);
     let admin = login(&router, "admin").await;
     let (_, operator) = request(
@@ -1066,6 +1071,21 @@ async fn image_associations_follow_template_grants_and_sandbox_ownership() {
         assert_eq!(row["templates"], json!(["granted-template"]));
         assert_eq!(row["sandboxes"], json!(["owned-guest"]));
     }
+
+    let (entered, resume) = runtime.pause_next_list_images().await;
+    let listing = send(&router, "GET", "/images", Value::Null, Some(&admin));
+    let revoke = async {
+        entered.await.unwrap();
+        let logout = send(&router, "POST", "/logout", Value::Null, Some(&admin)).await;
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+        resume.send(()).unwrap();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(listing, revoke)
+    })
+    .await
+    .expect("image listing and logout did not complete");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
