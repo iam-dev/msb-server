@@ -166,6 +166,31 @@ test('an owner can cancel a launch while Start is pending', async ({ context, pa
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
 
+test('a cancelled create that disappears clears the cached sandbox detail', async ({ context, page }) => {
+  await isolateApi(context, administrator)
+  let removed = false
+  await page.route('**/api/v1/sandboxes', (route) => route.fulfill({ json: removed ? [] : [startingSandbox] }))
+  await page.route('**/api/v1/sandboxes/workspace', (route) => removed
+    ? route.fulfill({ status: 404, json: { error: 'Not found' } })
+    : route.fulfill({ json: startingSandbox }))
+  await page.route('**/api/v1/sandboxes/workspace/cancel', (route) => {
+    removed = true
+    return route.fulfill({ json: { cancel_requested: true } })
+  })
+
+  await page.goto('/sandboxes/workspace')
+  const heading = page.getByRole('heading', { name: 'my-workspace' })
+  const cancel = page.getByRole('button', { name: 'Cancel launch' })
+  await expect(heading).toBeVisible()
+  await cancel.click()
+  await expect(page.getByText('Sandbox unavailable')).toBeVisible()
+  await expect(heading).toHaveCount(0)
+  await expect(cancel).toHaveCount(0)
+  await expect(page.getByText(/cleanup is in progress/i)).toHaveCount(0)
+  await page.getByRole('main').getByRole('link', { name: 'Sandboxes', exact: true }).click()
+  await expect(page.getByText('No sandboxes found')).toBeVisible()
+})
+
 test('a stale cancel reports the conflict and leaves the replacement launch alone', async ({ context, page }) => {
   await isolateApi(context, administrator)
   let current = startingSandbox

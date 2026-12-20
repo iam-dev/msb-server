@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
 import { ArrowLeft, Box, Clock, Folder, Play, Plus, RotateCcw, Search, ShieldCheck, Square, Terminal as TerminalIcon, Trash2 } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
-import { type GatewayRefusal, type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
+import { ApiError, type GatewayRefusal, type Model, type NewSandbox, type Overview, type Rule, type Sandbox, type Template, identifier } from '@/lib/api'
 import { granted, Link, sandboxAvailability, useDashboard, useResource, visibleSandboxes } from '@/lib/dashboard'
 import { dateTime, memory, number } from '@/lib/utils'
 import { DataTable } from '@/components/data-table'
@@ -139,10 +139,11 @@ export function SandboxDetail({ id }: { id: string }) {
     },
     onSettled: refresh,
   })
-  const sandbox = result.data && visibleSandboxes([result.data], user)[0]
+  const missing = result.error instanceof ApiError && result.error.status === 404
+  const sandbox = !missing && result.data && visibleSandboxes([result.data], user)[0]
   if (!sandbox) return <div className="page-stack">
     <Button asChild size="sm" variant="ghost"><Link href="/sandboxes"><ArrowLeft size={16} /> Sandboxes</Link></Button>
-    {result.isPending ? <Loading /> : result.error ? <ErrorMessage error={result.error} retry={() => void result.refetch()} />
+    {result.isPending ? <Loading /> : result.error && !missing ? <ErrorMessage error={result.error} retry={() => void result.refetch()} />
       : <Empty title="Sandbox unavailable" />}
   </div>
 
