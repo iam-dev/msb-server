@@ -645,3 +645,22 @@ async fn stale_conformance_never_selects_an_unusable_capped_model() {
         .await;
     assert_eq!(b["model_id"], other["id"]);
 }
+
+#[tokio::test]
+async fn disabling_a_provider_does_not_require_decrypting_its_key() {
+    let d = Demo::new().await;
+    let mut provider = d.post("/providers", json!({
+        "name":"Test","url":"https://provider.example.org","enabled":true,"key":"fixture-key"
+    })).await;
+    let path = format!("/providers/{}", provider["id"].as_str().unwrap());
+    let tmp = d.close();
+    let state = AppState::open(tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
+    let extra = control::routes(state.clone(), Arc::new(FakeRuntime::default()), true, true, None).await.unwrap();
+    let d = Demo { _tmp:tmp,router:app(state.clone(),extra),state };
+    provider["enabled"] = json!(false);
+    d.ok("PUT", &path, provider.clone()).await;
+    provider["enabled"] = json!(true);
+    assert_eq!(d.call("PUT", &path, provider.clone()).await.0,400);
+    let with_key = Demo::open(d.close(),Arc::new(FakeRuntime::default()),true).await;
+    with_key.ok("PUT",&path,provider).await;
+}
