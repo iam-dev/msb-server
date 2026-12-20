@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use futures_util::stream;
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
-use crate::validate::{file_size, guest_path, resources, terminal_size};
+use crate::validate::{
+    file_size, guest_path, normalize_ref, repository_digest, resources, terminal_size,
+};
 use crate::*;
 
 const LOG_HISTORY: usize = 1024;
@@ -162,6 +164,11 @@ impl Runtime for FakeRuntime {
     async fn delete(&self, id: &str) -> Result<()> {
         let mut state = self.state.lock().await;
         let key = state.sandbox_key(id)?;
+        if state.sandboxes[&key].info.state != SandboxState::Stopped {
+            return Err(RuntimeError::Conflict(
+                "stop the sandbox before deleting it".into(),
+            ));
+        }
         state.sandboxes.remove(&key);
         Ok(())
     }
@@ -211,7 +218,9 @@ impl Runtime for FakeRuntime {
             .values()
             .filter(|image| {
                 !keep.contains(&image.reference)
-                    && !keep.contains(&image.digest)
+                    && !keep.iter().any(|reference| {
+                        repository_digest(reference) == Some(image.digest.as_str())
+                    })
                     && state.uses(image).is_empty()
             })
             .map(|image| image.reference.clone())
@@ -378,19 +387,6 @@ impl Runtime for FakeRuntime {
         });
         Ok(Terminal { control, output })
     }
-}
-
-pub(crate) fn normalize_ref(reference: &str) -> Result<String> {
-    if reference.starts_with("sha256:")
-        && reference.len() == 71
-        && reference[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Ok(reference.to_ascii_lowercase());
-    }
-    let parsed: oci_spec::distribution::Reference = reference
-        .parse()
-        .map_err(|_| RuntimeError::Invalid("invalid OCI image reference".into()))?;
-    Ok(parsed.whole())
 }
 
 fn child_name(path: &str, directory: &str) -> Option<String> {

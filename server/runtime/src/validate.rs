@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use crate::{LaunchConfig, Result, RuntimeError};
 
 pub(crate) const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -58,7 +56,7 @@ pub(crate) fn resources(config: &LaunchConfig) -> Result<(u8, u32, u32)> {
         ));
     };
     for mount in &config.mounts {
-        if !Path::new(&mount.host).is_absolute() {
+        if !mount.host.is_absolute() {
             return Err(RuntimeError::Invalid(
                 "host mount must use an absolute path".into(),
             ));
@@ -66,4 +64,24 @@ pub(crate) fn resources(config: &LaunchConfig) -> Result<(u8, u32, u32)> {
         guest_path(&mount.guest, false)?;
     }
     Ok((cpus, memory, disk))
+}
+
+pub(crate) fn normalize_ref(reference: &str) -> Result<String> {
+    if reference.starts_with("sha256:")
+        && reference.len() == 71
+        && reference[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(reference.to_ascii_lowercase());
+    }
+    let parsed: oci_spec::distribution::Reference = reference
+        .parse()
+        .map_err(|_| RuntimeError::Invalid("invalid OCI image reference".into()))?;
+    Ok(parsed.whole())
+}
+
+pub(crate) fn repository_digest(reference: &str) -> Option<&str> {
+    if reference.starts_with("sha256:") {
+        return Some(reference);
+    }
+    reference.rsplit_once('@').map(|(_, digest)| digest)
 }

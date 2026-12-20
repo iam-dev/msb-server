@@ -113,6 +113,8 @@ async fn contract(runtime: &dyn Runtime) {
         runtime.start(&sandbox.id, None).await.unwrap().state,
         SandboxState::Running
     );
+    assert!(runtime.delete(&sandbox.id).await.is_err());
+    runtime.stop(&sandbox.id).await.unwrap();
     runtime.delete(&sandbox.id).await.unwrap();
     assert!(runtime.inventory().await.unwrap().is_empty());
     assert!(
@@ -133,8 +135,88 @@ async fn fake_contract() {
 #[tokio::test]
 #[ignore = "requires microsandbox 0.8.5, KVM or Apple Silicon, and registry access"]
 async fn microsandbox_contract() {
+    with_real_catalog(|runtime| async move { contract(runtime.as_ref()).await }).await;
+}
+
+#[cfg(feature = "sdk")]
+#[tokio::test]
+#[ignore = "requires a microVM host and a 30-minute real-time idle"]
+async fn microsandbox_terminal_resizes_and_survives_thirty_minutes_idle() {
+    with_real_catalog(|runtime| async move {
+        let launch = LaunchConfig {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            ..Default::default()
+        };
+        let sandbox = runtime.create(&launch).await.unwrap();
+        let command = [
+            "/bin/sh".into(),
+            "-c".into(),
+            "stty -echo; printf 'ready\\n'; while IFS= read -r _; do stty size; done".into(),
+        ];
+        let mut terminal = runtime
+            .terminal(&sandbox.id, &command, 24, 80)
+            .await
+            .unwrap();
+        wait_for_output(&mut terminal.output, b"ready").await;
+        terminal.control.resize(43, 107).await.unwrap();
+        terminal.control.write(b"size\n").await.unwrap();
+        wait_for_output(&mut terminal.output, b"43 107").await;
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        terminal.control.write(b"still running\n").await.unwrap();
+        wait_for_output(&mut terminal.output, b"43 107").await;
+        terminal.control.close().await.unwrap();
+    })
+    .await;
+}
+
+#[cfg(feature = "sdk")]
+async fn wait_for_output(output: &mut msb_runtime::TerminalStream, marker: &[u8]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut observed = Vec::new();
+        while !observed.windows(marker.len()).any(|chunk| chunk == marker) {
+            observed.extend(output.next().await.unwrap().unwrap());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "sdk")]
+async fn with_real_catalog<F, Work>(work: F)
+where
+    F: FnOnce(std::sync::Arc<msb_runtime::MicrosandboxRuntime>) -> Work,
+    Work: std::future::Future<Output = ()>,
+{
+    use futures_util::FutureExt;
+    use msb_runtime::MicrosandboxRuntime;
+    use std::{panic::AssertUnwindSafe, sync::Arc};
+
     let home = tempfile::tempdir().unwrap();
-    contract(&msb_runtime::MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap()).await;
+    let runtime = Arc::new(MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap());
+    let outcome = AssertUnwindSafe(work(runtime.clone())).catch_unwind().await;
+    let cleanup = async {
+        if let Some(sandbox) = runtime
+            .inventory()
+            .await?
+            .into_iter()
+            .find(|row| row.name == NAME)
+        {
+            runtime.stop(&sandbox.id).await?;
+            runtime.delete(&sandbox.id).await?;
+        }
+        Ok::<(), msb_runtime::RuntimeError>(())
+    };
+    if let Err(error) = cleanup.await {
+        let retained = home.keep();
+        panic!(
+            "SDK fixture cleanup failed in {}: {error}",
+            retained.display()
+        );
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
@@ -173,4 +255,12 @@ fn credential_debug_output_is_redacted() {
     assert!(!debug.contains("gateway-credential"));
     assert!(!debug.contains("secret-credential"));
     assert!(!debug.contains("environment-credential"));
+}
+
+#[tokio::test]
+async fn fake_prune_protects_the_tag_for_a_digest_pinned_template() {
+    let runtime = FakeRuntime::default();
+    let image = runtime.pull_image(IMAGE).await.unwrap();
+    let pinned = format!("docker.io/library/alpine@{}", image.digest);
+    assert!(runtime.prune_images(&[pinned]).await.unwrap().is_empty());
 }
