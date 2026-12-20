@@ -115,6 +115,7 @@ pub fn completeness(registry: &[ProofDef], loaded: &Loaded, fx: &Fixtures) -> Ve
     let mut problems = loaded.warnings.clone();
     let mut seen: BTreeMap<_, usize> = BTreeMap::new();
     let mut meta_by_os: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut commits = BTreeSet::new();
     let mut digests: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for report in loaded
         .reports
@@ -145,6 +146,24 @@ pub fn completeness(registry: &[ProofDef], loaded: &Loaded, fx: &Fixtures) -> Ve
             problems.push(format!(
                 "{label} has a dirty proofs commit ({})",
                 meta.proofs_commit
+            ));
+        } else if meta.proofs_commit.len() != 40
+            || !meta
+                .proofs_commit
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            problems.push(format!(
+                "{label} has an invalid proofs commit ({:?}); expected a full Git commit hash",
+                meta.proofs_commit
+            ));
+        } else {
+            commits.insert(meta.proofs_commit.as_str());
+        }
+        if os == "macos" && !matches!(meta.arch.as_str(), "aarch64" | "arm64") {
+            problems.push(format!(
+                "{label} needs Apple Silicon, got architecture {:?}",
+                meta.arch
             ));
         }
         let mode = meta.fixtures_mode.as_str();
@@ -207,6 +226,9 @@ pub fn completeness(registry: &[ProofDef], loaded: &Loaded, fx: &Fixtures) -> Ve
     for (id, os) in missing_reports(registry, loaded) {
         problems.push(format!("missing report for {id} {os}"));
     }
+    if commits.len() > 1 {
+        problems.push("approval reports use multiple proofs commits".to_owned());
+    }
     for (os, metadata) in meta_by_os {
         let first = metadata[0];
         for (field, differs) in [
@@ -225,12 +247,6 @@ pub fn completeness(registry: &[ProofDef], loaded: &Loaded, fx: &Fixtures) -> Ve
                 metadata
                     .iter()
                     .any(|meta| meta.msb_sdk_version != first.msb_sdk_version),
-            ),
-            (
-                "proofs commits",
-                metadata
-                    .iter()
-                    .any(|meta| meta.proofs_commit != first.proofs_commit),
             ),
         ] {
             if differs {

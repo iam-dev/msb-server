@@ -82,7 +82,7 @@ fn campaign() -> Loaded {
                         "sha256:alpine"
                     }
                     .to_owned(),
-                    proofs_commit: "abcdef01".to_owned(),
+                    proofs_commit: "abcdef0123456789abcdef0123456789abcdef01".to_owned(),
                     fixtures_mode: if matches!(run.fixtures, FixtureNeed::Controlled) {
                         "controlled"
                     } else {
@@ -215,7 +215,7 @@ fn supplementary_reports_are_not_judged() {
     let mut supplementary = loaded.reports[0].clone();
     supplementary.meta.supplementary = true;
     supplementary.meta.os = "macos".to_owned();
-    supplementary.meta.arch = "aarch64".to_owned();
+    supplementary.meta.arch = "x86_64".to_owned();
     supplementary.meta.fixtures_mode = "public".to_owned();
     supplementary.meta.proofs_commit = "dirty-dirty".to_owned();
     supplementary.checks.clear();
@@ -265,6 +265,56 @@ fn dirty_commit_is_a_problem() {
             .iter()
             .any(|problem| problem.contains("dirty proofs commit"))
     );
+    assert!(!matrix(&manifest(), &loaded, &Fixtures::none()).1);
+}
+
+#[test]
+fn different_linux_and_mac_revisions_cannot_approve_the_campaign() {
+    let mut loaded = campaign();
+    for report in loaded.reports.iter_mut().filter(|r| r.meta.os == "macos") {
+        report.meta.proofs_commit = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    }
+    let (rendered, approved) = matrix(&manifest(), &loaded, &Fixtures::none());
+    assert!(!approved);
+    assert!(rendered.contains("approval reports use multiple proofs commits"));
+}
+
+#[test]
+fn unverified_proofs_revisions_cannot_approve_the_campaign() {
+    for revision in [
+        "",
+        "unknown",
+        "abcdef01",
+        "g123456789abcdef0123456789abcdef01234567",
+    ] {
+        let mut loaded = campaign();
+        for report in &mut loaded.reports {
+            report.meta.proofs_commit = revision.to_owned();
+        }
+        let (rendered, approved) = matrix(&manifest(), &loaded, &Fixtures::none());
+        assert!(!approved, "approved revision {revision:?}");
+        assert!(rendered.contains("invalid proofs commit"));
+    }
+}
+
+#[test]
+fn intel_mac_evidence_cannot_approve_the_campaign() {
+    let mut loaded = campaign();
+    for report in loaded.reports.iter_mut().filter(|r| r.meta.os == "macos") {
+        report.meta.arch = "x86_64".to_owned();
+    }
+    let (rendered, approved) = matrix(&manifest(), &loaded, &Fixtures::none());
+    assert!(!approved);
+    assert!(rendered.contains("P0-10 macos needs Apple Silicon"));
+}
+
+#[test]
+fn mac_approval_accepts_arm64_architecture_label() {
+    let mut loaded = campaign();
+    for report in loaded.reports.iter_mut().filter(|r| r.meta.os == "macos") {
+        report.meta.arch = "arm64".to_owned();
+    }
+    assert!(matrix(&manifest(), &loaded, &Fixtures::none()).1);
 }
 
 #[test]

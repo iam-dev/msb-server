@@ -88,7 +88,9 @@ untouched.
 
 Check **Completeness** for missing or duplicate reports, invalid JSON, fixture
 mismatches, dirty commits, unexpected paths and inventory errors. Approval
-reports on each OS must agree on run ID, SDK and runtime versions, commit
+reports from Linux and macOS must share the same full, clean Git commit.
+The macOS report must identify Apple Silicon (`aarch64` or `arm64`).
+Within each OS, reports must agree on run ID, SDK and runtime versions,
 and digest per image family. Supplementary evidence appears separately.
 
 Exit `0` requires a complete campaign and a `Pass` or `FallbackVerified` for
