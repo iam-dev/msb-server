@@ -32,9 +32,11 @@ Authenticated users can list images. Only administrators can change the cache. U
 | `DELETE /images?reference=registry.example.org%2Fworkspace%3Astable` | No body | `{}` |
 | `POST /images/prune` | No body | Array of removed references, or `[]` if nothing was removed |
 
-The server checks usage again before removal. Invalid references return HTTP 400, missing images 404, protected references 409 and runtime failures 503. If a change fails, refresh the list before trying again. A runtime may have made partial changes.
+The server checks usage again before removal. Invalid references return HTTP 400. A missing cached image returns 404. On pull, a registry error containing only `NAME_UNKNOWN` or `MANIFEST_UNKNOWN` codes also returns 404. Protected references return 409. Registry configuration errors, mixed or unstructured registry errors and unclassified runtime failures return 503. If a change fails, refresh the list before trying again. A runtime may have made partial changes.
 
-Use `GET /audit?q=image.` to inspect cache operations. For dispatched changes, match the `started` and `success` or `error` events by their shared `versions.operation` ID. A start without a result means the final state is unknown. A rejected request to remove a protected image has no runtime dispatch. Audit events omit raw image references and backend diagnostics.
+If the administrator signs out or loses access during a pull or prune, the server withholds the image metadata or removed references. The runtime can still finish the change. Check the cache and audit log from an authorized session before retrying.
+
+Use `GET /audit?q=image.` to inspect cache operations. For dispatched changes, match the `started` and `success` or `error` events by their shared `versions.operation` ID. A start without a result means the final state is unknown. If the server’s usage check blocks a removal, the log records `denied` without dispatching the removal. A conflict detected by the runtime records `started` then `error`. Audit events omit raw image references and backend diagnostics.
 
 ## Cancel a pending launch
 
