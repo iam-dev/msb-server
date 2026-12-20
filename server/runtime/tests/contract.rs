@@ -68,7 +68,7 @@ async fn contract(runtime: &dyn Runtime) {
         .terminal(&sandbox.id, &["cat".to_owned()], 24, 80)
         .await
         .unwrap();
-    terminal.control.resize(43, 107).await.unwrap();
+    terminal.control.resize(43, 132).await.unwrap();
     terminal.control.write(b"vm-terminal\n").await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         let marker = b"vm-terminal";

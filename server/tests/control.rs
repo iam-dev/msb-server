@@ -422,3 +422,45 @@ async fn provider_during_start_checks_the_reserved_policy_before_publishing() {
     assert_eq!(generation(), 1);
     assert_eq!(d.get("/providers").await.as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn unrecognized_running_inventory_is_quarantined_only_on_the_server() {
+    use msb_runtime::{LaunchConfig, Runtime, SandboxState};
+    for local in [true, false] {
+        let runtime = Arc::new(FakeRuntime::default());
+        let guest = runtime
+            .create(&LaunchConfig {
+                name: "unrelated".into(),
+                image: "alpine:latest".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = if local { Mode::Local } else { Mode::Server };
+        let state = AppState::open(tmp.path().join("db"), mode, "localhost".into()).unwrap();
+        let _router = control::routes(state.clone(), runtime.clone(), false, local, None)
+            .await
+            .unwrap();
+        let body: String = state
+            .store
+            .read::<_, rusqlite::Error>(|db| {
+                db.query_row("SELECT body FROM instances", [], |row| row.get(0))
+            })
+            .unwrap();
+        let row: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(row["runtime_id"], guest.id);
+        assert_eq!(row["external"], local);
+        assert_eq!(row["quarantined"], !local);
+        let inventory = runtime.inventory().await.unwrap();
+        assert_eq!(inventory.len(), 1);
+        if local {
+            assert_eq!(inventory[0], guest);
+            assert_eq!(row["state"], "running");
+        } else {
+            assert_eq!(inventory[0].state, SandboxState::Stopped);
+            assert_eq!(row["state"], "quarantined");
+            assert_eq!(row["confirmed_stopped"], true);
+        }
+    }
+}
