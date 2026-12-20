@@ -12,6 +12,7 @@ pub(in super::super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS gateway_rolling ON gateway_calls(user,model,started);
          CREATE INDEX IF NOT EXISTS gateway_call_time ON gateway_calls(started);
+         CREATE INDEX IF NOT EXISTS gateway_sandbox_time ON gateway_calls(sandbox,started);
          CREATE TABLE IF NOT EXISTS gateway_probes(
            model TEXT NOT NULL, provider TEXT NOT NULL, version INTEGER NOT NULL,
            upstream TEXT NOT NULL, factor INTEGER, revision INTEGER NOT NULL DEFAULT 0,

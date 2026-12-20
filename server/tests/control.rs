@@ -1424,6 +1424,66 @@ async fn gateway_usage_saturates_active_session_totals() {
 }
 
 #[tokio::test]
+async fn sandbox_usage_saturates_independently_in_inventory() {
+    let d = GatewayUsage::new().await;
+    let before = d.get("/sandboxes", &d.admin).await;
+    let id = |name| {
+        before
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    let member_id = id("member-box");
+    let admin_id = id("admin-box");
+    let insert =
+        "INSERT INTO gateway_calls(user,sandbox,model,started,charged,prompt,output,outcome)
+                  SELECT user,sandbox,model,unixepoch()-86300,0,
+                         CASE WHEN sandbox=?1 THEN 9223372036854775807 ELSE 3 END,
+                         CASE WHEN sandbox=?2 THEN 9223372036854775807 ELSE 2 END,
+                         'success'
+                  FROM gateway_calls CROSS JOIN (VALUES (1), (2), (3))
+                  WHERE (sandbox=?1 AND outcome='pending') OR sandbox=?2";
+    d.state
+        .store
+        .write(|tx| tx.execute(insert, [member_id, admin_id]))
+        .unwrap();
+
+    let stats = |b: &Value| json!([b["requests"], b["input_tokens"], b["output_tokens"]]);
+    let admin_list = d.get("/sandboxes", &d.admin).await;
+    let boxes = admin_list.as_array().unwrap();
+    assert_eq!(boxes.len(), 2);
+    for (id, session, expected) in [
+        (member_id, &d.member, json!([5, u64::MAX, 12])),
+        (admin_id, &d.admin, json!([4, 18, u64::MAX])),
+    ] {
+        let listed = boxes.iter().find(|b| b["id"] == id).unwrap();
+        let detail = d.get(&format!("/sandboxes/{id}"), session).await;
+        assert_eq!(stats(listed), expected);
+        assert_eq!(stats(&detail), expected);
+    }
+
+    let member_list = d.get("/sandboxes", &d.member).await;
+    assert_eq!(member_list.as_array().unwrap().len(), 1);
+    assert_eq!(member_list[0]["id"], member_id);
+    assert_eq!(
+        send(
+            &d.router,
+            "GET",
+            &format!("/sandboxes/{admin_id}"),
+            Value::Null,
+            Some(&d.member),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+    );
+}
+
+#[tokio::test]
 async fn model_usage_is_per_caller_and_includes_pending_reservations() {
     let d = GatewayUsage::new().await;
     let member = d.get("/models", &d.member).await;

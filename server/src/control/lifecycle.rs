@@ -265,12 +265,16 @@ fn visible(db: &Connection, p: &Principal, mut b: Value) -> Result<Value> {
     authorize(p, &b)?;
     b["outdated"] = json!(outdated(db, &b)?);
     b["provider_block_count"] = json!(strings(&b["blocked_hosts"]).count());
-    let (requests, input, output): (u64, u64, u64) = db.query_row(
-        "SELECT count(*),coalesce(sum(prompt),0),coalesce(sum(output),0)
-         FROM gateway_calls WHERE sandbox=? AND started>=?",
-        params![text(&b, "id"), now().saturating_sub(86400)],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let mut query =
+        db.prepare("SELECT prompt,output FROM gateway_calls WHERE sandbox=? AND started>=?")?;
+    let mut observations = query.query(params![text(&b, "id"), now().saturating_sub(86400)])?;
+    let (mut requests, mut input, mut output) = (0_u64, 0_u64, 0_u64);
+    // SQLite's integer SUM can overflow even when the total fits in a u64.
+    while let Some(row) = observations.next()? {
+        requests = requests.saturating_add(1);
+        input = input.saturating_add(row.get(0)?);
+        output = output.saturating_add(row.get(1)?);
+    }
     b["requests"] = json!(requests);
     b["input_tokens"] = json!(input);
     b["output_tokens"] = json!(output);
