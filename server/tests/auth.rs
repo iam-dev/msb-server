@@ -3,8 +3,10 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use msb_server::{AppState, Mode, app, store::Store};
+use msb_runtime::{FakeRuntime, Runtime, SandboxState};
+use msb_server::{AppState, Mode, app, control, store::Store};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -487,53 +489,151 @@ async fn local_credentials_are_per_start_and_server_routes_are_absent() {
 }
 
 #[tokio::test]
-async fn restoring_online_snapshot_rejects_all_previous_credentials() {
-    let (dir, state, router) = setup(Mode::Server);
+async fn restore_after_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite3");
+    let state = AppState::open(&path, Mode::Server, AUTHORITY.into()).unwrap();
+    state.store.init_admin("admin", PASSWORD, false).unwrap();
+    let runtime = Arc::new(FakeRuntime::default());
+    let routes = control::routes(state.clone(), runtime.clone(), true, false, Some(&[1; 32]))
+        .await
+        .unwrap();
+    let router = app(state.clone(), routes);
+
     let (cookie, csrf) = login(&router).await;
-    let browser = browser(&cookie, &csrf);
-    let (_, _, token) = call(&router, "POST", "/tokens", json!({"name":"old"}), &browser).await;
-    let bearer = format!("Bearer {}", token["token"].as_str().unwrap());
-    let path = state.store.path().to_path_buf();
+    let (other_cookie, other_csrf) = login(&router).await;
+    let signed_in = browser(&cookie, &csrf);
+    let still_active = browser(&other_cookie, &other_csrf);
+    let mut tokens = Vec::new();
+    for (name, headers) in [("revoked", &signed_in), ("still active", &still_active)] {
+        let (status, _, token) =
+            call(&router, "POST", "/tokens", json!({"name":name}), headers).await;
+        assert_eq!(status, StatusCode::CREATED, "{token}");
+        let bearer = format!("Bearer {}", token["token"].as_str().unwrap());
+        assert_eq!(
+            call(
+                &router,
+                "GET",
+                "/me",
+                Value::Null,
+                &[("authorization", &bearer)],
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        tokens.push((token["id"].as_str().unwrap().to_owned(), bearer));
+    }
     let snapshot = dir.path().join("backup.sqlite3");
     let generation = state.store.generation().unwrap();
     state.store.backup(&snapshot).unwrap();
-    let token_id = token["id"].as_str().unwrap();
+    let (revoked_id, revoked_bearer) = &tokens[0];
     assert_eq!(
         call(
             &router,
             "DELETE",
-            &format!("/tokens/{token_id}"),
+            &format!("/tokens/{revoked_id}"),
             Value::Null,
-            &browser
+            &signed_in
         )
         .await
         .0,
         StatusCode::NO_CONTENT
     );
+    assert_eq!(
+        call(&router, "POST", "/logout", Value::Null, &signed_in)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    for headers in [
+        &[("authorization", revoked_bearer.as_str())][..],
+        &signed_in,
+    ] {
+        assert_eq!(
+            call(&router, "GET", "/me", Value::Null, headers).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let post = |route, data| call(&router, "POST", route, data, &still_active);
+    let (status, _, policy) = post(
+        "/policies",
+        json!({"name":"restricted","default":"deny","rules":[
+            {"action":"allow","host":"private.example.org","port":443}
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let (status, _, secret) = post(
+        "/secrets",
+        json!({"name":"private","env":"ACCESS","hosts":["private.example.org"],"value":"fixture"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{secret}");
+    let (status, _, template) = post(
+        "/templates",
+        json!({"name":"alpine","image":"docker.io/library/alpine:latest","cpu":1,
+            "memory_mb":256,"policy_id":policy["id"],"secret_ids":[secret["id"]]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{template}");
+    let (status, _, guest) = post(
+        "/sandboxes",
+        json!({"name":"newer","template_id":template["id"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{guest}");
+    assert_eq!(guest["state"], "running");
+    let runtime_id = guest["runtime_id"].as_str().unwrap();
+    assert!(runtime.has_bindings(runtime_id).await);
+
     drop(router);
     drop(state);
     Store::restore(&path, &snapshot, Mode::Server).unwrap();
-    let restored = AppState::open(&path, Mode::Server, AUTHORITY.into()).unwrap();
-    assert!(restored.store.generation().unwrap() > generation);
-    assert!(restored.store.needs_restore_reconciliation().unwrap());
-    let restored = app(restored, Router::new());
-    assert_eq!(
-        call(&restored, "GET", "/me", Value::Null, &browser).await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            &restored,
-            "GET",
-            "/me",
-            Value::Null,
-            &[("authorization", &bearer)]
-        )
+    let state = AppState::open(&path, Mode::Server, AUTHORITY.into()).unwrap();
+    assert!(state.store.generation().unwrap() > generation);
+    assert!(state.store.needs_restore_reconciliation().unwrap());
+    let routes = control::routes(state.clone(), runtime.clone(), true, false, Some(&[1; 32]))
         .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    let (_, _) = login(&restored).await;
+        .unwrap();
+    assert!(!state.store.needs_restore_reconciliation().unwrap());
+    let restored = app(state, routes);
+    for headers in [
+        &signed_in[..],
+        &still_active,
+        &[("authorization", tokens[0].1.as_str())],
+        &[("authorization", tokens[1].1.as_str())],
+    ] {
+        assert_eq!(
+            call(&restored, "GET", "/me", Value::Null, headers).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let (new_cookie, new_csrf) = login(&restored).await;
+    let (status, _, guests) = call(
+        &restored,
+        "GET",
+        "/sandboxes",
+        Value::Null,
+        &browser(&new_cookie, &new_csrf),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{guests}");
+    assert_eq!(guests.as_array().unwrap().len(), 1);
+    let quarantined = &guests[0];
+    assert_ne!(quarantined["id"], guest["id"]);
+    assert_eq!(quarantined["runtime_id"], runtime_id);
+    assert_eq!(quarantined["state"], "quarantined");
+    assert_eq!(quarantined["quarantined"], true);
+    assert_eq!(quarantined["confirmed_stopped"], true);
+    assert_eq!(quarantined["bindings_pending"], false);
+    let inventory = runtime.inventory().await.unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].id, runtime_id);
+    assert_eq!(inventory[0].state, SandboxState::Stopped);
+    assert!(!runtime.has_bindings(runtime_id).await);
 }
 
 #[tokio::test]
