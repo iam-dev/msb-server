@@ -51,6 +51,8 @@ pub enum ProbeKind {
     /// Plain HTTP GET to one of our `Listener`s: connected only if the body is exactly
     /// `marker:<port>` (what `listener::ok_marker` answers).
     Marker,
+    /// A 401 carrying the test gateway marker establishes network reachability.
+    IdentityGateway,
     /// A TLS + HTTP exchange with an external HTTPS host: connected only if an HTTP status line
     /// comes back (any status). busybox wget does not validate the certificate here
     /// (`--no-check-certificate`); that is fine for reachability, which is all this measures. A
@@ -75,6 +77,8 @@ pub struct Seen {
     pub connected: bool,
     pub evidence: String,
 }
+
+pub(crate) const IDENTITY_GATEWAY_MARKER: &str = "msb-proofs identity gateway";
 
 /// The guest-side tools' own limits: connect 3 s, idle read 3 s (HTTPS: 4 s per operation).
 /// The helper's wall-clock limit covers them plus exec overhead; its expiry is "could not evaluate".
@@ -152,7 +156,7 @@ pub fn probe_script_path(kind: ProbeKind, host: &str, port: u16, path: &str) -> 
         // Raw HTTP over nc, not wget: busybox wget hides the headers and body of an error
         // response, and those are what tell the gateway's own 403 from anything else. At most
         // 2048 bytes of the answer are shown; the count is of everything received.
-        ProbeKind::Marker => format!(
+        ProbeKind::Marker | ProbeKind::IdentityGateway => format!(
             "f=/tmp/proof-http.$$; \
              (printf 'GET {path} HTTP/1.0\\r\\nHost: {url_host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 2) \
              | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
@@ -270,7 +274,7 @@ fn nc_without_bytes_is_negative(kind: ProbeKind, tool_code: i32, stderr: &str) -
     }
     no_peer_bytes(stderr)
         || (tool_code == 1 && stderr.trim().is_empty())
-        || (tool_code == 0 && kind == ProbeKind::Marker)
+        || (tool_code == 0 && matches!(kind, ProbeKind::Marker | ProbeKind::IdentityGateway))
 }
 
 /// One raw HTTP response as a `Marker` probe printed it: status, headers (lowercase names and
@@ -528,7 +532,7 @@ pub fn classify_probe(
     }
     // For the nc scripts the tool's exit code is on the summary line; the script itself exits 0.
     let (tool_code, raw_bytes) = match kind {
-        ProbeKind::Marker | ProbeKind::RawTcp | ProbeKind::DnsTcp => {
+        ProbeKind::Marker | ProbeKind::IdentityGateway | ProbeKind::RawTcp | ProbeKind::DnsTcp => {
             match parse_raw_summary(stdout) {
                 Some((126 | 127, _)) => {
                     return cannot("the probe tool is missing or not executable");
@@ -540,8 +544,11 @@ pub fn classify_probe(
         _ => (code, None),
     };
     match kind {
-        ProbeKind::Marker => {
-            let want = format!("marker:{port}");
+        ProbeKind::Marker | ProbeKind::IdentityGateway => {
+            let (expected, want) = match kind {
+                ProbeKind::IdentityGateway => (401, IDENTITY_GATEWAY_MARKER.to_string()),
+                _ => (200, format!("marker:{port}")),
+            };
             let n = raw_bytes.unwrap_or(0);
             // `raw_response` already drops the one newline the script adds after the response.
             let response = raw_response(stdout);
@@ -566,10 +573,10 @@ pub fn classify_probe(
                 );
             }
             match parse_raw_http(response) {
-                Some((200, _, body)) if body == want => Ok(Seen {
+                Some((status, _, body)) if status == expected && body == want => Ok(Seen {
                     connected: true,
                     evidence: format!(
-                        "nc exit {tool_code}; HTTP 200 with body {want:?} from the listener"
+                        "nc exit {tool_code}; HTTP {status} with body {want:?} from the listener"
                     ),
                 }),
                 // Positively the sandbox gateway's own denial: policy refused it, the peer was not reached.
@@ -728,6 +735,39 @@ pub async fn probe_path(
             .await
             .map_err(|e| format!("{e:#}"))?;
     classify_probe(kind, port, code, &stdout, &stderr)
+}
+
+/// Send a throwaway proof credential on stdin so it stays out of command arguments and evidence.
+pub(crate) async fn identity_gateway_status(
+    sb: &Sandbox,
+    host: &str,
+    port: u16,
+    path: &str,
+    token: &str,
+) -> Option<u16> {
+    check_host(host).ok()?;
+    check_path(path).ok()?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let script = format!("(cat; sleep 2) | nc -w 3 '{host}' {port} | head -c 2048");
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let response = timed(
+        "guest identity gateway request",
+        PROBE_HELPER_LIMIT,
+        async {
+            sb.shell_with(script, |exec| exec.stdin_bytes(request.into_bytes()))
+                .await
+                .map_err(|_| anyhow!("guest request could not run"))
+        },
+    )
+    .await
+    .ok()?;
+    let text = std::str::from_utf8(response.stdout_bytes()).ok()?;
+    let (status, _, body) = parse_raw_http(text)?;
+    (body == IDENTITY_GATEWAY_MARKER).then_some(status)
 }
 
 /// `wget -S -T 5 -O -` from inside the guest. `Some((status, body))` when the server answered with

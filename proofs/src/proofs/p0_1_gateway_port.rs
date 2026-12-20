@@ -246,7 +246,7 @@ impl HostListeners {
 /// The host's primary outbound address, taken from the routing table: a UDP `connect` to a
 /// reserved TEST-NET address only selects a route, it sends nothing. `None` when no route exists
 /// or the answer is loopback (which would not be a LAN address).
-fn lan_address() -> Option<IpAddr> {
+pub(super) fn lan_address() -> Option<IpAddr> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
