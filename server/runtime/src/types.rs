@@ -219,6 +219,7 @@ pub trait Runtime: Send + Sync {
 
     /// Stop and confirm a terminal VM state before returning success.
     async fn stop(&self, id: &str) -> Result<()>;
+    /// Remove an already stopped sandbox and its persisted storage.
     async fn delete(&self, id: &str) -> Result<()>;
 
     async fn list_images(&self) -> Result<Vec<ImageInfo>>;

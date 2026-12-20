@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,13 +18,16 @@ use microsandbox::{
     NetworkPolicy, Sandbox, SandboxConfig, SandboxListBuilder,
 };
 use microsandbox_image::{GlobalCache, Platform, PullOptions, PullPolicy, Reference, Registry};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::fake::normalize_ref;
-use crate::validate::{file_size, guest_path, resources, terminal_size};
+use crate::validate::{
+    file_size, guest_path, normalize_ref, repository_digest, resources, terminal_size,
+};
 use crate::*;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const GUEST_START_TIMEOUT: Duration = Duration::from_secs(30);
+const SDK_VERSION: &str = "0.8.5";
 const CONNECTION_LIMIT: usize = 1024;
 const MANAGED: &str = "msb-server.managed";
 const DECLARED_ENV: &str = "msb-server.env-keys";
@@ -35,7 +38,8 @@ const DNS_PORT: u16 = 53;
 pub struct MicrosandboxRuntime {
     local: LocalContext,
     context: Arc<dyn Context>,
-    operations: Mutex<()>,
+    image_operations: Mutex<()>,
+    lifecycle: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     local_mode: bool,
 }
 
@@ -65,9 +69,66 @@ impl MicrosandboxRuntime {
         Ok(Self {
             local,
             context,
-            operations: Mutex::new(()),
+            image_operations: Mutex::new(()),
+            lifecycle: Mutex::new(BTreeMap::new()),
             local_mode,
         })
+    }
+
+    async fn lock_sandbox(&self, name: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut lifecycle = self.lifecycle.lock().await;
+            lifecycle.retain(|_, lock| lock.strong_count() > 0);
+            let lock = lifecycle.entry(name.to_owned()).or_default();
+            lock.upgrade().unwrap_or_else(|| {
+                let active = Arc::new(Mutex::new(()));
+                *lock = Arc::downgrade(&active);
+                active
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    fn verify_launch_runtime(&self) -> Result<()> {
+        use microsandbox::setup::{resolve_runtime, resolve_runtime_version};
+        let runtime = resolve_runtime(self.local.config())
+            .map_err(|error| sdk_error("find launch runtime", error))?;
+        let version = resolve_runtime_version(runtime.msb_path)
+            .map_err(|error| sdk_error("verify launch runtime version", error))?;
+        if version.is_none_or(|version| version.to_string() != SDK_VERSION) {
+            return Err(RuntimeError::Unavailable(format!(
+                "sandbox launches require microsandbox {SDK_VERSION}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn start_command(&self, record: &SandboxRecord, command: &[String]) -> Result<()> {
+        let Some((program, args)) = command.split_first() else {
+            return Ok(());
+        };
+        let config = active_config(record)?;
+        let options = ExecOptions {
+            args: args.to_vec(),
+            ..Default::default()
+        };
+        let mut handle = self
+            .context
+            .sandbox_ops()
+            .exec_stream(
+                self.context.clone(),
+                record.name(),
+                &config,
+                program.clone(),
+                options,
+            )
+            .await
+            .map_err(|error| sdk_error("start guest workload", error))?;
+        wait_for_exec_start(&mut handle, "guest workload").await?;
+        // Drain output to release guest backpressure. The SDK keeps the output in
+        // the sandbox's own log store, without retaining a host buffer here.
+        tokio::spawn(async move { while handle.recv().await.is_some() {} });
+        Ok(())
     }
 
     async fn records(&self) -> Result<Vec<SandboxRecord>> {
@@ -191,26 +252,61 @@ impl MicrosandboxRuntime {
             .await
             .map_err(|error| sdk_error("validate launch", error))?;
         let network = &config.spec.network;
-        let dns_rebind = network
-            .dns
-            .as_ref()
-            .is_some_and(|dns| dns.rebind_protection);
-        if !network.enabled
-            || !network.strict
-            || !network.ports.is_empty()
-            || network.interface.is_some()
-            || network.outbound_proxy.is_some()
-            || network.secrets.is_some()
-            || network.trust_host_cas
-            || !dns_rebind
-            || network.max_tcp_connections != Some(CONNECTION_LIMIT)
-            || network.max_udp_connections != Some(CONNECTION_LIMIT)
-            || encode(&network.policy)? != encode(&Some(policy))?
-            || config.spec.deployment_profile != DeploymentProfile::SingleTenant
-        {
-            return Err(RuntimeError::Unavailable(
-                "microsandbox settings conflict with managed sandbox restrictions".into(),
-            ));
+        let matches_policy = serde_json::to_value(&network.policy).map_err(|_| {
+            RuntimeError::Backend("stored network policy could not be encoded".into())
+        })? == serde_json::to_value(Some(policy)).map_err(|_| {
+            RuntimeError::Backend("compiled network policy could not be encoded".into())
+        })?;
+        let conflicts = [
+            (!network.enabled, "network disabled"),
+            (!network.strict, "relaxed network policy"),
+            (!network.ports.is_empty(), "published ports"),
+            (
+                network
+                    .interface
+                    .as_ref()
+                    .is_some_and(|interface| *interface != Default::default()),
+                "interface override",
+            ),
+            (network.outbound_proxy.is_some(), "outbound proxy"),
+            (
+                network
+                    .secrets
+                    .as_ref()
+                    .is_some_and(|secrets| !secrets.secrets.is_empty()),
+                "network secrets",
+            ),
+            (network.trust_host_cas, "host CA trust"),
+            (
+                network
+                    .dns
+                    .as_ref()
+                    .is_some_and(|dns| !dns.rebind_protection),
+                "disabled DNS rebinding protection",
+            ),
+            (
+                network.max_tcp_connections != Some(CONNECTION_LIMIT),
+                "TCP connection limit",
+            ),
+            (
+                network.max_udp_connections != Some(CONNECTION_LIMIT),
+                "UDP connection limit",
+            ),
+            (!matches_policy, "network policy"),
+            (
+                config.spec.deployment_profile != DeploymentProfile::SingleTenant,
+                "deployment profile",
+            ),
+        ];
+        let settings = conflicts
+            .into_iter()
+            .filter_map(|(conflict, setting)| conflict.then_some(setting))
+            .collect::<Vec<_>>();
+        if !settings.is_empty() {
+            return Err(RuntimeError::Unavailable(format!(
+                "microsandbox settings conflict with managed sandbox restrictions ({})",
+                settings.join(", ")
+            )));
         }
         Ok(config)
     }
@@ -315,47 +411,68 @@ impl MicrosandboxRuntime {
 #[async_trait]
 impl Runtime for MicrosandboxRuntime {
     fn version(&self) -> &str {
-        "0.8.5"
+        SDK_VERSION
     }
 
     async fn inventory(&self) -> Result<Vec<SandboxInfo>> {
         self.records().await?.iter().map(info).collect()
     }
 
-    async fn create(&self, config: &LaunchConfig) -> Result<SandboxInfo> {
-        let _operation = self.operations.lock().await;
-        let config = self.launch_config(config).await?;
+    async fn create(&self, launch: &LaunchConfig) -> Result<SandboxInfo> {
+        let _operation = self.lock_sandbox(&launch.name).await;
+        let config = self.launch_config(launch).await?;
+        self.verify_launch_runtime()?;
         let sandbox = Sandbox::ctx(&self.local)
             .create_detached(config)
             .await
             .map_err(|error| sdk_error("create and start sandbox", error))?;
-        info(&self.record(sandbox.name()).await?)
+        let record = self.record(sandbox.name()).await?;
+        if record.id() != sandbox.id() {
+            return Err(RuntimeError::Conflict(
+                "launched sandbox was replaced".into(),
+            ));
+        }
+        self.start_command(&record, &launch.command).await?;
+        info(&record)
     }
 
     async fn start(&self, id: &str, config: Option<&LaunchConfig>) -> Result<SandboxInfo> {
-        let _operation = self.operations.lock().await;
         let record = self.record(id).await?;
+        let _operation = self.lock_sandbox(record.name()).await;
+        let record = record
+            .refresh()
+            .await
+            .map_err(|error| sdk_error("check sandbox before start", error))?;
         match (state(record.status_snapshot()), config) {
             (SandboxState::Running, None) => return info(&record),
-            (SandboxState::Stopped, Some(config)) => self.update_for_start(&record, config).await?,
+            (SandboxState::Stopped, Some(config)) => {
+                self.verify_launch_runtime()?;
+                self.update_for_start(&record, config).await?;
+            }
             (SandboxState::Stopped, None) => {}
             _ => return Err(RuntimeError::Conflict("sandbox is not stopped".into())),
         }
-        record
+        let _sandbox = record
             .start_detached()
             .await
             .map_err(|error| sdk_error("start sandbox", error))?;
-        info(
-            &record
-                .refresh()
-                .await
-                .map_err(|error| sdk_error("confirm sandbox start", error))?,
-        )
+        let record = record
+            .refresh()
+            .await
+            .map_err(|error| sdk_error("confirm sandbox start", error))?;
+        if let Some(config) = config {
+            self.start_command(&record, &config.command).await?;
+        }
+        info(&record)
     }
 
     async fn stop(&self, id: &str) -> Result<()> {
-        let _operation = self.operations.lock().await;
         let record = self.record(id).await?;
+        let _operation = self.lock_sandbox(record.name()).await;
+        let record = record
+            .refresh()
+            .await
+            .map_err(|error| sdk_error("check sandbox before stop", error))?;
         if state(record.status_snapshot()) == SandboxState::Stopped {
             return Ok(());
         }
@@ -373,10 +490,10 @@ impl Runtime for MicrosandboxRuntime {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
-        let _operation = self.operations.lock().await;
-        self.record(id)
-            .await?
-            .destroy()
+        let record = self.record(id).await?;
+        let _operation = self.lock_sandbox(record.name()).await;
+        record
+            .remove()
             .await
             .map_err(|error| sdk_error("delete sandbox", error))
     }
@@ -392,10 +509,10 @@ impl Runtime for MicrosandboxRuntime {
         let reference: Reference = reference
             .parse()
             .map_err(|_| RuntimeError::Invalid("invalid OCI image reference".into()))?;
-        let _operation = self.operations.lock().await;
+        let _operation = self.image_operations.lock().await;
         let settings = self
             .local
-            .registry_config(reference.resolve_registry(), RegistryOptions::default())
+            .registry_config(reference.registry(), RegistryOptions::default())
             .await
             .map_err(|error| sdk_error("resolve registry settings", error))?;
         let cache = GlobalCache::new(&self.local.cache_dir())
@@ -432,7 +549,7 @@ impl Runtime for MicrosandboxRuntime {
     }
 
     async fn remove_image(&self, reference: &str) -> Result<()> {
-        let _operation = self.operations.lock().await;
+        let _operation = self.image_operations.lock().await;
         let reference = normalize_ref(reference)?;
         Image::remove_local(&self.local, &reference, false)
             .await
@@ -440,17 +557,15 @@ impl Runtime for MicrosandboxRuntime {
     }
 
     async fn prune_images(&self, keep: &[String]) -> Result<Vec<String>> {
-        let _operation = self.operations.lock().await;
+        let _operation = self.image_operations.lock().await;
         let mut protected_refs = BTreeSet::new();
         let mut protected_digests = BTreeSet::new();
         for reference in keep {
             let reference = normalize_ref(reference)?;
-            if reference.starts_with("sha256:") {
-                protected_digests.insert(reference);
-            } else {
-                if let Some((_, digest)) = reference.rsplit_once('@') {
-                    protected_digests.insert(digest.to_owned());
-                }
+            if let Some(digest) = repository_digest(&reference) {
+                protected_digests.insert(digest.to_owned());
+            }
+            if !reference.starts_with("sha256:") {
                 protected_refs.insert(reference);
             }
         }
@@ -475,7 +590,6 @@ impl Runtime for MicrosandboxRuntime {
     }
 
     async fn logs(&self, id: &str, tail: usize, follow: bool) -> Result<LogStream> {
-        let _operation = self.operations.lock().await;
         let record = self.record(id).await?;
         let options = LogOptions {
             tail: Some(tail.min(10_000)),
@@ -516,7 +630,6 @@ impl Runtime for MicrosandboxRuntime {
     // provider operations below dial the existing agent only.
     async fn list_files(&self, id: &str, path: &str) -> Result<Vec<FileEntry>> {
         let path = guest_path(path, true)?;
-        let _operation = self.operations.lock().await;
         let record = self.running(id).await?;
         let entries = self
             .context
@@ -541,7 +654,6 @@ impl Runtime for MicrosandboxRuntime {
 
     async fn read_file(&self, id: &str, path: &str) -> Result<Vec<u8>> {
         let path = guest_path(path, false)?;
-        let _operation = self.operations.lock().await;
         let record = self.running(id).await?;
         let mut file = self
             .context
@@ -564,7 +676,6 @@ impl Runtime for MicrosandboxRuntime {
     async fn write_file(&self, id: &str, path: &str, data: &[u8]) -> Result<()> {
         let path = guest_path(path, false)?;
         file_size(data.len())?;
-        let _operation = self.operations.lock().await;
         let record = self.running(id).await?;
         self.context
             .sandbox_ops()
@@ -575,7 +686,6 @@ impl Runtime for MicrosandboxRuntime {
 
     async fn delete_file(&self, id: &str, path: &str) -> Result<()> {
         let path = guest_path(path, false)?;
-        let _operation = self.operations.lock().await;
         let record = self.running(id).await?;
         self.context
             .sandbox_ops()
@@ -592,13 +702,8 @@ impl Runtime for MicrosandboxRuntime {
         cols: u16,
     ) -> Result<Terminal> {
         terminal_size(rows, cols)?;
-        let _operation = self.operations.lock().await;
         let record = self.running(id).await?;
-        let config = record
-            .active_config()
-            .map_err(|error| sdk_error("read active terminal settings", error))?
-            .map_or_else(|| record.config(), Ok)
-            .map_err(|error| sdk_error("read terminal settings", error))?;
+        let config = active_config(&record)?;
         let fallback_shell = config.spec.runtime.shell.as_deref().unwrap_or("/bin/sh");
         let (command, args) = command
             .split_first()
@@ -632,14 +737,7 @@ impl Runtime for MicrosandboxRuntime {
             stdin,
             closed: AtomicBool::new(false),
         });
-        match handle.recv().await {
-            Some(ExecEvent::Started { .. }) => {}
-            _ => {
-                return Err(RuntimeError::Backend(
-                    "guest terminal process did not start".into(),
-                ));
-            }
-        }
+        wait_for_exec_start(&mut handle, "guest terminal process").await?;
         terminal.resize(rows, cols).await?;
         let output = Box::pin(async_stream::try_stream! {
             while let Some(event) = handle.recv().await {
@@ -656,6 +754,23 @@ impl Runtime for MicrosandboxRuntime {
             control: terminal,
             output,
         })
+    }
+}
+
+fn active_config(record: &SandboxRecord) -> Result<SandboxConfig> {
+    record
+        .active_config()
+        .and_then(|active| active.map_or_else(|| record.config(), Ok))
+        .map_err(|error| sdk_error("read active sandbox configuration", error))
+}
+
+async fn wait_for_exec_start(handle: &mut microsandbox::ExecHandle, program: &str) -> Result<()> {
+    match tokio::time::timeout(GUEST_START_TIMEOUT, handle.recv()).await {
+        Ok(Some(ExecEvent::Started { .. })) => Ok(()),
+        Ok(_) => Err(RuntimeError::Backend(format!("{program} did not start"))),
+        Err(_) => Err(RuntimeError::Unavailable(format!(
+            "{program} startup is unconfirmed"
+        ))),
     }
 }
 
@@ -976,5 +1091,77 @@ impl Drop for SdkTerminal {
                 let _ = control.kill().await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch() -> LaunchConfig {
+        LaunchConfig {
+            name: "launch-test".into(),
+            image: "docker.io/library/alpine:latest".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_launch_keeps_default_deny_and_runtime_restrictions() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let config = runtime.launch_config(&launch()).await.unwrap();
+        assert_eq!(config.spec.network.max_tcp_connections, Some(1024));
+        assert_eq!(config.spec.network.max_udp_connections, Some(1024));
+        assert!(!config.spec.network.trust_host_cas);
+        assert!(config.spec.network.ports.is_empty());
+        let policy = serde_json::to_value(config.spec.network.policy).unwrap();
+        assert_eq!(policy["default_egress"], "deny");
+        assert_eq!(policy["default_ingress"], "deny");
+    }
+
+    #[tokio::test]
+    async fn launch_rejects_unverified_gateway_and_secret_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let mut launch = launch();
+        launch.gateway = Some(GatewayConfig {
+            port: 4000,
+            token: "session-token".into(),
+        });
+        assert!(matches!(
+            runtime.launch_config(&launch).await,
+            Err(RuntimeError::Unsupported(_))
+        ));
+        launch.gateway = None;
+        launch.secrets.push(SecretBinding {
+            name: "test-key".into(),
+            env: "TEST_KEY".into(),
+            value: "private".into(),
+            hosts: vec!["receiver.example".into()],
+        });
+        assert!(matches!(
+            runtime.launch_config(&launch).await,
+            Err(RuntimeError::Unsupported(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn restart_fails_when_it_would_use_a_stale_network_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = MicrosandboxRuntime::new(Some(home.path().to_owned())).unwrap();
+        let mut launch = launch();
+        let current = runtime.launch_config(&launch).await.unwrap();
+        launch.rules.push(NetworkRule {
+            action: NetworkAction::Deny,
+            destination: "blocked.example".into(),
+            protocol: None,
+            port: None,
+        });
+        let desired = runtime.launch_config(&launch).await.unwrap();
+        assert!(matches!(
+            check_saved_settings(&current, &desired),
+            Err(RuntimeError::Unsupported(_))
+        ));
     }
 }
