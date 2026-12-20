@@ -1,8 +1,4 @@
 //! The proof manifest: which proofs exist, where and how each runs.
-//!
-//! An entry whose proof module exists points at its `expected` and `run`; every other entry is a
-//! stub: no expected checks, and a report with no checks (so its verdict is `Inconclusive`).
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -17,6 +13,9 @@ mod p0_3_identity;
 mod p0_4_rule_precedence;
 pub(crate) mod p0_5_secrets;
 pub(crate) mod p0_6_orphan_recovery;
+mod p1_7_opencode;
+mod p1_8_terminal;
+mod p2_9_denied_feed;
 mod reconfig_support;
 
 pub enum FixtureNeed {
@@ -40,8 +39,6 @@ pub struct ProofDef {
     pub id: &'static str,
     /// The proof's title, from the plan's task heading.
     pub title: &'static str,
-    // Read by the completeness check in the report command.
-    #[allow(dead_code)]
     pub mandatory: bool,
     pub image_family: &'static str,
     pub runs: &'static [RunSpec],
@@ -53,28 +50,12 @@ pub struct ProofDef {
 pub fn declared_paths(id: &str) -> &'static [(&'static str, PathRole)] {
     match id {
         "P0-2" => p0_2_restart_reconfig::PATHS,
+        "P2-9" => &[
+            ("default-level", PathRole::Primary),
+            ("debug-level", PathRole::Fallback),
+        ],
         _ => &[],
     }
-}
-
-fn no_expected(_: &Fixtures) -> Vec<Expected> {
-    Vec::new()
-}
-
-/// A placeholder `run`: a report with no checks, titled like its entry.
-macro_rules! stub {
-    ($id:literal) => {
-        |cx| {
-            Box::pin(async move {
-                let title = registry()
-                    .into_iter()
-                    .find(|d| d.id == $id)
-                    .map(|d| d.title)
-                    .unwrap_or($id);
-                ProofReport::new($id, title, &cx.meta)
-            })
-        }
-    };
 }
 
 const LINUX_CONTROLLED: RunSpec = RunSpec {
@@ -174,8 +155,8 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: false,
             image_family: "node",
             runs: &[LINUX_UNUSED],
-            expected: no_expected,
-            run: stub!("P1-7"),
+            expected: p1_7_opencode::expected,
+            run: |cx| Box::pin(p1_7_opencode::run(cx)),
         },
         ProofDef {
             id: "P1-8",
@@ -183,8 +164,8 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: false,
             image_family: "alpine",
             runs: &[LINUX_UNUSED],
-            expected: no_expected,
-            run: stub!("P1-8"),
+            expected: p1_8_terminal::expected,
+            run: |cx| Box::pin(p1_8_terminal::run(cx)),
         },
         ProofDef {
             id: "P2-9",
@@ -192,8 +173,8 @@ pub fn registry() -> Vec<ProofDef> {
             mandatory: false,
             image_family: "alpine",
             runs: &[LINUX_CONTROLLED],
-            expected: no_expected,
-            run: stub!("P2-9"),
+            expected: p2_9_denied_feed::expected,
+            run: |cx| Box::pin(p2_9_denied_feed::run(cx)),
         },
     ]
 }
@@ -269,6 +250,45 @@ mod new_proof_inventory_tests {
                     .iter()
                     .any(|e| e.id == id && e.kind == Kind::Required),
                 "{id}"
+            );
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_requests_have_their_own_inventory() {
+        let manifest = registry();
+        let proof = manifest.iter().find(|proof| proof.id == "P1-7").unwrap();
+        let expected = (proof.expected)(&Fixtures::none());
+        assert_eq!(expected.len(), 13);
+        assert!(expected.iter().any(|check| check.id == "second-turn"));
+    }
+
+    #[test]
+    fn terminal_inventory_requires_exit_and_resize() {
+        let manifest = registry();
+        let proof = manifest.iter().find(|proof| proof.id == "P1-8").unwrap();
+        let ids = (proof.expected)(&Fixtures::none());
+        for id in ["exit-status", "resize", "idle-120s"] {
+            assert!(ids.iter().any(|entry| entry.id == id), "missing {id}");
+        }
+    }
+
+    #[test]
+    fn denied_feed_checks_both_verbosity_paths() {
+        let manifest = registry();
+        let proof = manifest.iter().find(|proof| proof.id == "P2-9").unwrap();
+        let expected = (proof.expected)(&Fixtures::none());
+        for path in ["default-level", "debug-level"] {
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|check| { check.path == Some(path) && check.id.ends_with("/visible") })
+                    .count(),
+                5
             );
         }
     }

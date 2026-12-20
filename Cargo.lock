@@ -3512,6 +3512,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
+ "futures-util",
  "hex",
  "hyper-util",
  "microsandbox",
@@ -3525,6 +3526,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
  "toml 0.9.12+spec-1.1.0",
  "url",
 ]

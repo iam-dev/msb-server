@@ -423,9 +423,22 @@ pub fn render_markdown(
     let mut out = String::new();
     out.push_str("# Milestone 0 results\n\n");
 
-    if let Some((first, _)) = reports.first() {
-        let m = &first.meta;
+    if !reports.is_empty() {
         out.push_str("## Reproducibility\n\n");
+    }
+    let mut rendered_meta = Vec::new();
+    for (report, _) in reports {
+        let m = &report.meta;
+        if rendered_meta.contains(&m) {
+            continue;
+        }
+        rendered_meta.push(m);
+        out.push_str(&format!(
+            "### {} / {} / {}\n\n",
+            cell(&m.os),
+            cell(&m.arch),
+            cell(&m.image_family)
+        ));
         let rows: [(&str, String); 11] = [
             ("Run id", m.run_id.clone()),
             ("Started at", m.started_at.clone()),
@@ -475,6 +488,11 @@ pub fn render_markdown(
     for (r, exp) in reports {
         out.push_str(&format!("## {}: {}\n\n", cell(&r.proof), cell(&r.title)));
         let (verdict, selected) = r.evaluate(exp);
+        out.push_str(&format!(
+            "Platform: {} / {}\n\n",
+            cell(&r.meta.os),
+            cell(&r.meta.arch)
+        ));
         out.push_str(&format!("Verdict: **{verdict}**"));
         if let Some(sel) = selected {
             out.push_str(&format!(" (selected path: {})", cell(&sel)));
