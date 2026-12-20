@@ -97,13 +97,14 @@ async fn legacy_capacity_settings_have_unlocked_retention_defaults() {
 }
 
 #[tokio::test]
-async fn retention_update_requires_the_current_version() {
+async fn settings_updates_check_versions_for_retention_and_versioned_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::open(dir.path().join("db"), Mode::Local, AUTHORITY.into()).unwrap();
     let router = open(&state).await;
     let headers = local_headers(&state);
     for input in [
         json!({"audit_retention_days":12}),
+        json!({"audit_retention_days":12,"version":null}),
         json!({"audit_retention_days":12,"version":"0"}),
         json!({"audit_retention_days":12,"version":1}),
     ] {
@@ -123,6 +124,16 @@ async fn retention_update_requires_the_current_version() {
     assert_eq!(update["max_cpu"], 5);
     assert_eq!(update["audit_retention_locked"], false);
     assert!(update.get("unknown").is_none());
+    for version in [json!(0), Value::Null, json!("1"), json!(1.0), json!(true)] {
+        settings(
+            &router,
+            "PUT",
+            json!({"version":version,"max_cpu":8}),
+            &headers,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
     let capacity = settings(
         &router,
         "PUT",
@@ -134,16 +145,24 @@ async fn retention_update_requires_the_current_version() {
     assert_eq!(capacity["version"], 2);
     assert_eq!(capacity["audit_retention_days"], 12);
     assert_eq!(capacity["max_cpu"], 8);
-    settings(
+    let updated_capacity = settings(
         &router,
         "PUT",
-        json!({"version":1,"gateway_audit_retention_days":9}),
+        json!({"version":2,"max_cpu":10}),
         &headers,
-        StatusCode::CONFLICT,
+        StatusCode::OK,
     )
     .await;
+    assert_eq!(updated_capacity["version"], 3);
+    assert_eq!(updated_capacity["max_cpu"], 10);
+    for input in [
+        json!({"version":2,"max_cpu":8,"max_memory_mb":4096}),
+        json!({"version":2,"max_cpu":8,"gateway_audit_retention_days":9}),
+    ] {
+        settings(&router, "PUT", input, &headers, StatusCode::CONFLICT).await;
+    }
     let current = settings(&router, "GET", Value::Null, &headers, StatusCode::OK).await;
-    assert_eq!(current, capacity);
+    assert_eq!(current, updated_capacity);
     let audit: Vec<Value> = state
         .store
         .read(|db| {
@@ -160,7 +179,8 @@ async fn retention_update_requires_the_current_version() {
         audit,
         vec![
             json!({"settings":"1","audit_retention_days":"12"}),
-            json!({"settings":"2"})
+            json!({"settings":"2"}),
+            json!({"settings":"3"})
         ]
     );
 }

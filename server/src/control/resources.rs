@@ -591,7 +591,8 @@ pub(super) async fn update_settings(
         let mut s = settings(tx)?;
         let version = num(&s, "version");
         let fields = c.app.retention_overrides.fields();
-        if fields.iter().any(|(field, _)| v.get(field.days).is_some())
+        let changes_retention = fields.iter().any(|(field, _)| v.get(field.days).is_some());
+        if (changes_retention || v.get("version").is_some())
             && v["version"].as_u64() != Some(version)
         {
             return Err(Fault::conflict(
