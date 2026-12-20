@@ -784,6 +784,65 @@ async fn local_external_restart_obeys_known_host_capacity() {
 }
 
 #[tokio::test]
+async fn external_restart_keeps_capacity_after_runtime_success_and_save_failure() {
+    use msb_runtime::{LaunchConfig, Runtime, SandboxState};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    for name in ["first", "second"] {
+        let guest = runtime
+            .create(&LaunchConfig {
+                name: name.into(),
+                image: "alpine:latest".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        runtime.stop(&guest.id).await.unwrap();
+    }
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), false).await;
+    d.ok("PUT", "/settings", json!({"max_sandboxes":1})).await;
+    let listed = d.get("/sandboxes").await;
+    let path = |i: usize| format!("/sandboxes/{}", listed[i]["id"].as_str().unwrap());
+    let first = path(0);
+    let second = path(1);
+    let db = rusqlite::Connection::open(d.state.store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_running BEFORE UPDATE ON instances
+        WHEN json_extract(NEW.body,'$.state') = 'running'
+        BEGIN SELECT RAISE(ABORT,'no space'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        d.call("POST", &format!("{first}/start"), Value::Null)
+            .await
+            .0,
+        500
+    );
+    assert_eq!(d.get(&first).await["state"], "starting");
+    assert_eq!(d.get(&first).await["confirmed_stopped"], false);
+    db.execute_batch("DROP TRIGGER fail_running").unwrap();
+    drop(db);
+    let (status, _) = d
+        .call("POST", &format!("{second}/start"), Value::Null)
+        .await;
+    assert!(matches!(
+        status,
+        StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+    ));
+    let inventory = runtime.inventory().await.unwrap();
+    assert_eq!(
+        inventory
+            .iter()
+            .filter(|entry| entry.state == SandboxState::Running)
+            .count(),
+        1
+    );
+    let reopened = Demo::open(d.close(), runtime, false).await;
+    assert_eq!(reopened.get(&first).await["state"], "running");
+    assert_eq!(reopened.get(&second).await["state"], "stopped");
+}
+
+#[tokio::test]
 async fn external_stop_reconciles_a_stale_stop_confirmation() {
     use msb_runtime::{LaunchConfig, Runtime};
 
