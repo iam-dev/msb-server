@@ -286,24 +286,45 @@ impl Store {
             "backup belongs to {snapshot_mode} mode"
         );
         migrate(&mut prepared, mode)?;
-        let mut destination = if path.exists() {
+        let snapshot_binding =
+            runtime_binding(&prepared).context("checking backup runtime binding")?;
+        let (instance_id, previous_generation) = if path.exists() {
             let original = readonly(path)?;
-            let original_mode: String =
-                original.query_row("SELECT mode FROM instance WHERE singleton = 1", [], |row| {
-                    row.get(0)
-                })?;
+            let (id, original_mode, generation): (String, String, i64) = original.query_row(
+                "SELECT id, mode, credential_generation FROM instance WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
             ensure!(
                 original_mode == mode.as_str(),
                 "destination belongs to {original_mode} mode"
             );
-            let previous_generation = generation(&original)?;
-            update_restored(&mut prepared, previous_generation)?;
-            Connection::open(path)?
+            if let Some(binding) =
+                runtime_binding(&original).context("checking destination runtime binding")?
+            {
+                if let Some(snapshot_binding) = snapshot_binding {
+                    ensure!(
+                        snapshot_binding == binding,
+                        "backup and destination use different runtime bindings (demo and live)"
+                    );
+                } else {
+                    // Snapshots from before the first service run do not have a binding.
+                    prepared.execute_batch(
+                        "CREATE TABLE runtime_binding (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        demo INTEGER NOT NULL CHECK (demo IN (0, 1))
+                    )",
+                    )?;
+                    prepared.execute("INSERT INTO runtime_binding VALUES (1, ?1)", [binding])?;
+                }
+            }
+            (id, generation)
         } else {
-            update_restored(&mut prepared, 0)?;
-            secure_open(path)?;
-            Connection::open(path)?
+            (uuid(), 0)
         };
+        update_restored(&mut prepared, &instance_id, previous_generation)?;
+        secure_open(path)?;
+        let mut destination = Connection::open(path)?;
         configure(&destination)?;
         copy_database(&prepared, &mut destination)?;
         Ok(())
@@ -316,15 +337,36 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn update_restored(db: &mut Connection, minimum: i64) -> Result<()> {
+fn runtime_binding(db: &Connection) -> Result<Option<bool>> {
+    let object_type: Option<String> = db
+        .query_row(
+            "SELECT type FROM sqlite_schema WHERE name = 'runtime_binding' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(object_type) = object_type else {
+        return Ok(None);
+    };
+    ensure!(object_type == "table", "runtime binding must be a table");
+    let demo: i64 = db.query_row(
+        "SELECT demo FROM runtime_binding WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(matches!(demo, 0 | 1), "invalid runtime binding value");
+    Ok(Some(demo == 1))
+}
+
+fn update_restored(db: &mut Connection, instance_id: &str, minimum: i64) -> Result<()> {
     let next = generation(db)?
         .max(minimum)
         .checked_add(1)
         .context("credential generation exhausted")?;
     let tx = db.transaction()?;
     tx.execute(
-        "UPDATE instance SET credential_generation = ?1, restore_pending = 1 WHERE singleton = 1",
-        [next],
+        "UPDATE instance SET id = ?1, credential_generation = ?2, restore_pending = 1 WHERE singleton = 1",
+        params![instance_id, next],
     )?;
     tx.execute("DELETE FROM sessions", [])?;
     tx.execute("DELETE FROM api_tokens", [])?;
