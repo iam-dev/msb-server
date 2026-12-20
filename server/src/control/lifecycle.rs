@@ -375,12 +375,18 @@ async fn launch_locked(
             return Err(Fault::conflict("stop before starting"));
         }
         if c.local && old["external"] == true {
+            let mut b = old;
             let attempt = c.app.store.write(|tx| -> Result<()> {
                 let current = actor(tx)?;
-                authorize(&current, &old)?;
+                authorize(&current, &b)?;
                 let host = host_limit(&settings(tx)?);
                 let used = totals(&boxes(tx)?, None, id);
-                admit_host(used, capacity(&old), host).map_err(Fault::conflict)?;
+                admit_host(used, capacity(&b), host).map_err(Fault::conflict)?;
+                // A detached start can outlive the request or the final database
+                // write. Keep its slot until inventory confirms the outcome.
+                b["state"] = json!("starting");
+                b["confirmed_stopped"] = json!(false);
+                save(tx, &b)?;
                 record(tx, &event(&current, "external.start", id))?;
                 Ok(())
             });
@@ -389,12 +395,13 @@ async fn launch_locked(
                 return Err(fault);
             }
             let info =
-                c.rt.start(text(&old, "runtime_id"), None)
+                c.rt.start(text(&b, "runtime_id"), None)
                     .await
                     .map_err(runtime_error)?;
-            let mut b = old;
+            if info.state != SandboxState::Running {
+                return Err(Fault::unavailable("external start not confirmed"));
+            }
             b["state"] = json!("running");
-            b["confirmed_stopped"] = json!(false);
             if let Some(digest) = info.image_digest {
                 b["image_digest"] = json!(digest);
             }
