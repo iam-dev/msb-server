@@ -83,6 +83,8 @@ def run(directory, mode):
             assert json.loads(cli('sandbox', 'list')) == []
             for suffix in ['', '/logs', '/files?path=/']:
                 cli('api', 'GET', 'sandboxes/' + box + suffix, fail=True)
+            # Exercise the WebSocket handshake directly with the peer's bearer.
+            cli('term', box, fail=True)
             guest_id = json.loads(cli('sandbox', 'create', 'guestbox', template['id']))['id']
             cli('instance', mode)
             for value in [False, True]:
