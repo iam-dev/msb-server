@@ -464,3 +464,281 @@ async fn unrecognized_running_inventory_is_quarantined_only_on_the_server() {
         }
     }
 }
+
+#[tokio::test]
+async fn image_digest_is_recorded_for_a_tagged_launch_and_survives_restart() {
+    let demo = Demo::new().await;
+    let image = demo.post("/images", json!({"reference":"alpine"})).await;
+    let template = demo.template().await;
+    let guest = demo
+        .post(
+            "/sandboxes",
+            json!({"name":"alpine-dev", "template_id":template["id"]}),
+        )
+        .await;
+    let id = guest["id"].as_str().unwrap();
+    let path = format!("/sandboxes/{id}");
+    assert!(image["digest"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(guest["image_digest"], image["digest"]);
+    assert_eq!(demo.get(&path).await["image_digest"], image["digest"]);
+    demo.post(&format!("{path}/stop"), Value::Null).await;
+    let restarted = demo.post(&format!("{path}/start"), Value::Null).await;
+    assert_eq!(restarted["image_digest"], image["digest"]);
+}
+
+#[tokio::test]
+async fn image_digest_is_discovered_and_backfilled_for_external_inventory() {
+    use msb_runtime::{LaunchConfig, Runtime};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let image = runtime.pull_image("alpine").await.unwrap();
+    runtime
+        .create(&LaunchConfig {
+            name: "external-dev".into(),
+            image: "alpine".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let demo = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), true).await;
+    let inventory = demo.get("/sandboxes").await;
+    assert_eq!(inventory[0]["external"], true);
+    assert_eq!(inventory[0]["image_digest"], image.digest);
+
+    // Simulate an existing database from before the digest field was recorded.
+    demo.state
+        .store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE instances SET body=json_remove(body,'$.image_digest')",
+                [],
+            )
+        })
+        .unwrap();
+    let demo = Demo::open(demo.close(), runtime, true).await;
+    assert_eq!(
+        demo.get("/sandboxes").await[0]["image_digest"],
+        image.digest
+    );
+}
+
+#[tokio::test]
+async fn image_cache_protects_template_digests_and_oci_aliases() {
+    let demo = Demo::new().await;
+    let tag = demo
+        .post("/images", json!({"reference":"index.docker.io/alpine"}))
+        .await;
+    let digest = tag["digest"].as_str().unwrap();
+    let alias = format!("mirror.example/alpine@{digest}");
+    demo.post("/images", json!({"reference":alias})).await;
+    demo.post("/images", json!({"reference":"alpine:unrelated"}))
+        .await;
+    let template = demo.template().await;
+    let (status, _) = demo
+        .call("DELETE", "/images?reference=alpine", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = demo
+        .call("DELETE", &format!("/images?reference={alias}"), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let template_ref = format!("alpine:other-tag@{digest}");
+    let response = demo
+        .ok(
+            "PUT",
+            &format!("/templates/{}", template["id"].as_str().unwrap()),
+            json!({"name":"alpine", "image":template_ref, "cpu":1,
+                   "memory_mb":256, "policy_id":template["policy_id"]}),
+        )
+        .await;
+    assert_eq!(response["image"], template_ref);
+
+    for selector in ["alpine", &alias, digest] {
+        let (status, _) = demo
+            .call(
+                "DELETE",
+                &format!("/images?reference={selector}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{selector}");
+    }
+    let images = demo.get("/images").await;
+    for image in images.as_array().unwrap() {
+        if image["digest"] == digest {
+            assert_eq!(image["templates"], json!(["alpine"]));
+        } else {
+            assert_eq!(image["templates"], json!([]));
+        }
+    }
+    assert_eq!(
+        demo.post("/images/prune", Value::Null).await,
+        json!(["docker.io/library/alpine:unrelated"])
+    );
+    assert_eq!(demo.get("/images").await.as_array().unwrap().len(), 2);
+
+    // Older cache catalogs can hold distinct entries for equivalent registry spellings.
+    let ref_with_capitals = "REGISTRY.example/dev:latest";
+    let protected = demo
+        .post("/images", json!({"reference":ref_with_capitals}))
+        .await;
+    demo.post(
+        "/images",
+        json!({"reference":"registry.example/dev:latest"}),
+    )
+    .await;
+    let alias = format!(
+        "mirror.example/dev@{}",
+        protected["digest"].as_str().unwrap()
+    );
+    demo.post("/images", json!({"reference":alias})).await;
+    demo.ok(
+        "PUT",
+        &format!("/templates/{}", template["id"].as_str().unwrap()),
+        json!({"name":"alpine", "image":ref_with_capitals, "cpu":1,
+               "memory_mb":256, "policy_id":template["policy_id"]}),
+    )
+    .await;
+    let (status, _) = demo
+        .call("DELETE", &format!("/images?reference={alias}"), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn image_associations_follow_template_grants_and_sandbox_ownership() {
+    async fn request(
+        router: &Router,
+        method: &str,
+        path: &str,
+        body: Value,
+        session: Option<&(String, String)>,
+    ) -> (Option<String>, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"))
+            .header("host", "localhost")
+            .header("origin", "https://localhost")
+            .header("content-type", "application/json");
+        if let Some((cookie, csrf)) = session {
+            req = req.header("cookie", cookie).header("x-csrf-token", csrf);
+        }
+        let req = req.body(Body::from(body.to_string())).unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        let body = to_bytes(body, 1024 * 1024).await.unwrap();
+        assert!(
+            parts.status.is_success(),
+            "{method} {path}: {} {body:?}",
+            parts.status
+        );
+        let cookie = parts
+            .headers
+            .get("set-cookie")
+            .map(|raw| raw.to_str().unwrap().split(';').next().unwrap().to_owned());
+        (cookie, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn login(router: &Router, username: &str) -> (String, String) {
+        let (cookie, result) = request(
+            router,
+            "POST",
+            "/login",
+            json!({"username":username, "password":"a sufficiently long password"}),
+            None,
+        )
+        .await;
+        (cookie.unwrap(), result["csrf"].as_str().unwrap().to_owned())
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state = AppState::open(tmp.path().join("db"), Mode::Server, "localhost".into()).unwrap();
+    state
+        .store
+        .init_admin("admin", "a sufficiently long password", false)
+        .unwrap();
+    let routes = control::routes(
+        state.clone(),
+        Arc::new(FakeRuntime::default()),
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let router = app(state, routes);
+    let admin = login(&router, "admin").await;
+    let (_, operator) = request(
+        &router,
+        "POST",
+        "/users",
+        json!({"username":"operator", "password":"a sufficiently long password"}),
+        Some(&admin),
+    )
+    .await;
+    let operator_session = login(&router, "operator").await;
+    let (_, policy) = request(
+        &router,
+        "POST",
+        "/policies",
+        json!({"name":"internal", "rules":[], "default":"deny"}),
+        Some(&admin),
+    )
+    .await;
+    let (_, image) = request(
+        &router,
+        "POST",
+        "/images",
+        json!({"reference":"alpine"}),
+        Some(&admin),
+    )
+    .await;
+    let pinned = format!("alpine@{}", image["digest"].as_str().unwrap());
+    let mut granted_template = Value::Null;
+    for (name, users) in [
+        ("granted-template", json!([operator["id"]])),
+        ("private-template", json!([])),
+    ] {
+        let (_, template) = request(
+            &router,
+            "POST",
+            "/templates",
+            json!({"name":name, "users":users, "image":pinned, "cpu":1,
+                   "memory_mb":256, "policy_id":policy["id"]}),
+            Some(&admin),
+        )
+        .await;
+        if name == "granted-template" {
+            granted_template = template["id"].clone();
+        }
+    }
+    for (name, session) in [
+        ("foreign-guest", &admin),
+        ("owned-guest", &operator_session),
+    ] {
+        request(
+            &router,
+            "POST",
+            "/sandboxes",
+            json!({"name":name, "template_id":granted_template}),
+            Some(session),
+        )
+        .await;
+    }
+    let (_, images) = request(
+        &router,
+        "GET",
+        "/images",
+        Value::Null,
+        Some(&operator_session),
+    )
+    .await;
+    let rows = images.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["digest"], image["digest"]);
+        assert_eq!(row["templates"], json!(["granted-template"]));
+        assert_eq!(row["sandboxes"], json!(["owned-guest"]));
+    }
+}

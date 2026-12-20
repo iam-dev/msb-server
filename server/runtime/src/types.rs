@@ -35,6 +35,8 @@ pub struct SandboxInfo {
     pub id: String,
     pub name: String,
     pub image: Option<String>,
+    /// The resolved OCI manifest digest reported by the runtime.
+    pub image_digest: Option<String>,
     pub state: SandboxState,
 }
 

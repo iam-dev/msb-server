@@ -5,7 +5,9 @@ use axum::{
     http::HeaderMap,
 };
 use futures_util::StreamExt;
+use msb_runtime::{ImageInfo, image_reference_digest, image_reference_key};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn guest(c: &Control, cred: &Credential, id: &str, action: &'static str) -> Result<Value> {
     ready(c)?;
@@ -167,13 +169,110 @@ pub(super) async fn images(
     Extension(p): Extension<Principal>,
 ) -> Reply {
     let list = c.rt.list_images().await.map_err(runtime_error)?;
-    let boxes = c.app.store.read(|db| boxes(db))?;
-    let projected=list.into_iter().map(|image|{
- let names=boxes.iter().filter(|b|authorize(&p,b).is_ok()&&(b["image"]==image.reference||image.used_by.iter().any(|id|b["runtime_id"]==*id))).map(|b|&b["name"]).collect::<Vec<_>>();
- json!({"reference":image.reference,"architecture":image.architecture,"size":image.size_bytes,"digest":image.digest,"sandboxes":names})
- }).collect::<Vec<_>>();
+    let cached = cached_digests(&list);
+    let (templates, boxes) = c
+        .app
+        .store
+        .read(|db| -> Result<_> { Ok((records(db, "templates")?, boxes(db)?)) })?;
+    let templates: Vec<_> = templates
+        .iter()
+        .filter(|t| grant(&p, t))
+        .map(|t| {
+            (
+                text(t, "name"),
+                ImageIdentity::reference(text(t, "image"), &cached),
+            )
+        })
+        .collect();
+    let boxes: Vec<_> = boxes
+        .iter()
+        .filter(|b| authorize(&p, b).is_ok())
+        .map(|b| {
+            (
+                text(b, "name"),
+                text(b, "runtime_id"),
+                ImageIdentity::sandbox(b, &cached),
+            )
+        })
+        .collect();
+    let projected: Vec<_> = list.into_iter().map(|image| {
+        let identity = ImageIdentity::cached(&image);
+        let template_names: Vec<_> = templates.iter()
+            .filter(|(_, t)| t.matches(&identity))
+            .map(|(name, _)| *name)
+            .collect();
+        let sandbox_names: Vec<_> = boxes.iter()
+            .filter(|(_, id, b)| b.matches(&identity) || image.used_by.iter().any(|used| used == id))
+            .map(|(name, _, _)| *name)
+            .collect();
+        json!({"reference":image.reference,"architecture":image.architecture,"size":image.size_bytes,
+               "digest":image.digest,"templates":template_names,"sandboxes":sandbox_names})
+    }).collect();
     Ok(Json(json!(projected)))
 }
+
+#[derive(Default)]
+struct ImageIdentity {
+    reference: Option<String>,
+    digests: Vec<String>,
+}
+
+impl ImageIdentity {
+    fn reference(reference: &str, cached: &BTreeMap<String, Vec<String>>) -> Self {
+        let key = image_reference_key(reference).ok();
+        let mut digests = key
+            .as_ref()
+            .and_then(|key| cached.get(key).cloned())
+            .unwrap_or_default();
+        digests.extend(image_reference_digest(reference));
+        Self {
+            reference: key,
+            digests,
+        }
+    }
+
+    fn cached(image: &ImageInfo) -> Self {
+        Self {
+            reference: image_reference_key(&image.reference).ok(),
+            digests: image_reference_digest(&image.reference)
+                .into_iter()
+                .chain(image_reference_digest(&image.digest))
+                .collect(),
+        }
+    }
+
+    fn sandbox(sandbox: &Value, cached: &BTreeMap<String, Vec<String>>) -> Self {
+        // A sandbox keeps its original manifest when its tag gets pulled again.
+        if let Some(digest) = image_reference_digest(text(sandbox, "image_digest")) {
+            return Self {
+                digests: vec![digest],
+                ..Self::default()
+            };
+        }
+        Self::reference(text(sandbox, "image"), cached)
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        (self.reference.is_some() && self.reference == other.reference)
+            || self
+                .digests
+                .iter()
+                .any(|digest| other.digests.contains(digest))
+    }
+}
+
+fn cached_digests(images: &[ImageInfo]) -> BTreeMap<String, Vec<String>> {
+    let mut cached = BTreeMap::<_, Vec<_>>::new();
+    for image in images {
+        if let Ok(reference) = image_reference_key(&image.reference)
+            && let Some(digest) = image_reference_digest(&image.digest)
+        {
+            cached.entry(reference).or_default().push(digest);
+        }
+    }
+    cached
+}
+
 #[derive(Deserialize)]
 pub(super) struct Image {
     reference: String,
@@ -183,6 +282,7 @@ pub(super) async fn pull(
     Extension(credential): Extension<Credential>,
     Json(q): Json<Image>,
 ) -> Reply {
+    let _operation = c.operations.lock().await;
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
     ready(&c)?;
@@ -195,11 +295,22 @@ pub(super) async fn remove_image(
     Extension(credential): Extension<Credential>,
     Query(q): Query<Image>,
 ) -> Reply {
+    let _operation = c.operations.lock().await;
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
     ready(&c)?;
-    let keep = protected_images(&c)?;
-    if keep.contains(&q.reference) {
+    let images = c.rt.list_images().await.map_err(runtime_error)?;
+    let cached = cached_digests(&images);
+    let selected = ImageIdentity::reference(&q.reference, &cached);
+    if selected.reference.is_none() {
+        return Err(Fault::bad("invalid OCI image reference"));
+    }
+    let keep = protected_images(&c, &cached)?;
+    if keep.iter().any(|image| image.matches(&selected))
+        || images.iter().any(|image| {
+            !image.used_by.is_empty() && ImageIdentity::cached(image).matches(&selected)
+        })
+    {
         return Err(Fault::conflict("image referenced"));
     }
     c.app.store.audit(&event(&p, "image.remove", "cache"))?;
@@ -208,23 +319,41 @@ pub(super) async fn remove_image(
         .map_err(runtime_error)?;
     Ok(Json(json!({})))
 }
-fn protected_images(c: &C) -> Result<Vec<String>> {
+fn protected_images(c: &C, cached: &BTreeMap<String, Vec<String>>) -> Result<Vec<ImageIdentity>> {
     c.app.store.read(|db| {
-        let mut keep = records(db, "templates")?;
-        keep.extend(boxes(db)?);
-        Ok(keep.iter().map(|v| text(v, "image").to_owned()).collect())
+        let mut keep: Vec<_> = records(db, "templates")?
+            .iter()
+            .map(|t| ImageIdentity::reference(text(t, "image"), cached))
+            .collect();
+        keep.extend(boxes(db)?.iter().map(|b| ImageIdentity::sandbox(b, cached)));
+        Ok(keep)
     })
 }
 pub(super) async fn prune(
     Extension(c): Extension<C>,
     Extension(credential): Extension<Credential>,
 ) -> Reply {
+    let _operation = c.operations.lock().await;
     let p = credential.recheck(&c.app).map_err(|_| Fault::deny())?;
     admin(&p)?;
     ready(&c)?;
+    let images = c.rt.list_images().await.map_err(runtime_error)?;
+    let keep = protected_images(&c, &cached_digests(&images))?;
+    let mut references: BTreeSet<_> = images
+        .into_iter()
+        .filter(|image| {
+            let identity = ImageIdentity::cached(image);
+            !image.used_by.is_empty() || keep.iter().any(|protected| protected.matches(&identity))
+        })
+        .map(|image| image.reference)
+        .collect();
+    references.extend(
+        keep.into_iter()
+            .flat_map(|image| image.digests.into_iter().chain(image.reference)),
+    );
     c.app.store.audit(&event(&p, "image.prune", "cache"))?;
     let removed =
-        c.rt.prune_images(&protected_images(&c)?)
+        c.rt.prune_images(&references.into_iter().collect::<Vec<_>>())
             .await
             .map_err(runtime_error)?;
     Ok(Json(json!(removed)))

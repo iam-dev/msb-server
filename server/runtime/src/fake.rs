@@ -27,7 +27,6 @@ struct State {
 
 struct FakeSandbox {
     info: SandboxInfo,
-    image_digest: String,
     files: BTreeMap<String, Vec<u8>>,
     running: watch::Sender<bool>,
     history: VecDeque<LogEntry>,
@@ -54,7 +53,7 @@ impl State {
                 reference: normalized,
                 digest: reference
                     .digest()
-                    .map(str::to_owned)
+                    .map(str::to_ascii_lowercase)
                     .unwrap_or_else(|| format!("sha256:{:064x}", self.next_id)),
                 size_bytes: 1,
                 architecture: std::env::consts::ARCH.to_owned(),
@@ -67,7 +66,7 @@ impl State {
     fn uses(&self, image: &ImageInfo) -> Vec<String> {
         self.sandboxes
             .values()
-            .filter(|sandbox| sandbox.image_digest == image.digest)
+            .filter(|sandbox| sandbox.info.image_digest.as_deref() == Some(image.digest.as_str()))
             .map(|sandbox| sandbox.info.id.clone())
             .collect()
     }
@@ -109,13 +108,13 @@ impl Runtime for FakeRuntime {
             id: format!("fake:{}", state.next_id),
             name: config.name.clone(),
             image: Some(image.reference),
+            image_digest: Some(image.digest),
             state: SandboxState::Running,
         };
         state.sandboxes.insert(
             config.name.clone(),
             FakeSandbox {
                 info: info.clone(),
-                image_digest: image.digest,
                 files: BTreeMap::new(),
                 running: watch::channel(true).0,
                 history: VecDeque::new(),

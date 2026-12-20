@@ -1,4 +1,5 @@
 use crate::{LaunchConfig, Result, RuntimeError};
+use oci_spec::distribution::Reference;
 
 pub(crate) const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -67,16 +68,58 @@ pub(crate) fn resources(config: &LaunchConfig) -> Result<(u8, u32, u32)> {
 }
 
 pub(crate) fn normalize_ref(reference: &str) -> Result<String> {
-    if reference.starts_with("sha256:")
-        && reference.len() == 71
-        && reference[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if bare_digest(reference) {
         return Ok(reference.to_ascii_lowercase());
     }
-    let parsed: oci_spec::distribution::Reference = reference
+    Ok(parse_reference(reference)?.whole())
+}
+
+fn bare_digest(reference: &str) -> bool {
+    reference
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn parse_reference(reference: &str) -> Result<Reference> {
+    reference
         .parse()
-        .map_err(|_| RuntimeError::Invalid("invalid OCI image reference".into()))?;
-    Ok(parsed.whole())
+        .map_err(|_| RuntimeError::Invalid("invalid OCI image reference".into()))
+}
+
+/// Canonical identity for comparing OCI references. A digest takes precedence over a tag.
+pub fn image_reference_key(reference: &str) -> Result<String> {
+    if bare_digest(reference) {
+        return Ok(reference.to_ascii_lowercase());
+    }
+    let parsed = parse_reference(reference)?;
+    let registry = parsed.registry().to_ascii_lowercase();
+    let registry = if registry == "index.docker.io" {
+        "docker.io"
+    } else {
+        registry.as_str()
+    };
+    let repository = parsed.repository();
+    let namespace = if registry == "docker.io" && !repository.contains('/') {
+        "library/"
+    } else {
+        ""
+    };
+    let name = format!("{registry}/{namespace}{repository}");
+    Ok(match parsed.digest() {
+        Some(digest) => format!("{name}@{}", digest.to_ascii_lowercase()),
+        None => format!("{name}:{}", parsed.tag().unwrap_or("latest")),
+    })
+}
+
+/// The digest pinned by a valid OCI reference or supplied as a bare SHA-256 digest.
+pub fn image_reference_digest(reference: &str) -> Option<String> {
+    if bare_digest(reference) {
+        return Some(reference.to_ascii_lowercase());
+    }
+    parse_reference(reference)
+        .ok()?
+        .digest()
+        .map(str::to_ascii_lowercase)
 }
 
 pub(crate) fn repository_digest(reference: &str) -> Option<&str> {
