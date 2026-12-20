@@ -6,6 +6,14 @@ disappear when this process exits. It never executes a submitted command on the 
 The normal adapter uses microsandbox 0.8.5. Deployment of managed server workloads
 still needs the hardware campaign and owner review in the [roadmap](../superpowers/plans/2026-12-17-msb-server-roadmap.md).
 
+## Dashboard preview
+
+The [desktop](assets/overview-desktop.png) and [mobile](assets/overview-mobile.png)
+views use sample data from the browser tests. Utilization shows measured
+host use. Reservations show the capacity assigned to sandboxes.
+
+![Overview with host utilization, reservations, running sandboxes and recent refusals](assets/overview-desktop.png)
+
 ## Build and start
 
 Install rustup, a C toolchain, Node.js 24 and npm. From the repository root run
