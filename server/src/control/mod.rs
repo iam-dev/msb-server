@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get as route_get, post},
+    routing::{delete, get as route_get, post, put},
 };
 use msb_runtime::{Runtime, SandboxState};
 use rusqlite::{Connection, Transaction, params};
@@ -24,6 +24,7 @@ mod guest;
 mod lifecycle;
 mod metrics;
 mod opencode;
+mod quotas;
 mod resources;
 mod store;
 use guest::*;
@@ -136,6 +137,9 @@ pub async fn routes(
         migrate(tx).map_err(|_| rusqlite::Error::InvalidQuery)?;
         gateway::migrate(tx)?;
         opencode::migrate(tx).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if !local {
+            quotas::migrate(tx)?;
+        }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS runtime_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),demo INTEGER NOT NULL);")?;
         tx.execute("INSERT OR IGNORE INTO runtime_binding VALUES(1,?)",[demo])?;
         let persisted:bool=tx.query_row("SELECT demo FROM runtime_binding WHERE singleton=1",[],|row|row.get(0))?;
@@ -211,7 +215,10 @@ pub async fn routes(
         .route("/policies/{id}/history", route_get(versions))
         .merge(resource_routes());
     if !local {
-        r = r.route("/users/{id}/stop-sandboxes", post(stop_user_sandboxes));
+        r = r
+            .route("/users/{id}/stop-sandboxes", post(stop_user_sandboxes))
+            .route("/quotas", route_get(quotas::list))
+            .route("/quotas/{scope}/{id}", put(quotas::update));
     }
     Ok(Router::new().nest("/api/v1", r.layer(Extension(c))))
 }

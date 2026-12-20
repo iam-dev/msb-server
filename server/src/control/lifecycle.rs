@@ -1,4 +1,4 @@
-use super::admission::{Capacity, admit};
+use super::admission::{Capacity, admit, admit_host};
 use super::*;
 use msb_runtime::{
     LaunchConfig, MountConfig, NetworkAction, NetworkProtocol, NetworkRule, SecretBinding,
@@ -10,6 +10,14 @@ fn capacity(b: &Value) -> Capacity {
         cpu: num(b, "cpu"),
         memory: num(b, "memory_mb"),
         disk: num(b, "disk_mb"),
+    }
+}
+fn host_limit(settings: &Value) -> Capacity {
+    Capacity {
+        count: num(settings, "max_sandboxes"),
+        cpu: num(settings, "max_cpu"),
+        memory: num(settings, "max_memory_mb"),
+        disk: num(settings, "max_disk_mb"),
     }
 }
 fn totals(list: &[Value], owner: Option<&str>, except: &str) -> Capacity {
@@ -101,18 +109,7 @@ fn reserve(
         return Err(Fault::conflict("name in use"));
     }
     let s = settings(tx)?;
-    let host = Capacity {
-        count: num(&s, "max_sandboxes"),
-        cpu: num(&s, "max_cpu"),
-        memory: num(&s, "max_memory_mb"),
-        disk: num(&s, "max_disk_mb"),
-    };
-    let limit = Capacity {
-        count: num(&s, "max_per_user"),
-        cpu: s["user_cpu"].as_u64().unwrap_or(host.cpu),
-        memory: s["user_memory_mb"].as_u64().unwrap_or(host.memory),
-        disk: s["user_disk_mb"].as_u64().unwrap_or(host.disk),
-    };
+    let host = host_limit(&s);
     let mut req = capacity(&t);
     for (field, val) in [("cpu", &mut req.cpu), ("memory_mb", &mut req.memory)] {
         if let Some(n) = input.get(field).and_then(Value::as_u64) {
@@ -122,13 +119,24 @@ fn reserve(
             *val = n.min(*val);
         }
     }
-    admit(
-        totals(&all, Some(who), id),
-        totals(&all, None, id),
-        req,
-        if c.local { host } else { limit },
-        host,
-    )
+    let used = totals(&all, None, id);
+    if c.local {
+        admit_host(used, req, host)
+    } else {
+        let defaults = Capacity {
+            count: num(&s, "max_per_user"),
+            cpu: s["user_cpu"].as_u64().unwrap_or(host.cpu),
+            memory: s["user_memory_mb"].as_u64().unwrap_or(host.memory),
+            disk: s["user_disk_mb"].as_u64().unwrap_or(host.disk),
+        };
+        admit(
+            totals(&all, Some(who), id),
+            used,
+            req,
+            quotas::effective(tx, who, defaults)?,
+            host,
+        )
+    }
     .map_err(Fault::conflict)?;
     let m = model_for(tx, &user, &t, text(input, "model"))?;
     if !c.demo && (!c.local || !m.is_null() || !secrets.is_empty() || !old.is_null()) {
@@ -325,6 +333,19 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
     let _guard = c.operations.lock().await;
     launch_locked(c, cred, id, new, false).await
 }
+fn record_launch_refusal(c: &Control, p: &Principal, id: &str, reason: &'static str) -> Result<()> {
+    c.app.store.write(|tx| {
+        tx.execute(
+            "INSERT INTO refusals VALUES(?,?,?)",
+            params![p.username, reason, now()],
+        )?;
+        record(
+            tx,
+            &AuditEvent::new(&p.id, "sandbox.start", id, "denied", reason),
+        )?;
+        Ok(())
+    })
+}
 async fn launch_locked(
     c: &C,
     cred: &Credential,
@@ -354,7 +375,19 @@ async fn launch_locked(
             return Err(Fault::conflict("stop before starting"));
         }
         if c.local && old["external"] == true {
-            c.app.store.audit(&event(p, "external.start", id))?;
+            let attempt = c.app.store.write(|tx| -> Result<()> {
+                let current = actor(tx)?;
+                authorize(&current, &old)?;
+                let host = host_limit(&settings(tx)?);
+                let used = totals(&boxes(tx)?, None, id);
+                admit_host(used, capacity(&old), host).map_err(Fault::conflict)?;
+                record(tx, &event(&current, "external.start", id))?;
+                Ok(())
+            });
+            if let Err(fault) = attempt {
+                record_launch_refusal(c, p, id, fault.1)?;
+                return Err(fault);
+            }
             let info =
                 c.rt.start(text(&old, "runtime_id"), None)
                     .await
@@ -387,17 +420,7 @@ async fn launch_locked(
     let (mut b, mut cfg) = match attempt {
         Ok(pair) => pair,
         Err(e) => {
-            c.app.store.write(|tx| -> Result<()> {
-                tx.execute(
-                    "INSERT INTO refusals VALUES(?,?,?)",
-                    params![p.username, e.1, now()],
-                )?;
-                record(
-                    tx,
-                    &AuditEvent::new(&p.id, "sandbox.start", id, "denied", e.1),
-                )?;
-                Ok(())
-            })?;
+            record_launch_refusal(c, p, id, e.1)?;
             return Err(e);
         }
     };

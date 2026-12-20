@@ -712,6 +712,78 @@ async fn external_sandbox_reconciles_its_next_stop_after_restart() {
 }
 
 #[tokio::test]
+async fn local_external_restart_obeys_known_host_capacity() {
+    use msb_runtime::{LaunchConfig, Runtime, SandboxInfo, SandboxState};
+
+    let runtime = Arc::new(FakeRuntime::default());
+    let config = |name: &str| LaunchConfig {
+        name: name.into(),
+        image: "alpine:latest".into(),
+        ..Default::default()
+    };
+    let first = runtime.create(&config("first")).await.unwrap();
+    let second = runtime.create(&config("second")).await.unwrap();
+    let d = Demo::open(tempfile::tempdir().unwrap(), runtime.clone(), false).await;
+    let listed = d.get("/sandboxes").await;
+    let sandbox_id = |guest: &SandboxInfo| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["runtime_id"] == guest.id)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    let id = sandbox_id(&first);
+    let path = format!("/sandboxes/{id}");
+    d.post(&format!("{path}/stop"), Value::Null).await;
+    d.ok(
+        "PUT",
+        "/settings",
+        json!({"max_sandboxes":1,"max_cpu":1,"max_memory_mb":1,"max_disk_mb":1}),
+    )
+    .await;
+
+    let stopped = d.get(&path).await;
+    let start = format!("{path}/start");
+    let (status, body) = d.call("POST", &start, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "host quota reached");
+    assert_eq!(d.get(&path).await, stopped);
+    let inventory = runtime.inventory().await.unwrap();
+    assert!(
+        inventory
+            .iter()
+            .any(|guest| { guest.id == first.id && guest.state == SandboxState::Stopped })
+    );
+    assert_eq!(
+        d.get("/overview").await["refusals"][0]["reason"],
+        "host quota reached"
+    );
+    assert!(
+        d.get("/audit")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["target"] == id
+                    && event["action"] == "sandbox.start"
+                    && event["outcome"] == "denied"
+                    && event["reason"] == "host quota reached"
+            })
+    );
+
+    d.post(
+        &format!("/sandboxes/{}/stop", sandbox_id(&second)),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(d.post(&start, Value::Null).await["state"], "running");
+}
+
+#[tokio::test]
 async fn external_stop_reconciles_a_stale_stop_confirmation() {
     use msb_runtime::{LaunchConfig, Runtime};
 

@@ -95,7 +95,15 @@ pub(crate) fn admit(
     if !(user + request).fits(&user_limit) {
         return Err("user quota reached");
     }
-    if !(host + request).fits(&host_limit) {
+    admit_host(host, request, host_limit)
+}
+
+pub(super) fn admit_host(
+    host: Capacity,
+    request: Capacity,
+    limit: Capacity,
+) -> Result<(), &'static str> {
+    if !(host + request).fits(&limit) {
         return Err("host quota reached");
     }
     Ok(())
