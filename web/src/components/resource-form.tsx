@@ -33,18 +33,29 @@ function initialValues(fields: FormField[], value: Entry): Entry {
   }))
 }
 
-export function ResourceForm({ fields, value = {}, onSave, busy, submit = 'Save changes' }: {
-  fields: FormField[]; value?: Entry; onSave: (value: Entry) => void; busy?: boolean; submit?: string
+export function ResourceForm({ fields, value = {}, onSave, onEdit, busy, disabled, requireChanges, submit = 'Save changes' }: {
+  fields: FormField[]; value?: Entry; onSave: (value: Entry) => void; onEdit?: () => void
+  busy?: boolean; disabled?: boolean; requireChanges?: boolean; submit?: string
 }) {
-  const [values, setValues] = useState(() => initialValues(fields, value))
+  const [initial] = useState(() => initialValues(fields, value))
+  const [values, setValues] = useState(initial)
   const [error, setError] = useState<unknown>(null)
+  const unchanged = requireChanges && fields.every(({ key, kind }) => {
+    const current = values[key]
+    const original = initial[key]
+    if (kind === 'number' && current !== '' && original !== '') return Number(current) === Number(original)
+    return JSON.stringify(current) === JSON.stringify(original)
+  })
+  const saveDisabled = disabled || busy || unchanged
 
   function set(key: string, field: unknown) {
     setValues((current) => ({ ...current, [key]: field }))
+    onEdit?.()
   }
 
   return <form className="form-stack" onSubmit={(event) => {
     event.preventDefault()
+    if (saveDisabled) return
     try {
       const result: Entry = {}
       for (const field of fields) {
@@ -123,6 +134,6 @@ export function ResourceForm({ fields, value = {}, onSave, busy, submit = 'Save 
       })}
     </div>
     <ErrorMessage error={error} />
-    <div className="form-footer"><Button type="submit" disabled={busy}>{busy ? 'Saving…' : submit}</Button></div>
+    <div className="form-footer"><Button type="submit" disabled={saveDisabled}>{busy ? 'Saving…' : submit}</Button></div>
   </form>
 }

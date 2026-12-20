@@ -1,10 +1,9 @@
-import { useMutation } from '@tanstack/react-query'
 import { History } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { ApiError, type AuditRetentionSettings, type Settings } from '@/lib/api'
+import type { AuditRetentionSettings, Settings } from '@/lib/api'
 import { Button } from './ui/button'
 import { Modal } from './ui/dialog'
-import { ErrorMessage, Loading, Panel } from './ui/display'
+import { ErrorMessage, Panel } from './ui/display'
 import { Field, Input } from './ui/form'
 
 const maxDays = 4_294_967_295
@@ -21,65 +20,40 @@ const fields = [
 
 type DayField = (typeof fields)[number]['key']
 type RetentionUpdate = { version: number } & Partial<Record<DayField, number>>
-type Refresh = { status: 'pending' | 'done' } | { status: 'failed'; error: unknown }
 
 function hasRetention(settings?: Settings): settings is Settings & AuditRetentionSettings {
   return Boolean(settings && Number.isSafeInteger(settings.version) && fields.every(({ key, lock }) =>
     Number.isInteger(settings[key]) && typeof settings[lock] === 'boolean'))
 }
 
-function isConflict(error: unknown) {
-  return error instanceof ApiError && error.status === 409
-}
-
-export function AuditRetention({ settings, save, refresh }: {
+export function AuditRetention({ settings, save, busy, blocked, saving, saved, error, onEdit }: {
   settings?: Settings
-  save: (update: RetentionUpdate) => Promise<void>
-  refresh: () => Promise<unknown>
+  save: (update: RetentionUpdate) => void
+  busy: boolean
+  blocked: boolean
+  saving: boolean
+  saved: boolean
+  error: unknown
+  onEdit?: () => void
 }) {
-  const [reload, setReload] = useState<Refresh>()
-  const [resetCount, setResetCount] = useState(0)
-
-  async function reloadSettings() {
-    setReload({ status: 'pending' })
-    try {
-      await refresh()
-      setReload({ status: 'done' })
-    } catch (error) {
-      setReload({ status: 'failed', error })
-    }
-  }
-
-  const mutation = useMutation({
-    mutationFn: save,
-    scope: { id: '/settings' },
-    onMutate: () => setReload(undefined),
-    onError: (error) => {
-      if (!isConflict(error)) return
-      setResetCount((count) => count + 1)
-      return reloadSettings()
-    },
-  })
-  const policy = hasRetention(settings) ? settings : undefined
-  if (!policy && !reload) return null
+  if (!hasRetention(settings)) return null
+  const policy = settings
 
   return <Panel title="Audit retention" icon={<History size={17} />}
     description="Records older than their retention window are eligible for automatic deletion.">
     <div className="panel-body form-stack">
-      {reload?.status === 'pending' ? <Loading>Reloading audit retention…</Loading> : reload &&
-        <p className="callout" role="status">Settings changed since you viewed them. Your audit retention edits were discarded.</p>}
-      {reload?.status === 'failed' && <ErrorMessage error={reload.error} retry={() => void reloadSettings()} />}
-      {!isConflict(mutation.error) && <ErrorMessage error={mutation.error} />}
-      {mutation.isSuccess && <p className="callout" role="status">Audit retention saved.</p>}
-      {policy && (!reload || reload.status === 'done') && <RetentionForm
-        key={[resetCount, policy.version, ...fields.flatMap(({ key, lock }) => [policy[key], policy[lock]])].join('/')}
-        policy={policy} onEdit={mutation.reset} save={mutation.mutate} saving={mutation.isPending} />}
+      <ErrorMessage error={error} />
+      {saved && <p className="callout" role="status">Audit retention saved.</p>}
+      {!blocked && <RetentionForm
+        key={[policy.version, ...fields.flatMap(({ key, lock }) => [policy[key], policy[lock]])].join('/')}
+        policy={policy} onEdit={onEdit} save={save} busy={busy} saving={saving} />}
     </div>
   </Panel>
 }
 
-function RetentionForm({ policy, onEdit, save, saving }: {
-  policy: AuditRetentionSettings; onEdit: () => void; save: (update: RetentionUpdate) => void; saving: boolean
+function RetentionForm({ policy, onEdit, save, busy, saving }: {
+  policy: AuditRetentionSettings; onEdit?: () => void; save: (update: RetentionUpdate) => void
+  busy: boolean; saving: boolean
 }) {
   const [draft, setDraft] = useState<Partial<Record<DayField, string>>>({})
   const [confirmation, setConfirmation] = useState<RetentionUpdate | null>(null)
@@ -89,7 +63,7 @@ function RetentionForm({ policy, onEdit, save, saving }: {
   return <>
     <form className="form-stack" aria-label="Audit retention" onSubmit={(event) => {
       event.preventDefault()
-      if (saving || changed.length === 0) return
+      if (busy || changed.length === 0) return
       const update: RetentionUpdate = { version: policy.version }
       for (const { key } of changed) update[key] = Number(draft[key])
       if (changed.some(({ key }) => Number(draft[key]) < policy[key])) setConfirmation(update)
@@ -98,15 +72,15 @@ function RetentionForm({ policy, onEdit, save, saving }: {
       <div className="form-grid">
         {fields.map(({ key, lock, name, hint }) => <Field key={key} label={`${name} (days)`}
           hint={policy[lock] ? `${hint} Host-managed for this instance.` : hint}>{(props) =>
-            <Input {...props} type="number" min={1} max={maxDays} step={1} required disabled={policy[lock] || saving}
+            <Input {...props} type="number" min={1} max={maxDays} step={1} required disabled={policy[lock] || busy}
               value={draft[key] ?? policy[key]} onChange={(event) => {
                 setDraft({ ...draft, [key]: event.target.value })
-                onEdit()
+                onEdit?.()
               }} />
           }</Field>)}
       </div>
       <div className="form-footer">
-        <Button ref={saveButton} type="submit" disabled={saving || changed.length === 0}>
+        <Button ref={saveButton} type="submit" disabled={busy || changed.length === 0}>
           {saving ? 'Saving…' : 'Save audit retention'}
         </Button>
       </div>
@@ -128,7 +102,7 @@ function RetentionForm({ policy, onEdit, save, saving }: {
       </ul>
       <div className="form-footer">
         <Button variant="secondary" onClick={() => setConfirmation(null)}>Cancel</Button>
-        <Button variant="danger" disabled={!confirmation || saving} onClick={() => {
+        <Button variant="danger" disabled={!confirmation || busy} onClick={() => {
           if (!confirmation) return
           setConfirmation(null)
           save(confirmation)
