@@ -215,10 +215,15 @@ fn reserve(
         .iter()
         .map(|s| (text(s, "id").to_owned(), s["version"].clone()))
         .collect();
+    let image_digest = old["image_digest"]
+        .as_str()
+        .filter(|_| !text(old, "runtime_id").is_empty())
+        .map(str::to_owned)
+        .or_else(|| msb_runtime::image_reference_digest(&cfg.image));
     let b = json!({"id":id,"name":input["name"],"owner":who,"username":user.username,
  "template_id":tid,"template":t["name"],"template_version":t["version"],"runtime_name":cfg.name,"runtime_id":old["runtime_id"],
  "policy_id":policy["id"],"policy_version":policy["version"],"rules":policy["rules"],"default":policy["default"],"blocked_hosts":blocked,"network_generation":epoch(tx)?,"launch_network_generation":epoch(tx)?,
- "secret_versions":versions,"image":cfg.image,"model_id":m["id"],"model":m["name"],"provider_id":m["provider_id"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
+ "secret_versions":versions,"image":cfg.image,"image_digest":image_digest,"model_id":m["id"],"model":m["name"],"provider_id":m["provider_id"],"cpu":req.cpu,"memory_mb":req.memory,"disk_mb":req.disk,
  "state":"starting","external":false,"outdated":false,"started_at":now(),"last_activity":now(),"idle_seconds":t["idle_seconds"],"lifetime_seconds":t["lifetime_seconds"],
  "generation":num(old,"generation")+1,
  "runtime_version":c.rt.version(),"admission_decision":"allowed",
@@ -349,11 +354,15 @@ async fn launch_locked(
         }
         if c.local && old["external"] == true {
             c.app.store.audit(&event(p, "external.start", id))?;
-            c.rt.start(text(&old, "runtime_id"), None)
-                .await
-                .map_err(runtime_error)?;
+            let info =
+                c.rt.start(text(&old, "runtime_id"), None)
+                    .await
+                    .map_err(runtime_error)?;
             let mut b = old;
             b["state"] = json!("running");
+            if let Some(digest) = info.image_digest {
+                b["image_digest"] = json!(digest);
+            }
             c.app.store.write(|tx| save(tx, &b))?;
             return Ok(Json(b));
         }
@@ -417,6 +426,9 @@ async fn launch_locked(
     match launched {
         Ok(Ok(info)) if info.state == SandboxState::Running => {
             b["runtime_id"] = json!(info.id);
+            if let Some(digest) = info.image_digest {
+                b["image_digest"] = json!(digest);
+            }
             let result = c.app.store.write(|tx| {
                 let p = &actor(tx)?;
                 authorize(p, &b)?;
@@ -820,6 +832,16 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         };
         let info = inventory.swap_remove(index);
         b["runtime_id"] = json!(info.id);
+        if let Some(digest) = info.image_digest
+            && b["image_digest"] != digest
+        {
+            b["image_digest"] = json!(digest);
+            c.app.store.write(|tx| {
+                let mut current = sandbox(tx, &id)?;
+                current["image_digest"] = b["image_digest"].clone();
+                save(tx, &current)
+            })?;
+        }
         match info.state {
             SandboxState::Unknown => {
                 trusted = false;
@@ -874,7 +896,7 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         } else {
             "quarantined"
         };
-        let b = json!({"id":id,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"owner":"local","username":"local","state":state,"external":c.local,"quarantined":!c.local,"outdated":false});
+        let b = json!({"id":id,"name":info.name,"runtime_id":info.id,"runtime_name":info.name,"image":info.image,"image_digest":info.image_digest,"owner":"local","username":"local","state":state,"external":c.local,"quarantined":!c.local,"outdated":false});
         c.app.store.write(|tx| save(tx, &b))?;
         if !c.local {
             c.app.store.audit_safety(&AuditEvent::new(

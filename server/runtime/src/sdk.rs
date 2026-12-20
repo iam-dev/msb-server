@@ -787,6 +787,7 @@ fn info(record: &SandboxRecord) -> Result<SandboxInfo> {
         id: record.id().to_string(),
         name: record.name().to_owned(),
         image,
+        image_digest: config.manifest_digest().map(str::to_owned),
         state: state(record.status_snapshot()),
     })
 }
