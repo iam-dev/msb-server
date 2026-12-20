@@ -92,7 +92,8 @@ h2 { font-size: 17px; font-weight: 650; }
   display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap;
   min-height: 38px; padding: 0 13px; border: 1px solid transparent; border-radius: 7px;
   font-size: 13px; font-weight: 620; line-height: 1.15;
-  transition: background-color .15s, border-color .15s, color .15s;
+  /* Interpolated foreground and background colors lose contrast between themes. */
+  transition: border-color .15s;
 }
 .button-primary { background: var(--primary); color: var(--primary-foreground); }
 .button-primary:hover:not(:disabled) { background: var(--primary-hover); }
