@@ -1,0 +1,12 @@
+# Administrator control of audit retention
+
+[Sections 6.3 and 6.14](2026-12-17-msb-server-design.md) make retention an instance setting. Administrators in both modes need to see the effective retention, know when a host flag sets it and understand that shortening it can permanently remove records. Use the existing Settings page, versioned settings records and 30-second maintenance worker.
+
+## Contract
+
+- Admin-only `GET /api/v1/settings` and successful `PUT` responses include `version`, `audit_retention_days` (default 180), `gateway_audit_retention_days` (default 30), `audit_retention_locked` and `gateway_audit_retention_locked`. Each explicit host flag takes precedence over its corresponding saved value for this process only. Neither an override nor a lock flag becomes part of a saved version.
+- PUT accepts a partial update. Sending any retention field requires the current integer `version`. Reject stale or missing versions with HTTP 409, locked fields with 409 and invalid day counts with 400. Each count must be an integer from 1 through 4294967295, consistent with the existing host flags. Preserve capacity-only clients. Record the change and version in the existing settings audit event in the same transaction. Do not copy untrusted fields into configuration or audit.
+- Use a separate **Audit retention** panel and save action. Explain the two windows. Display pinned values as host-managed. Submit changed, unlocked days and the viewed version. Require confirmation before shortening either window. On conflict fetch the current version and reset the retention form, so a stale confirmation cannot change newer settings. Older servers without these fields should keep working.
+- The worker reads effective settings and prunes in the same write transaction. An unreadable policy must never cause a shorter default to be applied. General retention includes refusals. Gateway retention covers `gateway.call` events and settled gateway accounting rows. Prune strictly older rows, preserving the inclusive 24-hour quota window and active reservations. Clean up even when no new request arrives. At service startup mark orphaned pending calls interrupted, retaining their full reservation and original timestamp. Never recover pending calls from a running service.
+
+Testing uses disposable directories and synthetic records. Do not change any active instance, contact an upstream provider or enable live execution.
