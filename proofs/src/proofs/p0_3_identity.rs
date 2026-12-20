@@ -82,6 +82,12 @@ pub fn expected(_: &Fixtures) -> Vec<Expected> {
 struct Hit {
     status: u16,
     peer: IpAddr,
+    presented_token_matches: bool,
+}
+
+struct EvidenceSlot {
+    presented_digest: Option<[u8; 32]>,
+    hit: Option<(Hit, usize)>,
 }
 
 struct Identity {
@@ -89,7 +95,7 @@ struct Identity {
     generation: u64,
     digest: Option<[u8; 32]>,
     // Only paths reserved by the proof are retained. The value holds the first hit and count.
-    evidence: BTreeMap<String, Option<(Hit, usize)>>,
+    evidence: BTreeMap<String, EvidenceSlot>,
 }
 
 type SharedIdentity = Arc<Mutex<Identity>>;
@@ -118,21 +124,29 @@ async fn answer(
     let mut identity = identity.lock().expect("identity lock");
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
     let value = headers.next().map(|v| v.as_bytes());
-    let authenticated = headers.next().is_none()
-        && listener::classify_bearer(value, identity.digest) == CheckKind::Matched;
+    let value = if headers.next().is_none() {
+        value
+    } else {
+        None
+    };
+    let authenticated = listener::classify_bearer(value, identity.digest) == CheckKind::Matched;
     let status = if authenticated {
         StatusCode::OK
     } else {
         StatusCode::UNAUTHORIZED
     };
     if let Some(slot) = identity.evidence.get_mut(request.uri().path()) {
-        match slot {
+        match &mut slot.hit {
             Some((_, count)) => *count = count.saturating_add(1),
             None => {
-                *slot = Some((
+                slot.hit = Some((
                     Hit {
                         status: status.as_u16(),
                         peer: peer.ip(),
+                        presented_token_matches: listener::classify_bearer(
+                            value,
+                            slot.presented_digest,
+                        ) == CheckKind::Matched,
                     },
                     1,
                 ))
@@ -218,12 +232,19 @@ impl FakeGateway {
 }
 
 impl Entry {
-    fn reserve(&self, path: &str) {
+    fn reserve(&self, path: &str, intended_token: Option<&str>) {
         self.identity
             .lock()
             .expect("identity lock")
             .evidence
-            .insert(path.to_owned(), None);
+            .insert(
+                path.to_owned(),
+                EvidenceSlot {
+                    presented_digest: intended_token
+                        .map(|token| Sha256::digest(token.as_bytes()).into()),
+                    hit: None,
+                },
+            );
     }
 
     fn take(&self, path: &str) -> Option<(Hit, usize)> {
@@ -232,7 +253,7 @@ impl Entry {
             .expect("identity lock")
             .evidence
             .remove(path)
-            .flatten()
+            .and_then(|slot| slot.hit)
     }
 }
 
@@ -283,7 +304,7 @@ async fn auth(
         return (skip("assignment no longer active"), None);
     };
     let path = format!("/auth/{label}");
-    entry.reserve(&path);
+    entry.reserve(&path, Some(token));
     let status = guest::identity_gateway_status(sb, probe::HOST_ALIAS, a.port, &path, token).await;
     let hit = entry.take(&path);
     let Some((hit, 1)) = hit else {
@@ -296,14 +317,19 @@ async fn auth(
         "port {}, generation {}, listener returned HTTP {}",
         a.port, a.generation, hit.status
     );
-    let result = if hit.status != expected {
+    (auth_decision(hit, status, expected, detail), Some(hit.peer))
+}
+
+fn auth_decision(hit: Hit, guest_status: Option<u16>, expected: u16, detail: String) -> Decision {
+    if !hit.presented_token_matches {
+        skip("gateway did not receive the intended bearer credential")
+    } else if hit.status != expected {
         Decision::Fail(detail)
-    } else if status == Some(expected) {
+    } else if guest_status == Some(expected) {
         Decision::Pass(detail)
     } else {
         skip("guest did not confirm the listener's HTTP status")
-    };
-    (result, Some(hit.peer))
+    }
 }
 
 async fn deny(
@@ -320,7 +346,7 @@ async fn deny(
     let paths = PhasePaths::new(run_id, label);
     let target = Probe::new(ProbeKind::IdentityGateway, probe::HOST_ALIAS, a.port, label);
     for path in [&paths.before, &paths.subject, &paths.after] {
-        entry.reserve(path);
+        entry.reserve(path, None);
     }
     let attempts = if let Some(control) = control {
         Some(probe::evaluate_denial(subject, control, &target, Some(&paths)).await)
@@ -448,7 +474,7 @@ async fn direct(a: &Sandbox, b: &Sandbox) -> Decision {
     // a response with this guest service rather than an unrelated endpoint.
     let marker = format!("p0-3-{:016x}", rand::random::<u64>());
     let script = format!(
-        "timeout 45 sh -c 'while :; do (printf \"{marker}\\n\"; sleep 1) | nc -l -p 8080 || exit; done' </dev/null >/dev/null 2>&1 &"
+        "timeout 45 sh -c 'while :; do (printf \"{marker}\\n\"; sleep 1) | nc -l -s 0.0.0.0 -p 8080 || exit; done' </dev/null >/dev/null 2>&1 &"
     );
     if !matches!(guest::sh(a, &script).await, Ok((0, _, _))) {
         return skip("could not start A's guest service");
@@ -456,7 +482,7 @@ async fn direct(a: &Sandbox, b: &Sandbox) -> Decision {
     let local = Ipv4Addr::LOCALHOST;
     async fn read_marker(sb: &Sandbox, addr: Ipv4Addr) -> Result<(i32, String, String)> {
         let script = format!(
-            "out=$( (printf 'probe\\n'; sleep 1) | nc -w 2 {addr} 8080 ); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\""
+            "out=$( (printf 'probe\\n'; sleep 1) | LC_ALL=C nc -vv -w 2 {addr} 8080 ); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\""
         );
         guest::sh(sb, &script).await
     }
@@ -488,15 +514,16 @@ async fn direct(a: &Sandbox, b: &Sandbox) -> Decision {
     if !matches!(read_marker(a, local).await, Ok((_, ref out, _)) if out.trim() == marker) {
         return skip("A's guest listener failed the post-attempt control");
     }
+    direct_denial(subject, address)
+}
+
+fn direct_denial(subject: Result<(i32, String, String)>, address: Ipv4Addr) -> Decision {
     match subject {
-        Ok((1, out, err))
-            if out.trim().is_empty()
-                && (err.trim().is_empty()
-                    || err.contains("Connection refused")
-                    || err.contains("Network is unreachable")) =>
+        Ok((code, out, err))
+            if out.trim().is_empty() && guest::identity_connection_refused(code, &err) =>
         {
             Decision::Pass(format!(
-                "B received no response from {address}:8080 while A's local control worked"
+                "B's connection to {address}:8080 was refused while A's local control worked"
             ))
         }
         _ => skip("B's direct guest connection could not be evaluated"),
@@ -677,12 +704,20 @@ async fn stale(
     let d = gw.assign("d", 0).await?;
     record_lan(lan, "d", &d).await;
     let d_sb = create(cx, "d", &d).await?;
-    let result = async {
+    let mut decisions = Vec::new();
+    let setup = async {
         let initial = auth(gw, &d_sb, &d, &d.token, "d-own", 200).await.0;
-        gw.revoke(&d).await?;
-        let c = gw.reassign("c-stale", d.port).await?;
+        decisions.push(("D originally authenticated".into(), initial));
+        gw.revoke(&d)
+            .await
+            .context("revoking D before reassignment")?;
+        let c = gw
+            .reassign("c-stale", d.port)
+            .await
+            .context("reassigning D's port")?;
         record_lan(lan, "c-stale", &c).await;
         let old = auth(gw, &d_sb, &c, &d.token, "d-stale", 401).await.0;
+        decisions.push(("D reached new gateway with old token".into(), old));
         let new = match create(cx, "c-stale", &c).await {
             Ok(sb) => {
                 let decision = auth(gw, &sb, &c, &c.token, "c-stale-own", 200).await.0;
@@ -691,16 +726,22 @@ async fn stale(
             }
             Err(e) => skip(format!("new owner startup: {e:#}")),
         };
-        gw.revoke(&c).await?;
-        Ok(aggregate([
-            ("D originally authenticated".into(), initial),
-            ("D reached new gateway with old token".into(), old),
-            ("C authenticated".into(), new),
-        ]))
+        decisions.push(("C authenticated".into(), new));
+        if let Err(e) = gw.revoke(&c).await {
+            report.note(format!("stale-policy listener cleanup: {e:#}"));
+        }
+        Ok(())
     }
     .await;
     finish(report, &d_sb, "D").await;
-    result
+    Ok(stale_decision(decisions, setup))
+}
+
+fn stale_decision(mut decisions: Vec<(String, Decision)>, setup: Result<()>) -> Decision {
+    if let Err(e) = setup {
+        decisions.push(("remaining lifecycle setup".into(), skip(format!("{e:#}"))));
+    }
+    aggregate(decisions)
 }
 
 fn unique(assignments: &[Option<Assignment>; 8]) -> Decision {
@@ -934,7 +975,7 @@ mod tests {
         let a = gw.assign("a", 0).await.unwrap();
         let entry = gw.entry(&a).unwrap();
         let state = entry.identity.clone();
-        entry.reserve("/sanitized");
+        entry.reserve("/sanitized", Some(&a.token));
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(PROBE_LIMIT)
@@ -951,6 +992,7 @@ mod tests {
         assert_eq!(body, IDENTITY_GATEWAY_MARKER);
         let (hit, count) = entry.take("/sanitized").unwrap();
         assert_eq!((hit.status, hit.peer, count), (200, LOOPBACK, 1));
+        assert!(hit.presented_token_matches);
         gw.revoke(&a).await.unwrap();
         assert!(state.lock().unwrap().digest.is_none());
     }
@@ -967,6 +1009,86 @@ mod tests {
         };
         assert!(probe::is_connected(&classify(IDENTITY_GATEWAY_MARKER)));
         assert!(classify("unidentified gateway").is_err());
+    }
+
+    #[test]
+    fn ambiguous_nc_timeouts_cannot_prove_gateway_or_direct_denial() {
+        let address = Ipv4Addr::LOCALHOST;
+        for (code, stderr) in [
+            (1, ""), // A silent connect timeout.
+            (0, ""), // A silent idle timeout.
+            (1, "nc: connection timed out"),
+            (1, "nc: timed out after earlier connection refused"),
+        ] {
+            let stdout = format!("\nnc-exit={code} bytes=0\n");
+            let gateway = guest::classify_probe(ProbeKind::IdentityGateway, 1, 0, &stdout, stderr);
+            assert!(
+                gateway.is_err(),
+                "gateway result for exit {code} and {stderr:?}"
+            );
+            let direct = direct_denial(Ok((code, String::new(), stderr.to_owned())), address);
+            assert!(matches!(direct, Decision::Skip(_)));
+        }
+        let stderr = "nc: 127.0.0.1 (127.0.0.1:8080): Connection refused";
+        let gateway = guest::classify_probe(
+            ProbeKind::IdentityGateway,
+            1,
+            0,
+            "\nnc-exit=1 bytes=0\n",
+            stderr,
+        );
+        assert!(matches!(gateway, Ok(seen) if !seen.connected));
+        assert!(matches!(
+            direct_denial(Ok((1, String::new(), stderr.into())), address),
+            Decision::Pass(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_response_requires_the_intended_token() {
+        let mut gw = FakeGateway::new();
+        let a = gw.assign("a", 0).await.unwrap();
+        let b = gw.assign("b", 0).await.unwrap();
+        let entry = gw.entry(&b).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(PROBE_LIMIT)
+            .build()
+            .unwrap();
+        for (authorization, intended) in [
+            (None, false),
+            (Some("Basic invalid".to_owned()), false),
+            (Some(format!("Bearer {}x", a.token)), false),
+            (Some(format!("Bearer {}", a.token)), true),
+        ] {
+            entry.reserve("/wrong-token", Some(&a.token));
+            let mut request = client.get(format!("http://127.0.0.1:{}/wrong-token", b.port));
+            if let Some(value) = authorization {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            let status = request.send().await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (hit, count) = entry.take("/wrong-token").unwrap();
+            assert_eq!(count, 1);
+            let result = auth_decision(hit, Some(status.as_u16()), 401, "gateway status".into());
+            if intended {
+                assert!(matches!(result, Decision::Pass(_)));
+            } else {
+                assert!(matches!(result, Decision::Skip(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_setup_failure_preserves_completed_authentication_failure() {
+        let completed = vec![(
+            "D originally authenticated".into(),
+            Decision::Fail("HTTP 401".into()),
+        )];
+        let decision = stale_decision(completed, Err(anyhow::anyhow!("could not rebind port")));
+        assert!(
+            matches!(decision, Decision::Fail(detail) if detail.contains("HTTP 401") && detail.contains("could not rebind port"))
+        );
     }
 
     #[test]

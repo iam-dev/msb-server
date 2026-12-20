@@ -156,14 +156,22 @@ pub fn probe_script_path(kind: ProbeKind, host: &str, port: u16, path: &str) -> 
         // Raw HTTP over nc, not wget: busybox wget hides the headers and body of an error
         // response, and those are what tell the gateway's own 403 from anything else. At most
         // 2048 bytes of the answer are shown; the count is of everything received.
-        ProbeKind::Marker | ProbeKind::IdentityGateway => format!(
-            "f=/tmp/proof-http.$$; \
+        ProbeKind::Marker | ProbeKind::IdentityGateway => {
+            // BusyBox nc needs two -v flags to report ECONNREFUSED.
+            let nc = if kind == ProbeKind::IdentityGateway {
+                "LC_ALL=C nc -vv"
+            } else {
+                "nc"
+            };
+            format!(
+                "f=/tmp/proof-http.$$; \
              (printf 'GET {path} HTTP/1.0\\r\\nHost: {url_host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 2) \
-             | nc -w 3 '{host}' {port} >\"$f\"; rc=$?; \
+             | {nc} -w 3 '{host}' {port} >\"$f\"; rc=$?; \
              n=$(wc -c <\"$f\" | tr -d ' '); \
              head -c 2048 \"$f\"; rm -f \"$f\"; \
              echo; echo \"nc-exit=$rc bytes=$n\""
-        ),
+            )
+        }
         ProbeKind::Https => {
             format!("wget -S -T 4 -O /dev/null --no-check-certificate 'https://{url_host}:{port}/'")
         }
@@ -263,18 +271,32 @@ fn is_signal_exit(code: i32) -> bool {
     (129..=255).contains(&code)
 }
 
+/// The identity proof only accepts a diagnosed refusal. BusyBox can return exit 1
+/// on connect timeout and exit 0 on idle timeout, with no reliable exit-code distinction.
+pub(crate) fn identity_connection_refused(code: i32, stderr: &str) -> bool {
+    code == 1
+        && !is_tool_timeout(stderr)
+        && stderr.lines().any(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            line == "connection refused" || line.ends_with(": connection refused")
+        })
+}
+
 /// Whether a no-bytes `nc` result is confirmed negative evidence rather than an interrupted or
 /// unknown failure. Only documented outcomes count: a refusal/reset/unreachable message, busybox's
 /// silent exit 1 on a refused connection, and (for `Marker`) the gateway's silent close, which the
 /// always-answering listener distinguishes from a reached peer. Signal-interrupted commands are
 /// never treated as negative evidence.
 fn nc_without_bytes_is_negative(kind: ProbeKind, tool_code: i32, stderr: &str) -> bool {
+    if kind == ProbeKind::IdentityGateway {
+        return identity_connection_refused(tool_code, stderr);
+    }
     if is_signal_exit(tool_code) {
         return false;
     }
     no_peer_bytes(stderr)
         || (tool_code == 1 && stderr.trim().is_empty())
-        || (tool_code == 0 && matches!(kind, ProbeKind::Marker | ProbeKind::IdentityGateway))
+        || (tool_code == 0 && kind == ProbeKind::Marker)
 }
 
 /// One raw HTTP response as a `Marker` probe printed it: status, headers (lowercase names and
