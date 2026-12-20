@@ -588,6 +588,94 @@ struct Sample {
     workspace: Option<bool>,
     volume_present: Option<bool>,
     survived: Option<bool>,
+    missing_live_entry: bool,
+    catalog_active: bool,
+}
+
+impl Sample {
+    fn record_inventory(
+        &mut self,
+        inventory: &Inventory,
+        processes: Option<&[(u32, String)]>,
+        name: &str,
+    ) {
+        let state = inventory
+            .sandboxes
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, state)| state.as_str());
+        self.survived = processes.map(|ps| ps.iter().any(|(_, candidate)| candidate == name));
+        self.missing_live_entry = self.survived == Some(true) && state.is_none();
+        self.catalog_active = matches!(state, Some("Starting" | "Running" | "Draining" | "Paused"));
+        self.trusted = if !inventory.trusted || self.missing_live_entry {
+            Some(false)
+        } else {
+            processes.map(|_| true)
+        };
+    }
+
+    fn supports_mode_recommendation(&self) -> bool {
+        self.trusted == Some(true) && self.survived == Some(true) && self.catalog_active
+    }
+}
+
+fn process_absence(count: usize, attached_control: bool, detached_control: bool) -> Option<bool> {
+    if count > 0 {
+        Some(false)
+    } else {
+        (attached_control && detached_control).then_some(true)
+    }
+}
+
+#[cfg(test)]
+mod inventory_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn live_vm_missing_from_catalog_fails_inventory_even_if_recovery_confirms_absence() {
+        let inventory = classify(Ok(vec![]));
+        let live = [(42, "subject".to_owned())];
+        let mut sample = Sample {
+            absent: Some(true),
+            ..Sample::default()
+        };
+        sample.record_inventory(&inventory, Some(&live), "subject");
+        assert_eq!(sample.survived, Some(true));
+        assert_eq!(sample.trusted, Some(false));
+        assert!(!sample.supports_mode_recommendation());
+    }
+
+    #[test]
+    fn mode_recommendation_requires_a_live_vm_listed_as_active() {
+        let live = [(42, "subject".to_owned())];
+        let mut sample = Sample::default();
+        let stopped = classify(Ok(vec![("subject".into(), "Stopped".into())]));
+        sample.record_inventory(&stopped, Some(&live), "subject");
+        assert!(!sample.supports_mode_recommendation());
+
+        let running = classify(Ok(vec![("subject".into(), "Running".into())]));
+        sample.record_inventory(&running, Some(&[]), "subject");
+        assert!(!sample.supports_mode_recommendation());
+        sample.record_inventory(&running, Some(&live), "subject");
+        assert!(sample.supports_mode_recommendation());
+    }
+
+    #[test]
+    fn empty_process_inventory_requires_both_launch_mode_controls() {
+        assert_eq!(process_absence(0, true, false), None);
+        assert_eq!(process_absence(0, false, true), None);
+        assert_eq!(process_absence(0, true, true), Some(true));
+        assert_eq!(process_absence(1, false, false), Some(false));
+    }
+
+    #[test]
+    fn unreadable_process_inventory_cannot_confirm_catalog_coverage() {
+        let inventory = classify(Ok(vec![]));
+        let mut sample = Sample::default();
+        sample.record_inventory(&inventory, None, "subject");
+        assert_eq!(sample.trusted, None);
+        assert!(!sample.supports_mode_recommendation());
+    }
 }
 
 async fn sample(
@@ -640,22 +728,19 @@ async fn sample(
 
     let first = inventory(home).await;
     let ps = processes(home);
-    let survived = ps
-        .as_ref()
-        .ok()
-        .map(|ps| ps.iter().any(|(_, candidate)| candidate == &name));
+    let mut result = Sample::default();
+    if phase_correct {
+        result.intent = Some(recorded);
+        result.record_inventory(&first, ps.as_deref().ok(), &name);
+    }
     let recovered = timed(
         "confirm sandbox absence within thirty seconds",
         RECONCILE_LIMIT,
         async { Ok(reconcile(home, std::slice::from_ref(&name)).await) },
     )
     .await;
-    let mut result = Sample::default();
     if phase_correct {
-        result.intent = Some(recorded);
-        result.trusted = Some(first.trusted);
         result.absent = recovered.ok().map(|r| r.confirmed.contains(&name));
-        result.survived = survived;
     }
     if group.workspace.is_some() || group.workspace_state.is_some() {
         let (volume_present, readable) = workspace(cx, home, &name, n, group)
@@ -850,6 +935,13 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
         let mut trials = Vec::new();
         for n in 0..count {
             let evidence = sample(cx, &home, &group, n, warm).await.unwrap_or_default();
+            if evidence.missing_live_entry {
+                report.note(format!(
+                    "{} trial {}: process inventory found a live VM missing from the SDK catalog",
+                    group.name,
+                    n + 1
+                ));
+            }
             if group.point == Point::DuringCreate {
                 in_flight_valid &= evidence.absent == Some(true);
                 let name = cx.name(PROOF, &format!("{}-{n}", group.name));
@@ -882,7 +974,7 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
         aggregate(
             report,
             group.inventory,
-            "a fresh SDK context gets definite inventory",
+            "a fresh SDK context gets definite inventory that accounts for the live VM",
             trials.iter().map(|s| s.trusted),
         );
         aggregate(
@@ -920,7 +1012,9 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
             group.name,
             trials.iter().map(|s| s.survived).collect::<Vec<_>>()
         ));
-        if group.point == Point::AfterStart && trials.iter().all(|s| s.survived == Some(true)) {
+        if group.point == Point::AfterStart
+            && trials.iter().all(Sample::supports_mode_recommendation)
+        {
             recommend.push(group.mode.name());
         }
     }
@@ -1004,14 +1098,25 @@ async fn exercise(cx: &ProofCx, report: &mut ProofReport) -> Result<()> {
     }
     let _ = reconcile(&home, &[unknown]).await;
     if let Ok(ps) = processes(&home) {
-        let control = attached.is_some_and(|(_, _, detected)| detected)
-            || detached.is_some_and(|(_, _, detected)| detected);
-        if control || !ps.is_empty() {
+        let attached_detected = attached.is_some_and(|(_, _, detected)| detected);
+        let detached_detected = detached.is_some_and(|(_, _, detected)| detected);
+        if let Some(absent) = process_absence(ps.len(), attached_detected, detached_detected) {
             report.on(None).require(
                 "no-untracked-process",
                 "no VM process remains for the proof",
-                ps.is_empty(),
-                format!("{} matching process(es)", ps.len()),
+                absent,
+                format!(
+                    "{} matching process(es), controls saw attached={attached_detected}, detached={detached_detected}",
+                    ps.len()
+                ),
+            );
+        } else {
+            report.on(None).skip(
+                "no-untracked-process",
+                "no VM process remains for the proof",
+                format!(
+                    "empty scan without both controls: attached={attached_detected}, detached={detached_detected}"
+                ),
             );
         }
     }
