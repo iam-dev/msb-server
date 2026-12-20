@@ -12,13 +12,14 @@ export function useDashboard() {
   return dashboard
 }
 
-export function useResource<T>(path: string, options: { enabled?: boolean; interval?: number } = {}) {
+export function useResource<T>(path: string, options: { enabled?: boolean; interval?: number; refetchOnMount?: boolean | 'always' } = {}) {
   const { api } = useDashboard()
   return useQuery({
     queryKey: [path],
     queryFn: ({ signal }) => api.request<T>(path, { signal }),
     enabled: options.enabled,
     refetchInterval: options.interval,
+    refetchOnMount: options.refetchOnMount,
   })
 }
 

@@ -30,7 +30,8 @@ function isReferenced(image: Image) {
 export default function Images() {
   const { api, user } = useDashboard()
   const cache = useQueryClient()
-  const list = useResource<Image[]>(imageList, { interval: 15000 })
+  // A launch can populate the cache while the overview's snapshot is still fresh.
+  const list = useResource<Image[]>(imageList, { interval: 15000, refetchOnMount: 'always' })
   const [dialog, setDialog] = useState<ImageDialog | null>(null)
   const [dismissedMutation, setDismissedMutation] = useState<number>()
   const latest = useMutationState({

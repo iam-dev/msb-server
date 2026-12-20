@@ -267,3 +267,16 @@ test('confirming prune offline requires a new confirmation after reconnecting', 
   await expect(page.getByRole('status')).toContainText('Pruned 0 images.')
   expect(fixture.mutations).toHaveLength(1)
 })
+
+test('opening Images refreshes a recent empty overview after a sandbox caches an image', async ({ context, page }) => {
+  const fixture = await imageFixture(context, [])
+  // Keep the overview snapshot inside the normal freshness window even on slow runners.
+  await page.clock.setFixedTime(new Date('2026-01-01T10:00:00Z'))
+  await page.goto('/')
+  await expect(page.getByText('0 B on host disk', { exact: true })).toBeVisible()
+  fixture.setInventory([image(alpine, ['Workspace template'], ['Stopped sandbox'])])
+  await page.getByRole('link', { name: 'View image cache' }).click()
+  const row = page.getByRole('table', { name: 'Image cache' }).getByRole('row').filter({ hasText: alpine })
+  await expect(row).toContainText('Stopped sandbox')
+  await expect(row.getByRole('button', { name: 'Remove ' + alpine })).toBeDisabled()
+})
