@@ -553,6 +553,22 @@ async fn cancel_starting_launch_before_activation_and_keep_port_until_cleanup() 
         assert_eq!(detail["launch_id"], token);
         let port = detail["gateway_port"].as_u64().unwrap() as u16;
         let cancel_path = format!("{path}/cancel");
+        let malformed = Request::post(format!("/api/v1{cancel_path}"))
+            .header("host", "localhost")
+            .header(
+                "authorization",
+                format!("Bearer {}", d.state.local_token().unwrap()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let response = d.router.clone().oneshot(malformed).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error).unwrap(),
+            json!({"error":"Invalid JSON request"})
+        );
         for bad in [json!({}), json!({"launch_id":"invalid"})] {
             assert_eq!(d.call("POST", &cancel_path, bad).await.0, 400);
         }

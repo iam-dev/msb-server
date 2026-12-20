@@ -342,7 +342,7 @@ pub(super) async fn cancel_launch(
     Extension(c): Extension<C>,
     Extension(cred): Extension<Credential>,
     Path(id): Path<String>,
-    Json(v): Json<Value>,
+    crate::ApiJson(v): crate::ApiJson<Value>,
 ) -> Reply {
     let launch_id = Uuid::parse_str(text(&v, "launch_id"))
         .map_err(|_| Fault::bad("valid launch_id required"))?
