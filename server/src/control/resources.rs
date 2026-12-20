@@ -141,26 +141,44 @@ async fn change(
             };
             if let Some(field) = field {
                 let raw = v.as_object_mut().unwrap().remove(field);
-                let value = match raw
+                let supplied = raw
                     .as_ref()
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(s) => s.to_owned(),
-                    None if !old.is_null() => {
-                        if k == "providers" && old["url"] != v["url"] {
-                            return Err(Fault::bad("supply a new key when changing provider URL"));
-                        }
-                        c.vault.reveal(tx, k, &id)?
-                    }
-                    None => return Err(Fault::bad("credential required")),
-                };
+                    .filter(|s| !s.is_empty());
                 if k == "providers"
-                    && (value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()))
+                    && old["enabled"] == true
+                    && v["enabled"] == false
+                    && old["url"] == v["url"]
+                    && old["name"] == v["name"]
+                    && supplied.is_none()
                 {
-                    return Err(Fault::bad("invalid provider key"));
+                    // A missing master key must not prevent an emergency disable.
+                    // The unchanged ciphertext remains bound to this resource ID.
+                    sealed = Some(tx.query_row(
+                        "SELECT sealed FROM resources WHERE kind=? AND id=? AND version=?",
+                        rusqlite::params![k, id, num(&old, "version")],
+                        |row| row.get(0),
+                    )?);
+                } else {
+                    let value = match supplied {
+                        Some(s) => s.to_owned(),
+                        None if !old.is_null() => {
+                            if k == "providers" && old["url"] != v["url"] {
+                                return Err(Fault::bad(
+                                    "supply a new key when changing provider URL",
+                                ));
+                            }
+                            c.vault.reveal(tx, k, &id)?
+                        }
+                        None => return Err(Fault::bad("credential required")),
+                    };
+                    if k == "providers"
+                        && (value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()))
+                    {
+                        return Err(Fault::bad("invalid provider key"));
+                    }
+                    sealed = Some(c.vault.seal(&id, &value)?);
                 }
-                sealed = Some(c.vault.seal(&id, &value)?);
             }
             v["id"] = json!(id);
             // Revoking grants must remain possible if a provider has drifted or
