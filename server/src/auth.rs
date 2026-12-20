@@ -276,7 +276,8 @@ pub(crate) async fn login(
     let account = if password::validate_username(&input.username).is_ok() {
         state.store.read::<_, rusqlite::Error>(|db| {
             db.query_row(
-                "SELECT id, password_hash FROM users WHERE username = ?1 AND active = 1",
+                "SELECT id, password_hash FROM users
+                 WHERE username = ?1 AND active = 1 AND password_hash IS NOT NULL",
                 [&input.username],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
@@ -358,8 +359,8 @@ fn issue_session(
         let user = store::lookup_principal(tx, user_id)?.ok_or_else(ApiError::unauthorized)?;
         let generation = store::generation(tx)?;
         if let Some(encoded) = password_hash {
-            let current: String = tx.query_row("SELECT password_hash FROM users WHERE id = ?1", [user_id], |row| row.get(0))?;
-            if encoded != current {
+            let current: Option<String> = tx.query_row("SELECT password_hash FROM users WHERE id = ?1", [user_id], |row| row.get(0))?;
+            if current.as_deref() != Some(encoded) {
                 return Err(ApiError::unauthorized());
             }
         } else if state.security.local.as_ref().is_none_or(|local| local.generation != generation) {

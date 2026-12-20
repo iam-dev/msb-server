@@ -368,7 +368,7 @@ impl Store {
             snapshot_catalog.is_none() || (mode == Mode::Server && snapshot_binding == Some(false)),
             "backup runtime catalog requires a live server binding"
         );
-        let (instance_id, previous_generation) = if path.exists() {
+        let (instance_id, previous_generation, original) = if path.exists() {
             let original = readonly(path)?;
             let (id, original_mode, generation): (String, String, i64) = original.query_row(
                 "SELECT id, mode, credential_generation FROM instance WHERE singleton = 1",
@@ -416,11 +416,13 @@ impl Store {
                 ),
                 (None, None) => (),
             }
-            (id, generation)
+            (id, generation, Some(original))
         } else {
-            (uuid(), 0)
+            (uuid(), 0, None)
         };
-        update_restored(&mut prepared, &instance_id, previous_generation)?;
+        let accounts = original.as_ref().filter(|_| mode == Mode::Server);
+        update_restored(&mut prepared, &instance_id, previous_generation, accounts)?;
+        drop(original);
         secure_open(path)?;
         let mut destination = Connection::open(path)?;
         configure(&destination)?;
@@ -539,7 +541,12 @@ fn require_regular_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn update_restored(db: &mut Connection, instance_id: &str, minimum: i64) -> Result<()> {
+fn update_restored(
+    db: &mut Connection,
+    instance_id: &str,
+    minimum: i64,
+    original: Option<&Connection>,
+) -> Result<()> {
     let next = generation(db)?
         .max(minimum)
         .checked_add(1)
@@ -551,6 +558,10 @@ fn update_restored(db: &mut Connection, instance_id: &str, minimum: i64) -> Resu
     )?;
     tx.execute("DELETE FROM sessions", [])?;
     tx.execute("DELETE FROM api_tokens", [])?;
+    if let Some(original) = original {
+        let accounts = original.unchecked_transaction()?;
+        preserve_accounts(&tx, &accounts)?;
+    }
     audit::record(
         &tx,
         &AuditEvent::new(
@@ -562,6 +573,72 @@ fn update_restored(db: &mut Connection, instance_id: &str, minimum: i64) -> Resu
         ),
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+fn preserve_accounts(tx: &Transaction<'_>, original: &Connection) -> Result<()> {
+    // Opening the database can precede init-admin. With no identity history
+    // this is a fresh destination, even if its schema is already on disk.
+    if !original.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| {
+        row.get::<_, bool>(0)
+    })? {
+        return Ok(());
+    }
+    // Keep references to snapshot-only users valid while removing their access.
+    tx.execute(
+        "UPDATE users SET password_hash = NULL, admin = 0, active = 0",
+        [],
+    )?;
+    let mut users = original
+        .prepare("SELECT id, username, password_hash, admin, active, created_at FROM users")?;
+    let mut users = users.query([])?;
+    // A name collision must favor the current account without reusing the old ID.
+    // The colon makes the archived name unavailable to the login and create APIs.
+    let mut archive = tx.prepare(
+        "UPDATE users SET username = ':restored:' || id WHERE username = ?1 AND id <> ?2",
+    )?;
+    let mut replace = tx.prepare(
+        "INSERT INTO users (id, username, password_hash, admin, active, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET username = excluded.username,
+            password_hash = excluded.password_hash, admin = excluded.admin,
+            active = excluded.active, created_at = excluded.created_at
+         WHERE users.username COLLATE BINARY = excluded.username
+            OR excluded.username = ':restored:' || excluded.id",
+    )?;
+    while let Some(user) = users.next()? {
+        let id: String = user.get(0)?;
+        let username: String = user.get(1)?;
+        archive.execute(params![username, id])?;
+        let count = replace.execute(params![
+            id,
+            username,
+            user.get::<_, Option<String>>(2)?,
+            user.get::<_, bool>(3)?,
+            user.get::<_, bool>(4)?,
+            user.get::<_, i64>(5)?,
+        ])?;
+        ensure!(
+            count == 1,
+            "backup and destination disagree on an account identity"
+        );
+    }
+
+    let mut members = tx.prepare("SELECT group_id, user_id FROM group_members")?;
+    let members = members
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut current =
+        original.prepare("SELECT 1 FROM group_members WHERE group_id = ?1 AND user_id = ?2")?;
+    let mut remove =
+        tx.prepare("DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2")?;
+    for (group_id, user_id) in members {
+        if !current.exists(params![group_id, user_id])? {
+            remove.execute(params![group_id, user_id])?;
+        }
+    }
     Ok(())
 }
 

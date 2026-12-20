@@ -637,6 +637,208 @@ async fn restore_after_revocation() {
 }
 
 #[tokio::test]
+async fn restore_into_uninitialized_server_keeps_the_snapshot_admin() {
+    let (dir, state, _router) = setup(Mode::Server);
+    let snapshot = dir.path().join("backup.sqlite3");
+    state.store.backup(&snapshot).unwrap();
+    let target = dir.path().join("empty.sqlite3");
+    drop(Store::open(&target, Mode::Server).unwrap());
+    Store::restore(&target, &snapshot, Mode::Server).unwrap();
+    let restored = AppState::open(&target, Mode::Server, AUTHORITY.into()).unwrap();
+    login(&app(restored, Router::new())).await;
+}
+
+#[tokio::test]
+async fn in_place_restore_preserves_admin_password_reset() {
+    const CURRENT_PASSWORD: &str = "the replacement administrator password";
+    let (dir, state, router) = setup(Mode::Server);
+    let path = state.store.path().to_owned();
+    let snapshot = dir.path().join("backup.sqlite3");
+    state.store.backup(&snapshot).unwrap();
+    state
+        .store
+        .init_admin("admin", CURRENT_PASSWORD, true)
+        .unwrap();
+    drop(router);
+    drop(state);
+
+    Store::restore(&path, &snapshot, Mode::Server).unwrap();
+    let restored = AppState::open(&path, Mode::Server, AUTHORITY.into()).unwrap();
+    let restored = app(restored, Router::new());
+    for (input, expected) in [
+        (PASSWORD, StatusCode::UNAUTHORIZED),
+        (CURRENT_PASSWORD, StatusCode::OK),
+    ] {
+        assert_eq!(
+            call(
+                &restored,
+                "POST",
+                "/login",
+                json!({"username":"admin", "password":input}),
+                &[],
+            )
+            .await
+            .0,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_place_restore_preserves_account_and_role_revocations() {
+    let (dir, state, router) = setup(Mode::Server);
+    let path = state.store.path().to_owned();
+    let (cookie, csrf) = login(&router).await;
+    let headers = browser(&cookie, &csrf);
+    let (status, _, operator) = call(
+        &router,
+        "POST",
+        "/users",
+        json!({"username":"operator", "password":PASSWORD}),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{operator}");
+    let (status, _, manager) = call(
+        &router,
+        "POST",
+        "/users",
+        json!({"username":"manager", "password":PASSWORD, "admin":true}),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{manager}");
+    let (status, _, group) = call(
+        &router,
+        "POST",
+        "/groups",
+        json!({"name":"engineering"}),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let operator_id = operator["id"].as_str().unwrap();
+    let manager_id = manager["id"].as_str().unwrap();
+    let group_id = group["id"].as_str().unwrap();
+    let membership = format!("/groups/{group_id}/members/{manager_id}");
+    assert_eq!(
+        call(&router, "PUT", &membership, Value::Null, &headers)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let snapshot = dir.path().join("backup.sqlite3");
+    state.store.backup(&snapshot).unwrap();
+    for (id, fields) in [
+        (operator_id, json!({"active":false})),
+        (manager_id, json!({"admin":false})),
+    ] {
+        assert_eq!(
+            call(&router, "PATCH", &format!("/users/{id}"), fields, &headers)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call(&router, "DELETE", &membership, Value::Null, &headers)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    drop(router);
+    drop(state);
+
+    Store::restore(&path, &snapshot, Mode::Server).unwrap();
+    let restored = AppState::open(&path, Mode::Server, AUTHORITY.into()).unwrap();
+    let principal = restored
+        .store
+        .lookup_principal(manager_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((principal.admin, principal.groups), (false, vec![]));
+    let restored = app(restored, Router::new());
+    assert_eq!(
+        call(
+            &restored,
+            "POST",
+            "/login",
+            json!({"username":"operator", "password":PASSWORD}),
+            &[],
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn in_place_restore_uses_destination_identities_even_when_usernames_match() {
+    const DESTINATION_PASSWORD: &str = "the destination administrator password";
+    let (dir, source, source_router) = setup(Mode::Server);
+    let (cookie, csrf) = login(&source_router).await;
+    let (status, _, user) = call(
+        &source_router,
+        "POST",
+        "/users",
+        json!({"username":"source-user", "password":PASSWORD, "admin":true}),
+        &browser(&cookie, &csrf),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{user}");
+    let snapshot = dir.path().join("backup.sqlite3");
+    source.store.backup(&snapshot).unwrap();
+    let target = dir.path().join("target.sqlite3");
+    let destination = Store::open(&target, Mode::Server).unwrap();
+    destination
+        .init_admin("admin", DESTINATION_PASSWORD, false)
+        .unwrap();
+    let admin_id: String = destination
+        .read::<_, rusqlite::Error>(|db| {
+            db.query_row("SELECT id FROM users WHERE username = 'admin'", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    drop(destination);
+
+    Store::restore(&target, &snapshot, Mode::Server).unwrap();
+    let restored = AppState::open(&target, Mode::Server, AUTHORITY.into()).unwrap();
+    assert!(
+        restored
+            .store
+            .lookup_principal(&admin_id)
+            .unwrap()
+            .is_some()
+    );
+    let restored = app(restored, Router::new());
+    for (username, input, expected) in [
+        ("admin", PASSWORD, StatusCode::UNAUTHORIZED),
+        ("admin", DESTINATION_PASSWORD, StatusCode::OK),
+        ("source-user", PASSWORD, StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            call(
+                &restored,
+                "POST",
+                "/login",
+                json!({"username":username, "password":input}),
+                &[],
+            )
+            .await
+            .0,
+            expected,
+            "{username}"
+        );
+    }
+
+    let new_path = dir.path().join("new.sqlite3");
+    Store::restore(&new_path, &snapshot, Mode::Server).unwrap();
+    let fresh = AppState::open(&new_path, Mode::Server, AUTHORITY.into()).unwrap();
+    login(&app(fresh, Router::new())).await;
+}
+
+#[tokio::test]
 async fn expired_credentials_and_disabled_users_are_rejected() {
     let (_dir, state, router) = setup(Mode::Server);
     let (cookie, csrf) = login(&router).await;
