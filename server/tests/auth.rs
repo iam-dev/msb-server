@@ -723,3 +723,122 @@ fn opening_a_database_in_the_other_mode_is_rejected() {
     let (_dir, state, _) = setup(Mode::Server);
     assert!(AppState::open(state.store.path(), Mode::Local, AUTHORITY.into()).is_err());
 }
+
+fn bind_runtime(store: &Store, demo: bool) {
+    store.write::<_, rusqlite::Error>(|db| {
+        db.execute_batch("CREATE TABLE runtime_binding (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), demo INTEGER NOT NULL)")?;
+        db.execute("INSERT INTO runtime_binding VALUES (1, ?1)", [demo])?;
+        Ok(())
+    }).unwrap();
+}
+
+fn runtime_mode(store: &Store) -> bool {
+    store
+        .read::<_, rusqlite::Error>(|db| {
+            db.query_row(
+                "SELECT demo FROM runtime_binding WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+fn instance_id(store: &Store) -> String {
+    store
+        .read::<_, rusqlite::Error>(|db| {
+            db.query_row("SELECT id FROM instance WHERE singleton = 1", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap()
+}
+
+#[test]
+fn restore_rejects_a_different_runtime_without_modifying_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    for destination_demo in [false, true] {
+        let source = Store::open(
+            dir.path().join(format!("source-{destination_demo}.sqlite")),
+            Mode::Server,
+        )
+        .unwrap();
+        let destination_path = dir
+            .path()
+            .join(format!("destination-{destination_demo}.sqlite"));
+        let destination = Store::open(&destination_path, Mode::Server).unwrap();
+        bind_runtime(&source, !destination_demo);
+        bind_runtime(&destination, destination_demo);
+        let original_id = instance_id(&destination);
+        let generation = destination.generation().unwrap();
+        let snapshot = dir.path().join(format!("backup-{destination_demo}.sqlite"));
+        source.backup(&snapshot).unwrap();
+        drop(destination);
+
+        let error = Store::restore(&destination_path, &snapshot, Mode::Server).unwrap_err();
+        assert!(error.to_string().contains("runtime"), "{error}");
+        let destination = Store::open(&destination_path, Mode::Server).unwrap();
+        assert_eq!(runtime_mode(&destination), destination_demo);
+        assert_eq!(instance_id(&destination), original_id);
+        assert_eq!(destination.generation().unwrap(), generation);
+    }
+}
+
+#[test]
+fn restore_preserves_destination_binding_and_identity_when_snapshot_predates_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Store::open(dir.path().join("source.sqlite"), Mode::Server).unwrap();
+    source
+        .write::<_, rusqlite::Error>(|db| {
+            db.execute_batch("INSERT INTO groups VALUES ('group-id', 'restored group')")
+        })
+        .unwrap();
+    let destination_path = dir.path().join("destination.sqlite");
+    let destination = Store::open(&destination_path, Mode::Server).unwrap();
+    bind_runtime(&destination, false);
+    let original_id = instance_id(&destination);
+    let generation = destination.generation().unwrap();
+    let snapshot = dir.path().join("backup.sqlite");
+    source.backup(&snapshot).unwrap();
+    drop(destination);
+
+    Store::restore(&destination_path, &snapshot, Mode::Server).unwrap();
+    let destination = Store::open(&destination_path, Mode::Server).unwrap();
+    assert!(!runtime_mode(&destination));
+    assert_eq!(instance_id(&destination), original_id);
+    assert!(destination.generation().unwrap() > generation);
+    let group: String = destination
+        .read::<_, rusqlite::Error>(|db| {
+            db.query_row("SELECT name FROM groups WHERE id = 'group-id'", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(group, "restored group");
+}
+
+#[test]
+fn restore_keeps_a_matching_binding_and_allocates_an_identity_for_a_new_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Store::open(dir.path().join("source.sqlite"), Mode::Server).unwrap();
+    bind_runtime(&source, true);
+    let snapshot = dir.path().join("backup.sqlite");
+    source.backup(&snapshot).unwrap();
+
+    let existing_path = dir.path().join("existing.sqlite");
+    let existing = Store::open(&existing_path, Mode::Server).unwrap();
+    bind_runtime(&existing, true);
+    let existing_id = instance_id(&existing);
+    drop(existing);
+    Store::restore(&existing_path, &snapshot, Mode::Server).unwrap();
+    let existing = Store::open(&existing_path, Mode::Server).unwrap();
+    assert!(runtime_mode(&existing));
+    assert_eq!(instance_id(&existing), existing_id);
+
+    let new_path = dir.path().join("new.sqlite");
+    Store::restore(&new_path, &snapshot, Mode::Server).unwrap();
+    let new = Store::open(&new_path, Mode::Server).unwrap();
+    assert!(runtime_mode(&new));
+    assert_ne!(instance_id(&new), instance_id(&source));
+    assert_ne!(instance_id(&new), existing_id);
+}
