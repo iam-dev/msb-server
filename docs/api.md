@@ -1,17 +1,26 @@
-Prefix /api/v1. JSON bare arrays, ids strings, errors {error:string}. Auth API contract: /status (public {mode:"local"|"server"}), /login POST {username,password} -> {user:{id,username,admin},csrf}, /logout POST, /me GET -> {id,username,admin,csrf,groups:[string]}, /users GET/POST {username,password,admin?:bool}, PATCH /users/{id} {admin?,active?}, /groups GET/POST {name}, PUT/DELETE /groups/{id}/members/{user_id}, /tokens GET/POST {name,expires_in_seconds?} -> {id,name,token,...}, DELETE /tokens/{id}, /audit GET array. Bearer via Authorization, browser CSRF X-CSRF-Token. POST /local/session {token} -> {user,csrf} from #token=… then clear fragment.
-GET /overview {runtime:"demo"|"microsandbox",gateway:bool,running:number,reserved_cpu:number,reserved_memory_mb:number,cpu_percent:number,memory_used_mb:number,memory_total_mb:number,cpu_total:number,refusals:[{username,reason,time}]}
-GET /settings PUT /settings {max_sandboxes,max_cpu,max_memory_mb,max_per_user} (numbers)
-GET /sandboxes, GET /sandboxes/{id} {id,name,owner,username,state:"running"|"stopped"|"starting"|"stopping"|"quarantined"|"external"|"error",template,template_id,image,image_digest,model,policy_version,cpu,memory_mb,outdated:boolean,external:boolean,rules,...}
-POST /sandboxes {name,template_id,model?:string,mounts?:[{host,guest}]} creates and starts. POST /sandboxes/{id}/start or /stop, DELETE /sandboxes/{id}. GET /sandboxes/{id}/logs -> text. WS /sandboxes/{id}/terminal binary raw, text JSON {cols,rows} for resize, csrf in Sec-WebSocket-Protocol as csrf.<csrf>, Bearer for CLI. GET /sandboxes/{id}/files?path=/ -> [{name,size,directory:boolean}], add &download=true for raw; PUT path raw upload, DELETE path.
-GET /images [{reference,digest,size,architecture,templates:string[],sandboxes:string[]}], POST /images {reference}, DELETE /images?reference=, POST /images/prune.
-CRUD /templates /policies /secrets /providers /models: GET list, POST create, PUT /{id} replace, DELETE /{id}. all have {id,name,version:number}. GET /policies/{id}/history array.
-templates {image,cpu,memory_mb,policy_id,secret_ids:string[],models:string[],users:string[],groups:string[],public:boolean,env:Record<string,string>} grants by id. models array contains model IDs.
-The built-in template has ID `opencode` and initially uses policy `opencode-egress`. To configure it, put the updated template with granted model IDs in `models`. Keep its pinned `image` and `command`, empty `env` and `secret_ids`, and a default-deny policy with exact-domain allow rules.
-policies {rules:[{action:"allow"|"deny",host:string,port:number}],default:"allow"|"deny"}
-secrets {hosts:string[],value:write-only string,env:string}
-providers {url,key:write-only string,enabled:boolean}
-models {provider_id,upstream,users:string[],groups:string[],public:boolean,used:number,daily_limit:number,requests_used:number,request_limit:number} 0=unlimited for limits.
-GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,requests_last_minute:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}.
+# Control API
+
+All paths use the prefix `/api/v1`.
+
+## Endpoint summary
+
+Lists are JSON arrays. IDs are strings. Errors use `{"error":"message"}`.
+See [Sandbox files](#sandbox-files) for guest file operations.
+
+- /status (public {mode:"local"|"server"}), /login POST {username,password} -> {user:{id,username,admin},csrf}, /logout POST, /me GET -> {id,username,admin,csrf,groups:[string]}, /users GET/POST {username,password,admin?:bool}, PATCH /users/{id} {admin?,active?}, /groups GET/POST {name}, PUT/DELETE /groups/{id}/members/{user_id}, /tokens GET/POST {name,expires_in_seconds?} -> {id,name,token,...}, DELETE /tokens/{id}, /audit GET array. Bearer via Authorization, browser CSRF X-CSRF-Token. POST /local/session {token} -> {user,csrf} from #token=… then clear fragment.
+- GET /overview {runtime:"demo"|"microsandbox",gateway:bool,running:number,reserved_cpu:number,reserved_memory_mb:number,cpu_percent:number,memory_used_mb:number,memory_total_mb:number,cpu_total:number,refusals:[{username,reason,time}]}
+- GET /settings PUT /settings {max_sandboxes,max_cpu,max_memory_mb,max_per_user} (numbers)
+- GET /sandboxes, GET /sandboxes/{id} {id,name,owner,username,state:"running"|"stopped"|"starting"|"stopping"|"quarantined"|"external"|"error",template,template_id,image,image_digest,model,policy_version,cpu,memory_mb,outdated:boolean,external:boolean,rules,...}
+- POST /sandboxes {name,template_id,model?:string,mounts?:[{host,guest}]} creates and starts. POST /sandboxes/{id}/start or /stop, DELETE /sandboxes/{id}. GET /sandboxes/{id}/logs -> text. WS /sandboxes/{id}/terminal binary raw, text JSON {cols,rows} for resize, csrf in Sec-WebSocket-Protocol as csrf.<csrf>, Bearer for CLI.
+- GET /images [{reference,digest,size,architecture,templates:string[],sandboxes:string[]}], POST /images {reference}, DELETE /images?reference=, POST /images/prune.
+- CRUD /templates /policies /secrets /providers /models: GET list, POST create, PUT /{id} replace, DELETE /{id}. all have {id,name,version:number}. GET /policies/{id}/history array.
+- Templates {image,cpu,memory_mb,policy_id,secret_ids:string[],models:string[],users:string[],groups:string[],public:boolean,env:Record<string,string>} grants by id. The models array contains model IDs.
+- The built-in template has ID `opencode` and initially uses policy `opencode-egress`. To configure it, put the updated template with granted model IDs in `models`. Keep its pinned `image` and `command`, empty `env` and `secret_ids`, and a default-deny policy with exact-domain allow rules.
+- policies {rules:[{action:"allow"|"deny",host:string,port:number}],default:"allow"|"deny"}
+- secrets {hosts:string[],value:write-only string,env:string}
+- providers {url,key:write-only string,enabled:boolean}
+- models {provider_id,upstream,users:string[],groups:string[],public:boolean,used:number,daily_limit:number,requests_used:number,request_limit:number} 0=unlimited for limits.
+- GET /gateway {sessions:[{id,sandbox,model,used}],requests:number,requests_last_minute:number,errors:number,healthy:boolean}, DELETE /gateway/sessions/{id}.
 
 ## Session and resource behavior
 
@@ -51,6 +60,30 @@ Accepted cancellation prevents the launch from becoming active. While runtime wo
 `GET /models` returns the caller's rolling 24-hour usage for each granted model, including when the caller is an admin. The server counts admitted calls in `requests_used` and charged tokens in `used`. A pending call counts as one request and reserves its token budget. The corresponding per-user caps are `request_limit` and `daily_limit`. Zero means unlimited. The server omits private configuration and grant lists for regular users.
 
 `GET /gateway` reports admitted calls started in the past 60 seconds in `requests_last_minute`. The `requests` and `errors` counters cover the past 24 hours. Pending calls count toward requests. Interrupted calls count toward both requests and errors. Successful calls never count as errors. A refusal before admission does not increment either counter. Admins see instance totals and other callers see only their own activity. After a clock rollback the 24-hour totals still include later timestamps to match quota enforcement. The minute count excludes future timestamps.
+
+## Sandbox files
+
+Use `/sandboxes/{id}/files` with a URL-encoded `path` query parameter.
+The sandbox must be running. File access updates the guest idle timer,
+which starts when the sandbox reaches `running`. The lifetime limit counts
+from admission.
+
+| Method | Query example | Result |
+| --- | --- | --- |
+| GET | `?path=/tmp&generation=2` | Directory entries with `name`, `size` and `directory` |
+| GET | `?path=/tmp/notes.txt&download=true&generation=2` | Raw file bytes |
+| PUT | `?path=/tmp/notes.txt&generation=2` | Writes the raw request body and returns the byte count in `size` |
+| DELETE | `?path=/tmp/notes.txt&generation=2` | Removes the entry |
+
+Read `generation` from `GET /sandboxes/{id}` (default to zero if absent).
+Keep that value with the open file or deletion confirmation. Send the same
+value on the subsequent PUT or DELETE. Clients that omit this optional
+parameter lose the stale-generation check.
+
+A stopped sandbox or a mismatched generation returns HTTP 409. Refresh
+the sandbox details and reopen the current file before deciding whether
+to save or delete it. Retrying an old edit with a fresh generation can
+overwrite changes made since the restart.
 
 ## Sandbox logs
 

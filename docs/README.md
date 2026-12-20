@@ -4,6 +4,18 @@ Start with [the dashboard and CLI guide](user-guide/server.md) or
 the [control API reference](api.md). The guides below also cover the
 separate live proof campaign required before deploying workloads.
 
+## Start here
+
+- [Try the local demo](../README.md#try-the-dashboard-without-a-vm) with a
+  simulated guest and an embedded dashboard.
+- [Set up a team instance](user-guide/server.md#team-mode) to explore user
+  access, quotas and audit history.
+- [Run the five browser journeys](developer-guide/testing.md#playwright-user-journeys)
+  against the compiled demo server.
+- [Collect live acceptance evidence](developer-guide/live-acceptance.md)
+  on Linux/KVM and Apple Silicon. Check the [results matrix](proofs/RESULTS.md)
+  and [owner decisions](proofs/DECISIONS.md) before planning deployment.
+
 ## Pick your guide
 
 | Guide | For | Start with |
