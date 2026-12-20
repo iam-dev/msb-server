@@ -420,8 +420,9 @@ impl Runtime for MicrosandboxRuntime {
 
     async fn create(&self, launch: &LaunchConfig) -> Result<SandboxInfo> {
         let _operation = self.lock_sandbox(&launch.name).await;
-        let config = self.launch_config(launch).await?;
-        self.verify_launch_runtime()?;
+        let before_create = |error| RuntimeError::BeforeCreate(Box::new(error));
+        let config = self.launch_config(launch).await.map_err(before_create)?;
+        self.verify_launch_runtime().map_err(before_create)?;
         let sandbox = Sandbox::ctx(&self.local)
             .create_detached(config)
             .await
@@ -1132,6 +1133,10 @@ mod tests {
         assert!(matches!(
             runtime.launch_config(&launch).await,
             Err(RuntimeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            runtime.create(&launch).await,
+            Err(RuntimeError::BeforeCreate(_))
         ));
         launch.gateway = None;
         launch.secrets.push(SecretBinding {

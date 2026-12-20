@@ -13,6 +13,9 @@ pub type Result<T> = std::result::Result<T, RuntimeError>;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    /// Configuration or runtime preflight failed before dispatching a create.
+    #[error("sandbox creation was not dispatched: {0}")]
+    BeforeCreate(Box<RuntimeError>),
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]

@@ -20,23 +20,12 @@ impl Demo {
     }
 
     async fn with_demo(demo: bool) -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = AppState::open(tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
-        let extra = control::routes(
-            state.clone(),
+        let demo = Self::open(
+            tempfile::tempdir().unwrap(),
             Arc::new(FakeRuntime::default()),
             demo,
-            true,
-            Some(&[1; 32]),
         )
-        .await
-        .unwrap();
-        let router = app(state.clone(), extra);
-        let demo = Demo {
-            _tmp: tmp,
-            state,
-            router,
-        };
+        .await;
         for _ in 0..100 {
             if demo.get("/overview").await["inventory_trusted"] == true {
                 return demo;
@@ -44,6 +33,20 @@ impl Demo {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("demo inventory never ready")
+    }
+    async fn open(tmp: tempfile::TempDir, runtime: Arc<FakeRuntime>, demo: bool) -> Self {
+        let state = AppState::open(tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
+        let extra = control::routes(state.clone(), runtime, demo, true, Some(&[1; 32]))
+            .await
+            .unwrap();
+        Self {
+            _tmp: tmp,
+            router: app(state.clone(), extra),
+            state,
+        }
+    }
+    fn close(self) -> tempfile::TempDir {
+        self._tmp
     }
     async fn call(&self, method: &str, path: &str, data: Value) -> (StatusCode, Value) {
         let r = Request::builder()
@@ -246,24 +249,7 @@ async fn opencode_is_seeded_once_and_requires_a_model() {
     assert_eq!(b["state"], "running");
     assert!(!b.to_string().contains("test-provider-key"));
 
-    let Demo { _tmp, state, router } = d;
-    drop(router);
-    drop(state);
-    let state = AppState::open(_tmp.path().join("db"), Mode::Local, "localhost".into()).unwrap();
-    let extra = control::routes(
-        state.clone(),
-        Arc::new(FakeRuntime::default()),
-        true,
-        true,
-        Some(&[1; 32]),
-    )
-    .await
-    .unwrap();
-    let reopened = Demo {
-        router: app(state.clone(), extra),
-        state,
-        _tmp,
-    };
+    let reopened = Demo::open(d.close(), Arc::new(FakeRuntime::default()), true).await;
     let templates = reopened.get("/templates").await;
     assert_eq!(templates.as_array().unwrap().len(), 1);
     assert_eq!(templates[0]["version"], 2);
@@ -342,4 +328,97 @@ async fn opencode_keeps_live_gateway_launches_gated() {
             .contains("live proof approval")
     );
     assert_eq!(d.get("/sandboxes").await, json!([]));
+}
+
+#[tokio::test]
+async fn interrupted_launch_retains_reservations_until_the_late_vm_is_stopped() {
+    use msb_runtime::{LaunchConfig, Runtime, SandboxState};
+
+    // Simulate process loss after storing the launch intent, before receiving an SDK ID.
+    let tmp = Demo::with_demo(false).await.close();
+    let path = tmp.path().join("db");
+    let row = json!({
+        "id":"pending", "runtime_name":"msb-pending", "name":"pending", "owner":"local",
+        "state":"starting", "external":false, "gateway_port":49999,
+        "cpu":2, "memory_mb":512, "disk_mb":1024
+    });
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO instances(id,body) VALUES('pending',?)",
+            [row.to_string()],
+        )
+        .unwrap();
+    let runtime = Arc::new(FakeRuntime::default());
+    let d = Demo::open(tmp, runtime.clone(), false).await;
+    let overview = d.get("/overview").await;
+    assert_eq!(overview["inventory_trusted"], false);
+    assert_eq!(overview["reserved_cpu"], 2);
+    assert_eq!(d.get("/sandboxes/pending").await["gateway_port"], 49999);
+    assert_eq!(
+        d.call("POST", "/sandboxes", json!({"name":"other"}))
+            .await
+            .0,
+        503
+    );
+    let tmp = d.close();
+
+    runtime
+        .create(&LaunchConfig {
+            name: "msb-pending".into(),
+            image: "alpine:latest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let d = Demo::open(tmp, runtime.clone(), false).await;
+    assert_eq!(
+        runtime.inventory().await.unwrap()[0].state,
+        SandboxState::Stopped
+    );
+    let stopped = d.get("/sandboxes/pending").await;
+    assert!(stopped["gateway_port"].is_null());
+    assert_eq!(stopped["confirmed_stopped"], true);
+    assert_eq!(d.get("/overview").await["reserved_cpu"], 0);
+    assert_eq!(d.get("/overview").await["inventory_trusted"], true);
+}
+
+#[tokio::test]
+async fn provider_during_start_checks_the_reserved_policy_before_publishing() {
+    // Materialize the committed reservation seen by a concurrent provider writer.
+    // The SDK has not yet supplied the immutable runtime ID.
+    let d = Demo::with_demo(false).await;
+    let db = rusqlite::Connection::open(d._tmp.path().join("db")).unwrap();
+    let pending = json!({
+        "id":"pending", "runtime_name":"msb-pending", "name":"pending", "owner":"local",
+        "state":"starting", "external":false, "default":"deny", "network_generation":0,
+        "rules":[{"action":"allow", "host":"reachable.example.org", "port":443}]
+    });
+    db.execute(
+        "INSERT INTO instances(id,body) VALUES('pending',?)",
+        [pending.to_string()],
+    )
+    .unwrap();
+    let generation = || {
+        db.query_row("SELECT version FROM network_epoch", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap()
+    };
+    let provider = |domain: &str| {
+        json!({
+            "name":"Test","url":format!("https://{domain}/v1"),"key":"fixture-key","enabled":true
+        })
+    };
+    let (status, error) = d
+        .call("POST", "/providers", provider("reachable.example.org"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["affected"], json!(["pending"]));
+    assert_eq!(generation(), 0);
+    assert_eq!(d.get("/providers").await, json!([]));
+    let published = d.post("/providers", provider("isolated.example.org")).await;
+    assert_eq!(published["enabled"], true);
+    assert_eq!(generation(), 1);
+    assert_eq!(d.get("/providers").await.as_array().unwrap().len(), 1);
 }

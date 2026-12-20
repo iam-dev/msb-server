@@ -15,7 +15,14 @@ fn capacity(b: &Value) -> Capacity {
 fn totals(list: &[Value], owner: Option<&str>, except: &str) -> Capacity {
     list.iter()
         .filter(|b| b["id"] != except && owner.is_none_or(|id| b["owner"] == id))
-        .map(|b| capacity(b).held(text(b, "state")))
+        .map(|b| {
+            let state = if b["quarantined"] == true && b["confirmed_stopped"] == true {
+                "stopped"
+            } else {
+                text(b, "state")
+            };
+            capacity(b).held(state)
+        })
         .fold(Capacity::default(), |a, b| a + b)
 }
 pub(super) fn providers(db: &Connection) -> Result<Vec<String>> {
@@ -410,6 +417,23 @@ async fn launch(c: &C, cred: &Credential, id: &str, new: Option<Value>) -> Reply
             }
             result
         }
+        Ok(Err(msb_runtime::RuntimeError::BeforeCreate(_))) if existing.is_empty() => {
+            gateway::release(c, id);
+            b["gateway_port"] = Value::Null;
+            b["state"] = json!("error");
+            b["failure"] = json!("runtime rejected launch before creation");
+            c.app.store.write(|tx| save(tx, &b))?;
+            c.app.store.audit_safety(&AuditEvent::new(
+                &p.id,
+                "sandbox.start",
+                id,
+                "failed",
+                "runtime rejected launch before creation",
+            ));
+            Err(Fault::unavailable(
+                "runtime rejected launch before creation",
+            ))
+        }
         _ => {
             c.trusted.store(false, Ordering::Release);
             gateway::cancel(c, id);
@@ -568,7 +592,7 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
         let rid = text(&b, "runtime_id");
         let index = inventory.iter().position(|i| {
             if rid.is_empty() {
-                matches!(text(&b, "state"), "starting" | "quarantined")
+                matches!(text(&b, "state"), "starting" | "stopping" | "quarantined")
                     && i.name == text(&b, "runtime_name")
             } else {
                 i.id == rid
@@ -579,6 +603,25 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                 c.app
                     .store
                     .write(|tx| tx.execute("DELETE FROM instances WHERE id=?", [id]))?;
+            } else if !c.demo
+                && matches!(text(&b, "state"), "starting" | "stopping" | "quarantined")
+                && b["confirmed_stopped"] != true
+            {
+                // A create may finish after a timeout or crash. A missing catalog entry
+                // alone cannot establish that the in-flight operation has terminated.
+                trusted = false;
+                gateway::cancel(c, &id);
+                if b["state"] != "quarantined" {
+                    b["state"] = json!("quarantined");
+                    c.app.store.write(|tx| save(tx, &b))?;
+                    c.app.store.audit_safety(&AuditEvent::new(
+                        "reconciler",
+                        "sandbox.quarantine",
+                        &id,
+                        "pending",
+                        "runtime outcome unconfirmed",
+                    ));
+                }
             } else if !rid.is_empty() || b["state"] != "error" {
                 gateway::cancel(c, &id);
                 gateway::release(c, &id);
@@ -619,6 +662,14 @@ pub(super) async fn reconcile(c: &C) -> Result<()> {
                     || (!c.local && c.app.store.lookup_principal(text(&b, "owner"))?.is_none())
                     || (!b["model_id"].is_null() && !gateway::active(c, &id))
                 {
+                    if restored
+                        || matches!(
+                            text(&b, "state"),
+                            "starting" | "quarantined" | "stopped" | "error"
+                        )
+                    {
+                        b["quarantined"] = json!(true);
+                    }
                     if halt(c, &b, "reconciler").await.is_err() {
                         trusted = false
                     }
