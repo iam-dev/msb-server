@@ -85,7 +85,7 @@ test('regular users can sign in, start a sandbox, and attach its terminal', asyn
   await expect(page.getByRole('button', { name: 'Stop sandbox' })).toBeVisible()
   await page.getByRole('button', { name: 'Terminal', exact: true }).click()
   await expect.poll(() => sessionOpened).toBe(true)
-  await expect.poll(() => JSON.parse(String(resize)).cols).toBeGreaterThan(0)
+  await expect.poll(() => resize ? JSON.parse(String(resize)).cols : 0).toBeGreaterThan(0)
 })
 
 test('switching origins requires a separate sign-in before displaying data', async ({ context, page }) => {

@@ -12,9 +12,11 @@ export function SandboxForm({ templates, models, local, busy, onSubmit }: {
   const [name, setName] = useState('')
   const [templateId, setTemplateId] = useState('')
   const [model, setModel] = useState('')
+  const [cpu, setCpu] = useState('')
+  const [memoryMb, setMemoryMb] = useState('')
   const [mounts, setMounts] = useState<{ host: string; guest: string }[]>([])
   const template = templates.find((item) => item.id === templateId)
-  const availableModels = models.filter((item) => template?.models.includes(item.id))
+  const availableModels = models.filter((item) => template?.models?.includes(item.id))
 
   return (
     <form className="form-stack" onSubmit={(event) => {
@@ -23,6 +25,8 @@ export function SandboxForm({ templates, models, local, busy, onSubmit }: {
       onSubmit({
         name: name.trim(), template_id: template.id,
         ...(model ? { model } : {}),
+        ...(cpu ? { cpu: Number(cpu) } : {}),
+        ...(memoryMb ? { memory_mb: Number(memoryMb) } : {}),
         ...(local && mounts.length ? { mounts: mounts.map(({ host, guest }) => ({ host: host.trim(), guest: guest.trim() })) } : {}),
       })
     }}>
@@ -30,12 +34,24 @@ export function SandboxForm({ templates, models, local, busy, onSubmit }: {
         <Input {...props} required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} placeholder="my-workspace" />
       }</Field>
       <Field label="Template" hint={templates.length ? undefined : 'There are no templates available for this account.'}>{(props) =>
-        <Select {...props} required value={templateId} onChange={(event) => { setTemplateId(event.target.value); setModel('') }}>
+        <Select {...props} required value={templateId} onChange={(event) => { setTemplateId(event.target.value); setModel(''); setCpu(''); setMemoryMb('') }}>
           <option value="">Select a template</option>
           {templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
         </Select>
       }</Field>
-      {template && <p className="callout">{number.format(template.cpu)} vCPU · {memory(template.memory_mb)} memory</p>}
+      {template && <>
+        <p className="callout">{number.format(template.cpu)} vCPU · {memory(template.memory_mb)} memory allocated by the template</p>
+        <div className="form-grid">
+          <Field label="CPU cores">{(props) =>
+            <Input {...props} type="number" min={1} max={template.cpu} placeholder={String(template.cpu)}
+              value={cpu} onChange={(event) => setCpu(event.target.value)} />
+          }</Field>
+          <Field label="Memory (MB)">{(props) =>
+            <Input {...props} type="number" min={1} max={template.memory_mb} placeholder={String(template.memory_mb)}
+              value={memoryMb} onChange={(event) => setMemoryMb(event.target.value)} />
+          }</Field>
+        </div>
+      </>}
       {availableModels.length > 0 && <Field label="Model">{(props) =>
         <Select {...props} value={model} onChange={(event) => setModel(event.target.value)}>
           <option value="">Template default</option>

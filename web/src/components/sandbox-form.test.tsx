@@ -31,3 +31,14 @@ it('sends host and guest mount paths only in local mode', () => {
     name: 'workspace', template_id: 'template-id', mounts: [{ host: '/home/user/work', guest: '/workspace' }],
   })
 })
+
+it('includes CPU and memory reductions when explicitly chosen', () => {
+  const create = vi.fn()
+  render(<SandboxForm templates={[template]} models={[]} local={false} onSubmit={create} />)
+  fireEvent.change(screen.getByLabelText('Sandbox name'), { target: { value: 'workspace' } })
+  fireEvent.change(screen.getByLabelText('Template'), { target: { value: 'template-id' } })
+  fireEvent.change(screen.getByLabelText('CPU cores'), { target: { value: '1' } })
+  fireEvent.change(screen.getByLabelText('Memory (MB)'), { target: { value: '1024' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Create sandbox' }))
+  expect(create).toHaveBeenCalledWith({ name: 'workspace', template_id: 'template-id', cpu: 1, memory_mb: 1024 })
+})
